@@ -82,8 +82,10 @@ function nameIn(jwt) {
 }
 
 // call reaches the desk inside the encrypted session. The session carries
-// the channel; the person's token says who is asking.
+// the channel; the person's token says who is asking. A channel that
+// dropped is opened again from the same sign-in.
 async function call(method, path, body) {
+  if (!sealed || sealed.state === 'signed-out') sealed = await frame.app(location.hostname);
   const res = await sealed.request(method, path, body, { headers: { 'X-App-Auth': token } });
   const text = res.body && res.body.byteLength ? new TextDecoder().decode(res.body) : '';
   let data = null;
@@ -168,7 +170,7 @@ function showWho() {
 
 async function signOut() {
   try {
-    if (frame) await frame.clearSession();
+    if (frame) await frame.signOut();
   } catch (err) {
     // Signing out of this page still happens below.
   }
@@ -183,37 +185,43 @@ async function signIn() {
   await attempt(async () => {
     if (!window.Privasys || !window.Privasys.AuthFrame) throw new Error('The sign-in could not be loaded.');
     if (!frame) {
-      // The monitor says which platform it serves: its control plane, and
-      // the client and audience to ask for. Each platform has its own
-      // client, so a test page is never handed a production session.
+      // The monitor says which platform it serves: the client and audience
+      // to ask for. Each platform has its own client, so a test page is
+      // never handed a production session.
       const r = await fetch('/api/v1/public/sign-in', { headers: { accept: 'application/json' } });
       if (!r.ok) throw new Error('The sign-in could not be loaded.');
       const platform = await r.json();
-      if (!platform.api_base || !platform.client_id) throw new Error('The sign-in could not be loaded.');
+      if (!platform.client_id) throw new Error('The sign-in could not be loaded.');
       frame = new window.Privasys.AuthFrame({
-        apiBase: platform.api_base,
-        authOrigin: 'https://privasys.id',
-        // rpId never changes: the wallet keys its sign-in credential on it.
-        rpId: 'privasys.id',
         clientId: platform.client_id,
         ...(platform.audience ? { audience: platform.audience } : {}),
         appName: 'Privasys Support',
-        brokerUrl: 'wss://relay.privasys.org/relay',
         // The name shows the team who is asking; nothing else is requested.
         scope: ['openid', 'profile', 'offline_access'],
         methods: ['wallet'],
         container: $('gate'),
         presentation: 'page',
-        sessionRelay: { appHost: location.hostname },
+        // One tap signs the person in and opens the encrypted session here.
+        apps: [location.hostname],
       });
-      frame.onSessionRenewed = (_rp, fresh) => { if (fresh) token = fresh; };
+      // Renewed in this tab or another, the session keeps the token current;
+      // signed out anywhere, this page is too.
+      frame.onSessionChange((session) => {
+        if (session) {
+          token = session.token;
+        } else if (token) {
+          sealed = null;
+          token = '';
+          $('who').hidden = true;
+          signInPanel();
+        }
+      });
     }
     view.replaceChildren(el('div', 'panel', 'Waiting for your wallet…'));
-    const res = await frame.connect();
+    const session = await frame.connect();
     $('gate').replaceChildren();
-    if (!res.session) throw new Error('Your wallet signed you in, but the encrypted session did not open.');
-    sealed = res.session;
-    token = res.accessToken;
+    token = session.token;
+    sealed = await frame.app(location.hostname);
     showWho();
     await showList();
   });
