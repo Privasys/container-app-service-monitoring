@@ -26,7 +26,7 @@ on:
 env:
   # The RA-TLS client SDK sits beside this repository (a go.mod replace).
   # Bump it together with the ARG of the same name in the Dockerfile.
-  RA_TLS_CLIENTS_REF: a5c458d7601eb88ff4eec357037a9421294d8619
+  RA_TLS_CLIENTS_REF: ace05d8d60455c38fa00cbcd4ddd772949ddd4e7
   REGISTRY: ghcr.io
   IMAGE: ghcr.io/privasys/container-app-service-monitoring
 
