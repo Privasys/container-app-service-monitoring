@@ -4,6 +4,7 @@
 package core_test
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -111,4 +112,55 @@ func TestAFailedReadingIsReportedBeforeTheThreshold(t *testing.T) {
 	if failing != 1 || alerts != 0 {
 		t.Fatalf("failing %d, alerts %d", failing, alerts)
 	}
+}
+
+// windows declares windows back to back over the next hours, and returns a
+// recorder of readings taken inside them.
+func windows(h *harness, prefix string, n int, each int64) func(minutes int, verdict string) {
+	for i := range n {
+		at := h.now + int64(i)*each
+		if _, _, err := h.mon.DeclareMaintenance(h.owner, model.MaintenanceWindow{
+			ID: fmt.Sprintf("%s%d", prefix, i), ServiceID: h.service.ID, Title: "Work",
+			StartsAt: at, EndsAt: at + each,
+		}, "Announce work"); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+	return func(minutes int, verdict string) {
+		h.t.Helper()
+		for range minutes {
+			if _, _, err := h.mon.RecordSamples([]model.Sample{{
+				MonitorID: h.monitor.ID, MonitorVersion: h.monitor.Version, ComponentID: h.api.ID,
+				ServiceID: h.service.ID, Vantage: "test", StartedAt: h.now, Verdict: verdict, InMaintenance: true,
+			}}); err != nil {
+				h.t.Fatal(err)
+			}
+			h.now += 60
+		}
+	}
+}
+
+func TestWorkAnnouncedBackToBackIsNotifiedOnceAtTwoHours(t *testing.T) {
+	h, hold := newHarness(t), true
+	events := listen(h, &hold)
+	record := windows(h, core.PlatformWindowPrefix, 12, 1800)
+	record(2, model.VerdictUp)
+	// Down from the second failure on: one reading short of two hours.
+	record(2+119, model.VerdictDown)
+	expect(t, events)
+	record(1, model.VerdictDown)
+	expect(t, events, core.EventComponentDown)
+	record(120, model.VerdictDown)
+	expect(t, events, core.EventComponentDown)
+	record(3, model.VerdictUp)
+	expect(t, events, core.EventComponentDown, core.EventComponentUp)
+}
+
+func TestALongWindowTheTeamDeclaredIsHeldToItsEnd(t *testing.T) {
+	h, hold := newHarness(t), false
+	events := listen(h, &hold)
+	record := windows(h, "mw-team-", 1, 4*3600)
+	record(2, model.VerdictUp)
+	record(200, model.VerdictDown)
+	expect(t, events)
 }

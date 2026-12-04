@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/auth"
+	"github.com/Privasys/container-app-service-monitoring/internal/core"
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
 )
 
@@ -29,9 +30,10 @@ type PlannedWork struct {
 	EndsAt   time.Time
 }
 
-// valid reports whether the work is of a length the platform would plan.
+// valid reports whether the work is of a length the platform would plan: a
+// list that names longer work is ignored, not believed.
 func (w *PlannedWork) valid() bool {
-	return w != nil && w.ID != "" && w.EndsAt.After(w.StartsAt) && w.EndsAt.Sub(w.StartsAt) <= plannedMax
+	return w != nil && w.ID != "" && w.EndsAt.After(w.StartsAt) && w.EndsAt.Sub(w.StartsAt) <= core.PlannedMax
 }
 
 func (w *PlannedWork) covers(now time.Time) bool {
@@ -48,9 +50,6 @@ const (
 	// watches, and the control plane refuses it until it has been
 	// recognised again.
 	plansWaitAtStart = 10 * time.Minute
-	// plannedMax is the longest work that keeps alerts quiet: a list that
-	// names a longer one is ignored, not believed.
-	plannedMax = 2 * time.Hour
 )
 
 // plans is when the platform's list was read. The host's lock guards it.
@@ -124,7 +123,7 @@ func (t *Tenant) recordPlanned(w *PlannedWork) error {
 	if err != nil || svc == nil {
 		return err
 	}
-	id := "mw-" + w.ID
+	id := core.PlatformWindowPrefix + w.ID
 	known, err := t.Mon.MaintenanceBetween(StatusServiceID, w.StartsAt.Unix(), w.EndsAt.Unix())
 	if err != nil {
 		return err

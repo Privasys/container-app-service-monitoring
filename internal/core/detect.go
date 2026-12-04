@@ -5,8 +5,10 @@ package core
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
 	"github.com/Privasys/container-app-service-monitoring/internal/store"
@@ -271,6 +273,17 @@ func (m *Monitor) rollUpComponent(tx *store.Tx, componentID string, updated map[
 		}
 	}
 
+	// Announcements are bounded one by one, and nothing bounds their sum: a
+	// deploy loop, or a control plane that lies, could renew them for ever.
+	// So the platform keeps one outage quiet for PlannedMax and no longer,
+	// by the monitor's own readings. A window the team declared itself is
+	// the length the team chose.
+	if held && st.Verdict == model.VerdictDown && now-st.Since >= int64(PlannedMax.Seconds()) {
+		if held, err = declaredByTeam(tx, component, now); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	if st.Verdict == verdict {
 		if verdict != model.VerdictDown || held ||
 			(st.Flaps > flapThreshold && now-st.FlapsSince <= flapWindow) {
@@ -379,6 +392,34 @@ func (m *Monitor) rollUpComponent(tx *store.Tx, componentID string, updated map[
 
 	ops = append(ops, stateOp(st))
 	return alerts, ops, nil
+}
+
+// PlannedMax is the longest the platform's announcements keep an outage
+// quiet, and the longest single one that is believed.
+const PlannedMax = 2 * time.Hour
+
+// PlatformWindowPrefix begins the id of a maintenance window the platform
+// announced, as opposed to one the app's team declared.
+const PlatformWindowPrefix = "mw-platform-"
+
+// declaredByTeam reports whether a window the team declared covers the
+// component now.
+func declaredByTeam(tx *store.Tx, component *model.Component, now int64) (bool, error) {
+	rows, err := tx.Query("SELECT * FROM `maintenance_windows` WHERE cancelled = FALSE" +
+		" AND starts_at <= " + store.Lit(now) + " AND ends_at > " + store.Lit(now))
+	if err != nil {
+		return false, err
+	}
+	for _, row := range rows {
+		w := maintenanceFromRow(row)
+		if strings.HasPrefix(w.ID, PlatformWindowPrefix) {
+			continue
+		}
+		if len(w.Components) == 0 || slices.Contains(w.Components, component.ID) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // downKey identifies the notification of one outage: the component and

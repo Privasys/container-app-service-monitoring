@@ -111,7 +111,9 @@ Finding that out from next month's report is finding out too late.
 control plane's app list, and goes on the app's record as a window. During any
 window checks go on and are recorded, but nobody is notified and no incident
 opens. A component still down when it ends is notified then. The downtime
-counts, unless the window had the agreed notice.
+counts, unless the window had the agreed notice. However often work is
+announced, an outage that has lasted 2 hours is notified, unless the app's team
+declared a window of its own that covers it.
 
 An alert that would go out on an app list older than 90 seconds waits for a
 fresh one, at most 3 minutes (10 just after the monitor started). A control
