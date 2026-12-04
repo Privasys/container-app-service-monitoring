@@ -24,9 +24,6 @@ on:
   workflow_dispatch:
 
 env:
-  # The RA-TLS client SDK sits beside this repository (a go.mod replace).
-  # Bump it together with the ARG of the same name in the Dockerfile.
-  RA_TLS_CLIENTS_REF: ace05d8d60455c38fa00cbcd4ddd772949ddd4e7
   REGISTRY: ghcr.io
   IMAGE: ghcr.io/privasys/container-app-service-monitoring
 
@@ -41,6 +38,9 @@ jobs:
           cache: true
       - name: Fetch the RA-TLS client SDK
         run: |
+          # The ref the image is built with, so what is tested is what ships.
+          RA_TLS_CLIENTS_REF="$(sed -n 's/^ARG RA_TLS_CLIENTS_REF=//p' Dockerfile)"
+          test -n "$RA_TLS_CLIENTS_REF"
           git clone https://github.com/Privasys/ra-tls-clients ../../platform/ra-tls-clients
           git -C ../../platform/ra-tls-clients checkout "$RA_TLS_CLIENTS_REF"
       - name: Vet
@@ -69,6 +69,9 @@ jobs:
           cache: true
       - name: Fetch the RA-TLS client SDK
         run: |
+          # The ref the image is built with, so what is tested is what ships.
+          RA_TLS_CLIENTS_REF="$(sed -n 's/^ARG RA_TLS_CLIENTS_REF=//p' Dockerfile)"
+          test -n "$RA_TLS_CLIENTS_REF"
           git clone https://github.com/Privasys/ra-tls-clients ../../platform/ra-tls-clients
           git -C ../../platform/ra-tls-clients checkout "$RA_TLS_CLIENTS_REF"
 
@@ -377,6 +380,9 @@ jobs:
           cache: true
       - name: Fetch the RA-TLS client SDK
         run: |
+          # The ref the image is built with, so what is tested is what ships.
+          RA_TLS_CLIENTS_REF="$(sed -n 's/^ARG RA_TLS_CLIENTS_REF=//p' Dockerfile)"
+          test -n "$RA_TLS_CLIENTS_REF"
           git clone https://github.com/Privasys/ra-tls-clients ../../platform/ra-tls-clients
           git -C ../../platform/ra-tls-clients checkout "$RA_TLS_CLIENTS_REF"
       - uses: actions/setup-node@v5
@@ -450,6 +456,23 @@ jobs:
           build-args: VERSION=${{ steps.tag.outputs.tag }}
           tags: ${{ env.IMAGE }}:${{ steps.tag.outputs.tag }}
           labels: org.privasys.manifest=${{ steps.manifest.outputs.json }}
+
+      # The published image itself must hold the key-free identity route: the
+      # runtime drops the older calls, and a release without it would lose
+      # its identity at the control plane.
+      - name: Check the image has the key-free identity route
+        env:
+          REF: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+        run: |
+          docker pull -q "$REF"
+          id="$(docker create "$REF")"
+          docker export "$id" > image.tar
+          docker rm "$id" > /dev/null
+          if ! grep -aq 'api/v1/egress-header-identity' image.tar; then
+            echo "::error::the image does not contain the egress-header-identity route"
+            exit 1
+          fi
+          rm image.tar
 
       - name: Cut GitHub Release (Measurements)
         env:

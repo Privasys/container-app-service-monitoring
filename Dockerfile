@@ -10,8 +10,8 @@
 #
 # The RA-TLS client SDK is a sibling module behind a go.mod replace. It is
 # cloned at a pinned commit so the image builds from this repository
-# alone; bump the ref together with the one in the CI workflow.
-ARG RA_TLS_CLIENTS_REF=a5c458d7601eb88ff4eec357037a9421294d8619
+# alone. This is the only place the ref is set: CI reads it from here.
+ARG RA_TLS_CLIENTS_REF=e8d5041fa00d5aed5de5b535fdd73190c66a56ba
 
 FROM golang:1.25-alpine AS builder
 ARG RA_TLS_CLIENTS_REF
