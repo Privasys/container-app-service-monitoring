@@ -106,6 +106,17 @@ whether the window will leave the agreed service time and why:
 
 Finding that out from next month's report is finding out too late.
 
+**Work the platform announces** needs no declaration. An enclave upgrade
+(30 minutes) or a deploy of one app (10 minutes) reaches the monitor in the
+control plane's app list, and goes on the app's record as a window. During any
+window checks go on and are recorded, but nobody is notified and no incident
+opens. A component still down when it ends is notified then. The downtime
+counts, unless the window had the agreed notice.
+
+An alert that would go out on an app list older than 90 seconds waits for a
+fresh one, at most 3 minutes (10 just after the monitor started). A control
+plane that does not answer never keeps an outage quiet for longer.
+
 **Run an incident.** Detection opens one automatically with the
 triggering readings attached; updates are signed transactions and are
 what the status page renders. Resolution needs a message, like every
