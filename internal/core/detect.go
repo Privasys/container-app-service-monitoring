@@ -280,11 +280,17 @@ func (m *Monitor) rollUpComponent(tx *store.Tx, componentID string, updated map[
 		if err != nil || announced {
 			return nil, nil, err
 		}
-		alert, ops, err := m.raiseDown(tx, component, st, model.VerdictDown, samples, now)
+		// Held until now, so the incident opens now too.
+		incidentID, ops, err := m.openAutoIncident(tx, component, samples, now)
 		if err != nil {
 			return nil, nil, err
 		}
-		return []Alert{alert}, ops, nil
+		st.IncidentID, st.UpdatedAt = incidentID, now
+		alert, alertOps, err := m.raiseDown(tx, component, st, model.VerdictDown, samples, now)
+		if err != nil {
+			return nil, nil, err
+		}
+		return []Alert{alert}, append(append(ops, alertOps...), stateOp(st)), nil
 	}
 
 	previous, downSince := st.Verdict, st.Since
@@ -305,6 +311,10 @@ func (m *Monitor) rollUpComponent(tx *store.Tx, componentID string, updated map[
 	flapping := st.Flaps > flapThreshold
 
 	switch {
+	case verdict == model.VerdictDown && held:
+		// Planned work, not an incident: one opens if it outlasts the work.
+		st.IncidentID = ""
+
 	case verdict == model.VerdictDown:
 		incidentID, incidentOps, err := m.openAutoIncident(tx, component, samples, now)
 		if err != nil {
@@ -312,7 +322,7 @@ func (m *Monitor) rollUpComponent(tx *store.Tx, componentID string, updated map[
 		}
 		ops = append(ops, incidentOps...)
 		st.IncidentID = incidentID
-		if !held && !flapping {
+		if !flapping {
 			alert, alertOps, err := m.raiseDown(tx, component, st, previous, samples, now)
 			if err != nil {
 				return nil, nil, err

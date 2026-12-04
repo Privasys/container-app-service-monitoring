@@ -408,11 +408,15 @@ func startAppSync(ctx context.Context, log *slog.Logger, host *tenancy.Host, pla
 		}
 		out := make([]tenancy.App, 0, len(apps))
 		for _, a := range apps {
+			var planned *tenancy.PlannedWork
+			if w := a.PlannedWork; w != nil {
+				planned = &tenancy.PlannedWork{ID: w.ID, StartsAt: w.StartsAt, EndsAt: w.EndsAt}
+			}
 			out = append(out, tenancy.App{
 				ID: a.ID, Name: a.Name, DisplayName: a.DisplayName,
 				AppType: a.AppType, Hostname: a.Hostname, Deployed: a.Deployed,
 				AccountID: a.AccountID, AccountSlug: a.AccountSlug, AccountName: a.AccountName,
-				Listed: a.Listed,
+				Listed: a.Listed, Planned: planned,
 			})
 		}
 		return out, complete, nil

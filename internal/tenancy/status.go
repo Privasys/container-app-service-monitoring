@@ -29,6 +29,9 @@ type App struct {
 	AccountSlug string
 	AccountName string
 	Listed      bool
+	// Planned is the work the platform is doing on the app now, or on the
+	// host it runs on. Nil when there is none.
+	Planned *PlannedWork
 }
 
 // Account is an account as the app list describes it.
@@ -168,6 +171,7 @@ func (h *Host) Sync(apps []App, complete bool) {
 	}
 	h.mu.Lock()
 	h.apps = byID
+	h.plans.read(h.now())
 	h.mu.Unlock()
 
 	for _, t := range h.List() {
@@ -176,6 +180,9 @@ func (h *Host) Sync(apps []App, complete bool) {
 			h.mu.Lock()
 			delete(h.missing, t.ID)
 			h.mu.Unlock()
+			if err := t.recordPlanned(app.Planned); err != nil {
+				h.log.Error("could not record planned work on an app", "app", t.ID, "error", err)
+			}
 			if changed, err := t.EnsureStatus(app); err != nil {
 				h.log.Error("could not set an app's zero-config status", "app", t.ID, "error", err)
 			} else if changed {
@@ -249,11 +256,17 @@ const syncRetryMax = 10 * time.Minute
 // RunSync lists the apps every interval until ctx ends, starting now.
 func (h *Host) RunSync(ctx context.Context, source AppSource, interval time.Duration) {
 	retry := backoff.New(syncRetry, syncRetryMax)
+	h.mu.Lock()
+	h.plans.start(h.now())
+	h.mu.Unlock()
 	for {
-		wait := interval
+		wait, gap := interval, syncMinGap
 		apps, complete, err := source(ctx)
 		if err != nil {
 			wait = retry.Fail()
+			// A control plane that refuses is not asked again at once,
+			// however many checks fail meanwhile.
+			gap = max(gap, syncRetry/2)
 			h.log.Error("could not list the platform's apps", "error", err, "retry_in", wait.Round(time.Second).String())
 		} else {
 			retry.Succeed()
@@ -269,7 +282,7 @@ func (h *Host) RunSync(ctx context.Context, source AppSource, interval time.Dura
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(syncMinGap):
+			case <-time.After(gap):
 			}
 		}
 	}

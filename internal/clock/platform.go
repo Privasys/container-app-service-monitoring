@@ -274,6 +274,16 @@ type App struct {
 	AccountSlug string `json:"account_slug,omitempty"`
 	AccountName string `json:"account_name,omitempty"`
 	Listed      bool   `json:"listed"`
+	// PlannedWork is the work the platform is doing on the app now, or on
+	// the host it runs on. Nil when there is none.
+	PlannedWork *PlannedWork `json:"planned_work,omitempty"`
+}
+
+// PlannedWork is work the platform announced before it began.
+type PlannedWork struct {
+	ID       string    `json:"id"`
+	StartsAt time.Time `json:"starts_at"`
+	EndsAt   time.Time `json:"ends_at"`
 }
 
 // Apps lists every app on the platform (the app-status right). complete

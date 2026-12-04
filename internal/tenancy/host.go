@@ -116,6 +116,7 @@ type Host struct {
 	// complete listings in a row have not had each hosted app.
 	apps    map[string]App
 	missing map[string]int
+	plans   plans
 	ctx     context.Context
 	closed  bool
 }
@@ -361,12 +362,16 @@ func (h *Host) open(id string, create bool) (*Tenant, error) {
 	if h.opts.Configure != nil {
 		h.opts.Configure(t)
 	}
-	mon.SetHooks(core.Hooks{OnAlert: func(a core.Alert) {
-		t.Sender.Enqueue(a)
-		if t.OnCall != nil {
-			t.OnCall.HandleAlert(a)
-		}
-	}})
+	mon.SetHooks(core.Hooks{
+		OnAlert: func(a core.Alert) {
+			t.Sender.Enqueue(a)
+			if t.OnCall != nil {
+				t.OnCall.HandleAlert(a)
+			}
+		},
+		OnFailing:  h.checkPlans,
+		HoldAlerts: func() bool { return h.holdAlerts(id) },
+	})
 	if err := recordBoot(mon); err != nil {
 		h.log.Error("could not record an app's boot", "app", id, "error", err)
 	}
