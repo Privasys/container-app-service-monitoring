@@ -29,7 +29,10 @@ import (
 //
 // Maintenance suppresses notification, never observation. Readings
 // continue and are recorded through a declared window, marked as taken
-// inside it. Only the alerting and the arithmetic change.
+// inside it. Only the alerting and the arithmetic change. And it only
+// holds the notification back: a component still down when the window
+// closes is notified then, or an outage that began during planned work
+// and never ended would be heard of by nobody.
 
 // Alert is a notification the monitor decided to send.
 type Alert struct {
@@ -122,6 +125,11 @@ func (m *Monitor) detect(tx *store.Tx, samples []model.Sample, now int64) ([]Ale
 		// first reading after a restart, so a service that came back
 		// while the monitor was down is noticed.
 		if before == "" {
+			touchedComponents[s.ComponentID] = true
+		}
+		// A component that is still down is looked at on every reading: its
+		// notification may have been held back, and fall due now.
+		if st.Verdict == model.VerdictDown {
 			touchedComponents[s.ComponentID] = true
 		}
 	}
@@ -252,11 +260,34 @@ func (m *Monitor) rollUpComponent(tx *store.Tx, componentID string, updated map[
 	if st == nil {
 		st = &model.State{Subject: componentID, Kind: model.StateComponent, Verdict: model.VerdictUp, Since: now}
 	}
-	if st.Verdict == verdict {
-		return nil, nil, nil
+
+	// Was this observed inside a declared maintenance window, or while the
+	// platform may be doing planned work? If so the state still moves and is
+	// still recorded; only the notification is held back.
+	held := m.hooks.HoldAlerts != nil && m.hooks.HoldAlerts()
+	for _, s := range samples {
+		if s.ComponentID == componentID && s.InMaintenance {
+			held = true
+		}
 	}
 
-	previous := st.Verdict
+	if st.Verdict == verdict {
+		if verdict != model.VerdictDown || held ||
+			(st.Flaps > flapThreshold && now-st.FlapsSince <= flapWindow) {
+			return nil, nil, nil
+		}
+		announced, err := downAnnounced(tx, componentID, st.Since)
+		if err != nil || announced {
+			return nil, nil, err
+		}
+		alert, ops, err := m.raiseDown(tx, component, st, model.VerdictDown, samples, now)
+		if err != nil {
+			return nil, nil, err
+		}
+		return []Alert{alert}, ops, nil
+	}
+
+	previous, downSince := st.Verdict, st.Since
 	st.Verdict = verdict
 	st.Since = now
 	st.UpdatedAt = now
@@ -271,15 +302,6 @@ func (m *Monitor) rollUpComponent(tx *store.Tx, componentID string, updated map[
 	ops := []model.WriteOp{}
 	var alerts []Alert
 
-	// Was this change observed inside a declared maintenance window? If
-	// so the state still moves and is still recorded; only the
-	// notification is held back.
-	inMaintenance := false
-	for _, s := range samples {
-		if s.ComponentID == componentID && s.InMaintenance {
-			inMaintenance = true
-		}
-	}
 	flapping := st.Flaps > flapThreshold
 
 	switch {
@@ -290,16 +312,8 @@ func (m *Monitor) rollUpComponent(tx *store.Tx, componentID string, updated map[
 		}
 		ops = append(ops, incidentOps...)
 		st.IncidentID = incidentID
-		if !inMaintenance && !flapping {
-			alert, alertOps, err := m.raise(tx, component.ServiceID, EventComponentDown, componentID,
-				fmt.Sprintf("%s:%s:%d", componentID, model.VerdictDown, now),
-				map[string]any{
-					"component": component.Name, "component_id": componentID,
-					"previous": previous, "current": verdict,
-					"incident_id": incidentID,
-					"detail":      detailOf(samples, componentID),
-					"since":       now,
-				}, now)
+		if !held && !flapping {
+			alert, alertOps, err := m.raiseDown(tx, component, st, previous, samples, now)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -315,7 +329,14 @@ func (m *Monitor) rollUpComponent(tx *store.Tx, componentID string, updated map[
 			}
 			ops = append(ops, resolveOps...)
 		}
-		if !inMaintenance && !flapping {
+		// The recovery is told to exactly those who were told of the outage,
+		// whatever is planned now: otherwise their page stays open and
+		// escalates about something that is fixed.
+		announced, err := downAnnounced(tx, componentID, downSince)
+		if err != nil {
+			return nil, nil, err
+		}
+		if announced {
 			alert, alertOps, err := m.raise(tx, component.ServiceID, EventComponentUp, componentID,
 				fmt.Sprintf("%s:%s:%d", componentID, model.VerdictUp, now),
 				map[string]any{
@@ -332,7 +353,7 @@ func (m *Monitor) rollUpComponent(tx *store.Tx, componentID string, updated map[
 		st.IncidentID = ""
 	}
 
-	if flapping && st.Flaps == flapThreshold+1 && !inMaintenance {
+	if flapping && st.Flaps == flapThreshold+1 && !held {
 		alert, alertOps, err := m.raise(tx, component.ServiceID, EventFlapping, componentID,
 			fmt.Sprintf("%s:flapping:%d", componentID, st.FlapsSince),
 			map[string]any{
@@ -348,6 +369,33 @@ func (m *Monitor) rollUpComponent(tx *store.Tx, componentID string, updated map[
 
 	ops = append(ops, stateOp(st))
 	return alerts, ops, nil
+}
+
+// downKey identifies the notification of one outage: the component and
+// when it went down.
+func downKey(componentID string, since int64) string {
+	return fmt.Sprintf("%s:%s:%d", componentID, model.VerdictDown, since)
+}
+
+// downAnnounced reports whether the outage that began at since has been
+// notified.
+func downAnnounced(tx *store.Tx, componentID string, since int64) (bool, error) {
+	row, err := tx.QueryOne("SELECT id FROM `alerts` WHERE dedup_key = " +
+		store.Lit(downKey(componentID, since)) + " LIMIT 1")
+	return row != nil, err
+}
+
+// raiseDown notifies the outage st describes.
+func (m *Monitor) raiseDown(tx *store.Tx, component *model.Component, st *model.State, previous string,
+	samples map[string]model.Sample, now int64) (Alert, []model.WriteOp, error) {
+	return m.raise(tx, component.ServiceID, EventComponentDown, component.ID, downKey(component.ID, st.Since),
+		map[string]any{
+			"component": component.Name, "component_id": component.ID,
+			"previous": previous, "current": model.VerdictDown,
+			"incident_id": st.IncidentID,
+			"detail":      detailOf(samples, component.ID),
+			"since":       st.Since,
+		}, now)
 }
 
 func detailOf(samples map[string]model.Sample, componentID string) string {

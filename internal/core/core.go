@@ -79,6 +79,15 @@ type Hooks struct {
 	// happens outside the ledger transaction, and its attempts are
 	// recorded by a later call to RecordDelivery.
 	OnAlert func(alert Alert)
+	// OnFailing is called after a tick with a failed reading, before any
+	// threshold is crossed, so what decides HoldAlerts can be refreshed in
+	// time.
+	OnFailing func()
+	// HoldAlerts reports whether notifications wait for now: the outage may
+	// be planned work. It is asked inside the ledger transaction, so it must
+	// answer from memory. A held outage is notified as soon as it answers
+	// false and the component is still down.
+	HoldAlerts func() bool
 }
 
 // Config is what the configure call established.

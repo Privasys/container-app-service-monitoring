@@ -100,6 +100,14 @@ func (m *Monitor) RecordSamples(samples []model.Sample) (*model.Transaction, []A
 			m.hooks.OnAlert(a)
 		}
 	}
+	if m.hooks.OnFailing != nil {
+		for _, s := range samples {
+			if s.Verdict == model.VerdictDown && !s.Manual {
+				m.hooks.OnFailing()
+				break
+			}
+		}
+	}
 	return tr, alerts, nil
 }
 
