@@ -561,7 +561,12 @@ func (d *Dispatcher) resolve(ctx context.Context, componentID, gone string) {
 		return
 	}
 	page.State, page.ClosedAt = PageResolved, now
-	page.log(now, "resolved", "", "")
+	// The record says how the page ended, whether or not anybody was told.
+	if gone != "" {
+		page.log(now, "unwatched", "", gone)
+	} else {
+		page.log(now, "resolved", "", "")
+	}
 	told := map[string]bool{}
 	for _, s := range page.Forms {
 		told[s.Sub] = true

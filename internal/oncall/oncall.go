@@ -344,8 +344,10 @@ type Page struct {
 }
 
 func (p *Page) log(at int64, what, sub string, detail string) {
+	// Full: the opening stays, and the oldest entry after it makes room, so
+	// the newest, how the page ended among them, are always kept.
 	if len(p.History) >= maxHistory {
-		return
+		p.History = append(p.History[:1], p.History[2:]...)
 	}
 	p.History = append(p.History, Entry{At: at, What: what, Sub: sub, Level: p.Level, Detail: detail})
 }

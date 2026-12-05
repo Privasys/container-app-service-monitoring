@@ -424,6 +424,11 @@ func TestAnUrgentNoticeDoesNotEndInSilence(t *testing.T) {
 		t.Fatalf("reminders: %v", h.wallet.messages)
 	}
 	h.d.Unwatch(ctx, "fleet:g", "No live key is recorded on it.")
+	for _, p := range h.d.Store.Pages(0) {
+		if last := p.History[len(p.History)-1]; p.ComponentID == "fleet:g" && (last.What != "unwatched" || last.Detail == "") {
+			t.Fatalf("the record does not say how the page ended: %+v", last)
+		}
+	}
 	if last := h.wallet.messages[len(h.wallet.messages)-1]; !strings.HasSuffix(last, ":No longer watched: g") {
 		t.Fatalf("message at the end: %s", last)
 	}
