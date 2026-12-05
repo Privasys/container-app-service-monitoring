@@ -127,6 +127,12 @@ arithmetic in the other direction. Both are exercised in CI on every
 push, in both directions, and the build fails if either tampered
 document verifies.
 
+## What a checkpoint says
+
+A checkpoint signs the version, the root and the history head of the record, which bind its whole state. It also carries a short summary for people reading it: the number of the last transaction (transactions are never deleted, so this is how many there are), and how many monitors are switched on, incidents and reports there are. From v0.1.37 it no longer counts the readings: that count read the whole history with the record locked. Older checkpoints, which have the count, still verify.
+
+A checkpoint is issued every six hours and when the monitor stops. A stop has eight seconds; the stop itself is always recorded, and the checkpoint of an app whose turn comes after that time waits for the next one.
+
 ## Audit and then prune
 
 Readings are kept for the retention window and then removed by a signed

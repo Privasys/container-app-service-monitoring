@@ -243,10 +243,11 @@ func (h *Host) Close(by time.Time) {
 	h.tenants = map[string]*Tenant{}
 	h.mu.Unlock()
 	for _, t := range all {
-		// The checkpoint is evidence, and is issued again every six hours;
-		// a record closed cleanly is what matters at a stop.
+		// The stop is always recorded: it shows the monitor was stopped, not
+		// killed. The checkpoint is issued again every six hours, and only
+		// what fits in the time left is anchored now.
+		_ = t.Mon.RecordRuntimeEvent(model.EventShutdown, "the monitor is stopping")
 		if by.IsZero() || time.Now().Before(by) {
-			_ = t.Mon.RecordRuntimeEvent(model.EventShutdown, "the monitor is stopping")
 			if _, err := t.Mon.IssueCheckpoint(core.ReasonScheduled); err != nil {
 				h.log.Error("could not anchor an app's state on shutdown", "app", t.ID, "error", err)
 			}
