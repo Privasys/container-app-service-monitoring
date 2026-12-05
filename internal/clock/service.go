@@ -26,7 +26,7 @@ const DefaultInterval = 5 * time.Minute
 
 // PlatformAPI is the part of the control plane the service uses.
 type PlatformAPI interface {
-	Enclaves(ctx context.Context) ([]Enclave, error)
+	Enclaves(ctx context.Context) (Listing, error)
 	Quarantine(ctx context.Context, enclaveID, reason string, evidence map[string]any) (int, error)
 	Release(ctx context.Context, enclaveID, reason string, evidence map[string]any) (int, error)
 	AttestationCredentials(ctx context.Context) (server, token string, expires time.Time, err error)
@@ -74,6 +74,7 @@ type Service struct {
 	platform PlatformAPI
 	poller   Poller
 	enclaves map[string]Enclave
+	groups   []VaultGroup
 	listedAt time.Time
 	// listing is the fetch of the enclave list in flight, if any, and
 	// listTried when the last one started.

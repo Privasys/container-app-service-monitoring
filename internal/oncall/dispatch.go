@@ -125,10 +125,45 @@ func (d *Dispatcher) process(ctx context.Context, a core.Alert) {
 // Open starts paging for an outage, unless one is already open for the
 // component.
 func (d *Dispatcher) Open(ctx context.Context, incidentID, componentID, component, detail string) {
+	d.open(ctx, Page{IncidentID: incidentID, ComponentID: componentID, Component: component, Detail: detail})
+}
+
+// Notice is something to page about that is not an outage of the app.
+type Notice struct {
+	// Key names it: one page per key at a time.
+	Key     string
+	Title   string
+	Subject string
+	Detail  string
+	Advice  string
+	Urgent  bool
+}
+
+// OpenNotice starts paging for a notice, unless a page for it is open.
+func (d *Dispatcher) OpenNotice(ctx context.Context, n Notice) {
+	d.open(ctx, Page{ComponentID: n.Key, Component: n.Subject, Detail: n.Detail,
+		Title: n.Title, Advice: n.Advice, Urgent: n.Urgent})
+}
+
+// Unresolved lists the keys beginning with prefix that have a page which did
+// not end: open, taken, or tried on everybody with no answer.
+func (d *Dispatcher) Unresolved(prefix string) []string {
+	d.Store.mu.Lock()
+	defer d.Store.mu.Unlock()
+	var out []string
+	for _, p := range d.Store.st.Pages {
+		if p.State != PageResolved && strings.HasPrefix(p.ComponentID, prefix) {
+			out = append(out, p.ComponentID)
+		}
+	}
+	return out
+}
+
+func (d *Dispatcher) open(ctx context.Context, page Page) {
 	now := d.now()
 	d.Store.mu.Lock()
 	for _, p := range d.Store.st.Pages {
-		if p.ComponentID == componentID && (p.State == PageOpen || p.State == PageTaken) {
+		if p.ComponentID == page.ComponentID && (p.State == PageOpen || p.State == PageTaken) {
 			d.Store.mu.Unlock()
 			return
 		}
@@ -139,13 +174,14 @@ func (d *Dispatcher) Open(ctx context.Context, incidentID, componentID, componen
 		d.Log.Error("could not open a page", "error", err)
 		return
 	}
-	page := &Page{
-		ID: id, IncidentID: incidentID, ComponentID: componentID, Component: component,
-		Detail: detail, State: PageOpen, Level: LevelOnCall,
-		OpenedAt: now.Unix(), LevelAt: now.Unix(), Forms: map[string]Sent{},
+	page.ID, page.State, page.Level = id, PageOpen, LevelOnCall
+	if page.Urgent {
+		// Everybody is told now, so what is left to wait for is the last level.
+		page.Level = LevelLeads
 	}
-	page.log(now.Unix(), "opened", "", detail)
-	d.Store.st.Pages = append(d.Store.st.Pages, page)
+	page.OpenedAt, page.LevelAt, page.Forms = now.Unix(), now.Unix(), map[string]Sent{}
+	page.log(now.Unix(), "opened", "", page.Detail)
+	d.Store.st.Pages = append(d.Store.st.Pages, &page)
 	d.Store.pruneLocked()
 	d.saveOrLog()
 	d.Store.mu.Unlock()
@@ -199,6 +235,9 @@ func (d *Dispatcher) sendLevel(ctx context.Context, pageID string) {
 		plan, prefs = Effective(plan, prefs, d.accountStore())
 
 		people := Recipients(level, team, plan, prefs, now)
+		if snapshot.Urgent && level == LevelLeads {
+			people = everybody(team, plan, prefs, now)
+		}
 		if level == LevelPlatform {
 			people = d.platformLeads(ctx, pageID)
 		}
@@ -219,6 +258,21 @@ func (d *Dispatcher) sendLevel(ctx context.Context, pageID string) {
 			return
 		}
 	}
+}
+
+// everybody is who the levels before the platform's reach, together.
+func everybody(team []Member, plan Plan, prefs map[string]Preference, now time.Time) []Member {
+	var out []Member
+	seen := map[string]bool{}
+	for _, level := range []int{LevelOnCall, LevelTeam, LevelLeads} {
+		for _, m := range Recipients(level, team, plan, prefs, now) {
+			if !seen[m.Sub] {
+				seen[m.Sub] = true
+				out = append(out, m)
+			}
+		}
+	}
+	return out
 }
 
 // platformLeads is who the last level reaches. Without them the page ends
@@ -437,7 +491,7 @@ func (d *Dispatcher) Resolve(ctx context.Context, componentID string) {
 	for _, s := range page.Forms {
 		told[s.Sub] = true
 	}
-	component, id := page.Component, page.ID
+	component, id, notice := page.Component, page.ID, page.Title
 	prefs := d.Store.prefsLocked()
 	d.saveOrLog()
 	d.Store.mu.Unlock()
@@ -445,6 +499,9 @@ func (d *Dispatcher) Resolve(ctx context.Context, componentID string) {
 
 	title := fmt.Sprintf("%s has recovered", d.name())
 	body := fmt.Sprintf("%s is answering again.", component)
+	if notice != "" {
+		title, body = clip("Over: "+notice, 180), component
+	}
 	for sub := range told {
 		if d.Wallet == nil {
 			break
@@ -514,10 +571,17 @@ func (d *Dispatcher) buildForm(formID string, p *Page) (string, error) {
 	if p.Detail != "" {
 		fields = append(fields, map[string]string{"label": "What failed", "value": clip(p.Detail, 200)})
 	}
+	title, text := d.name()+" is down", "Will you take this incident? Declining passes it on."
+	if p.Title != "" {
+		title = p.Title
+	}
+	if p.Advice != "" {
+		text = p.Advice + " " + text
+	}
 	raw, err := json.Marshal(map[string]any{
-		"v": 1, "id": formID, "title": clip(d.name()+" is down", 80),
+		"v": 1, "id": formID, "title": clip(title, 80),
 		"blocks": []any{
-			map[string]any{"type": "text", "text": "Will you take this incident? Declining passes it on."},
+			map[string]any{"type": "text", "text": text},
 			map[string]any{"type": "fields", "items": fields},
 		},
 		"actions": []map[string]string{
@@ -535,7 +599,15 @@ func (d *Dispatcher) buildForm(formID string, p *Page) (string, error) {
 func (d *Dispatcher) pageEmail(p *Page) (subject, body string) {
 	subject = clip(d.name()+" is down: "+p.Component, 180)
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s has stopped answering.\n\n", d.name())
+	if p.Title != "" {
+		subject = clip(p.Title+": "+p.Component, 180)
+		fmt.Fprintf(&b, "%s.\n\n", p.Title)
+		if p.Advice != "" {
+			fmt.Fprintf(&b, "%s\n\n", p.Advice)
+		}
+	} else {
+		fmt.Fprintf(&b, "%s has stopped answering.\n\n", d.name())
+	}
 	fmt.Fprintf(&b, "Component: %s\nSince: %s\n", p.Component, time.Unix(p.OpenedAt, 0).UTC().Format(time.RFC1123))
 	if p.Detail != "" {
 		fmt.Fprintf(&b, "What failed: %s\n", p.Detail)

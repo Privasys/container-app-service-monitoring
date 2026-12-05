@@ -278,7 +278,8 @@ func TestTheListCarriesTheClockConfigVersions(t *testing.T) {
 	defer srv.Close()
 	identity := func(context.Context, []byte) ([]byte, []byte, error) { return []byte("cert"), []byte("quote"), nil }
 	p := NewPlatform(srv.URL, identity, time.Now)
-	list, err := p.Enclaves(context.Background())
+	got, err := p.Enclaves(context.Background())
+	list := got.Enclaves
 	if err != nil || len(list) != 2 {
 		t.Fatalf("%+v %v", list, err)
 	}
@@ -290,7 +291,8 @@ func TestTheListCarriesTheClockConfigVersions(t *testing.T) {
 	}
 
 	body = `{"enclaves":[{"id":"b","kind":"enclave","name":"m6","tee_type":"tdx","gateway_host":"192.0.2.6","port":443}]}`
-	list, err = p.Enclaves(context.Background())
+	got, err = p.Enclaves(context.Background())
+	list = got.Enclaves
 	if err != nil || len(list) != 1 || list[0].ClockArmed() || list[0].ClockNeverConfigured() {
 		t.Fatalf("an older control plane: %+v %v", list, err)
 	}

@@ -320,20 +320,26 @@ type Entry struct {
 
 // Page is one outage being put in front of people.
 type Page struct {
-	ID          string          `json:"id"`
-	IncidentID  string          `json:"incident_id,omitempty"`
-	ComponentID string          `json:"component_id"`
-	Component   string          `json:"component"`
-	Detail      string          `json:"detail,omitempty"`
-	State       string          `json:"state"`
-	Level       int             `json:"level"`
-	OpenedAt    int64           `json:"opened_at"`
-	LevelAt     int64           `json:"level_at"`
-	TakenBy     string          `json:"taken_by,omitempty"`
-	TakenAt     int64           `json:"taken_at,omitempty"`
-	ClosedAt    int64           `json:"closed_at,omitempty"`
-	Forms       map[string]Sent `json:"forms,omitempty"`
-	History     []Entry         `json:"history,omitempty"`
+	ID          string `json:"id"`
+	IncidentID  string `json:"incident_id,omitempty"`
+	ComponentID string `json:"component_id"`
+	Component   string `json:"component"`
+	Detail      string `json:"detail,omitempty"`
+	// Title replaces "<app> is down" on a page that is not about the app
+	// itself, and Advice is what to do, or not to do, about it.
+	Title  string `json:"title,omitempty"`
+	Advice string `json:"advice,omitempty"`
+	// Urgent reaches everybody at once, away or not.
+	Urgent   bool            `json:"urgent,omitempty"`
+	State    string          `json:"state"`
+	Level    int             `json:"level"`
+	OpenedAt int64           `json:"opened_at"`
+	LevelAt  int64           `json:"level_at"`
+	TakenBy  string          `json:"taken_by,omitempty"`
+	TakenAt  int64           `json:"taken_at,omitempty"`
+	ClosedAt int64           `json:"closed_at,omitempty"`
+	Forms    map[string]Sent `json:"forms,omitempty"`
+	History  []Entry         `json:"history,omitempty"`
 }
 
 func (p *Page) log(at int64, what, sub string, detail string) {

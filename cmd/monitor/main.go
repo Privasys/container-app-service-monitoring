@@ -44,6 +44,7 @@ import (
 	"github.com/Privasys/container-app-service-monitoring/internal/clock/timesource"
 	"github.com/Privasys/container-app-service-monitoring/internal/config"
 	"github.com/Privasys/container-app-service-monitoring/internal/core"
+	"github.com/Privasys/container-app-service-monitoring/internal/fleet"
 	"github.com/Privasys/container-app-service-monitoring/internal/journey"
 	"github.com/Privasys/container-app-service-monitoring/internal/keys"
 	"github.com/Privasys/container-app-service-monitoring/internal/mail"
@@ -308,6 +309,16 @@ func run(log *slog.Logger) error {
 		publishExtensions(ctx, log, manager, mon, material, host)
 	}
 	startAppSync(ctx, log, host, platformAPI)
+	if platformAPI != nil && cfg.AppID != "" {
+		watcher := &fleet.Watcher{Fleet: clockSvc.Survey, Log: log, Pager: func() fleet.Pager {
+			t, err := host.Get(cfg.AppID)
+			if err != nil || t.OnCall == nil {
+				return nil
+			}
+			return t.OnCall
+		}}
+		go watcher.Run(ctx)
+	}
 	if platformAPI != nil && cfg.AppID != "" {
 		go watchMailCertificate(ctx, log, filepath.Join(cfg.DataDir, "mail"), mailCred, host, platformAPI, cfg.AppID,
 			func(ctx context.Context, to, subject, body string) error {

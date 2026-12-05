@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Privasys/container-app-service-monitoring/internal/core"
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
 )
 
@@ -48,6 +49,9 @@ type Enclave struct {
 	ClockConfigVersion int64  `json:"clock_config_version"`
 	Quarantined        bool   `json:"quarantined"`
 	QuarantineReason   string `json:"quarantine_reason,omitempty"`
+	// PlannedWork is work the platform announced on the host. Nil when there
+	// is none.
+	PlannedWork *PlannedWork `json:"planned_work,omitempty"`
 
 	// ClockConfigCurrent is the version of the clock config the control
 	// plane has set now, from the list this entry came in, and
@@ -190,15 +194,47 @@ func (p *Platform) do(ctx context.Context, method, path string, body any, out an
 	return resp.StatusCode, nil
 }
 
+// VaultGroup is a vault constellation that still holds live keys, and which
+// of its members the control plane gets an attested answer from.
+type VaultGroup struct {
+	ID        string        `json:"id"`
+	Name      string        `json:"name"`
+	Needed    int           `json:"needed"`
+	Total     int           `json:"total"`
+	Answering int           `json:"answering"`
+	CheckedAt time.Time     `json:"checked_at"`
+	Members   []VaultMember `json:"members"`
+}
+
+// VaultMember is one member of a group. ID is the one the enclave list uses.
+type VaultMember struct {
+	ID           string     `json:"id"`
+	Name         string     `json:"name"`
+	Answering    bool       `json:"answering"`
+	FailingSince *time.Time `json:"failing_since,omitempty"`
+	Reason       string     `json:"reason,omitempty"`
+	// Lost is set by an operator who declared the member gone.
+	Lost bool `json:"lost,omitempty"`
+}
+
+// Listing is the platform's answer about its fleet.
+type Listing struct {
+	Enclaves []Enclave
+	// Groups is nil when the control plane did not say (one older than the
+	// field, or one whose check could not run), and empty when there is none.
+	Groups []VaultGroup
+}
+
 // Enclaves lists the active enclaves, each stamped with the current clock
-// config version the list carries.
-func (p *Platform) Enclaves(ctx context.Context) ([]Enclave, error) {
+// config version the list carries, and the vault groups.
+func (p *Platform) Enclaves(ctx context.Context) (Listing, error) {
 	var out struct {
-		Current  *int64    `json:"clock_config_current_version"`
-		Enclaves []Enclave `json:"enclaves"`
+		Current  *int64       `json:"clock_config_current_version"`
+		Enclaves []Enclave    `json:"enclaves"`
+		Groups   []VaultGroup `json:"vault_groups"`
 	}
 	if _, err := p.do(ctx, http.MethodGet, "/api/v1/platform/enclaves", nil, &out); err != nil {
-		return nil, err
+		return Listing{}, err
 	}
 	if out.Current != nil {
 		for i := range out.Enclaves {
@@ -206,7 +242,7 @@ func (p *Platform) Enclaves(ctx context.Context) ([]Enclave, error) {
 			out.Enclaves[i].ClockConfigKnown = true
 		}
 	}
-	return out.Enclaves, nil
+	return Listing{Enclaves: out.Enclaves, Groups: out.Groups}, nil
 }
 
 // quarantineBody is what a quarantine or a release carries.
@@ -284,6 +320,13 @@ type PlannedWork struct {
 	ID       string    `json:"id"`
 	StartsAt time.Time `json:"starts_at"`
 	EndsAt   time.Time `json:"ends_at"`
+}
+
+// Covers reports whether the work is going on at now. Work longer than the
+// platform would plan is ignored, not believed.
+func (w *PlannedWork) Covers(now time.Time) bool {
+	return w != nil && w.ID != "" && w.EndsAt.Sub(w.StartsAt) <= core.PlannedMax &&
+		!now.Before(w.StartsAt) && now.Before(w.EndsAt)
 }
 
 // Apps lists every app on the platform (the app-status right). complete

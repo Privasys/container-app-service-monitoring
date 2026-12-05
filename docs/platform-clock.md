@@ -329,6 +329,22 @@ coordinates of the change, to the clock's callback:
 | `clock.unconfigured_unreachable` | an enclave without the current clock config gave no answer to two polls in a row |
 | `clock.unconfigured_recovered` | a clean poll after one of the two above, or the enclave took the config |
 
+## Pages
+
+The alerts above go to a callback. People are told by the on-call of the monitor's own app, whose team runs the platform (`internal/fleet`). Once a minute the open pages are brought in line with what is wrong:
+
+| Page | When | Who |
+| --- | --- | --- |
+| a platform enclave needs attention | it is quarantined by this monitor, an alert stands on it, or it did not answer several polls in a row | on call, then as usual |
+| a platform vault needs attention | an alert stands on it, or the control plane gets no attested answer from it; not once an operator has declared it lost | on call, then as usual |
+| one vault from losing keys | a group with live keys has exactly as many vaults answering as it needs | everybody at once |
+| vault keys cannot be read | fewer answer than it needs | everybody at once |
+| the vaults are not being checked | the control plane's last check is over 15 minutes old | on call, then as usual |
+
+A page for an enclave waits while work is announced on its host, for two hours at most. The pages about a group never wait. A page closes when its cause is over, and only on a list read in the last five minutes.
+
+Monitoring has to be turned on for the monitor's own app, or there is nobody to page, and the log says so. The wallet is reached through the control plane: while it is down, nobody can be paged. The monitor cannot page about the host it runs on.
+
 ## The record
 
 Everything is ledgered, in five tables: `clock_readings` (one row per

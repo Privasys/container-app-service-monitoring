@@ -63,10 +63,11 @@ func (s *Service) refreshList(ctx context.Context, force bool) error {
 		cancel()
 		s.mu.Lock()
 		if err == nil {
-			s.enclaves = make(map[string]Enclave, len(listed))
-			for _, e := range listed {
+			s.enclaves = make(map[string]Enclave, len(listed.Enclaves))
+			for _, e := range listed.Enclaves {
 				s.enclaves[e.ID] = e
 			}
+			s.groups = listed.Groups
 			s.listedAt = time.Now()
 		}
 		f.err = err

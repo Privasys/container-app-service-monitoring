@@ -359,3 +359,32 @@ func TestChoicesSurviveARestartAndCanBeForgotten(t *testing.T) {
 		t.Fatalf("default: %+v", got)
 	}
 }
+
+func TestAnUrgentNoticeReachesEverybodyAtOnceAndSaysWhatItIs(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, Plan{Rotation: []string{"ada"}, PeriodDays: 7, StartAt: monday9.Unix(), AckMinutes: 5},
+		Preference{Sub: "ada", Wallet: true, Email: "ada@example.org", When: WhenOnCall})
+	n := Notice{Key: "fleet:group:g:margin", Title: "One vault from losing keys", Subject: "group g",
+		Detail: "2 of 4 answer, 2 needed", Advice: "Do not touch the remaining ones.", Urgent: true}
+	h.d.OpenNotice(ctx, n)
+	for _, sub := range []string{"ada", "bo", "lead"} {
+		if len(h.wallet.forms[sub]) != 1 {
+			t.Fatalf("%s got %d forms", sub, len(h.wallet.forms[sub]))
+		}
+	}
+	form := h.wallet.forms["ada"][0]
+	if !strings.Contains(form, n.Title) || !strings.Contains(form, n.Advice) || strings.Contains(form, "is down") {
+		t.Fatalf("form: %s", form)
+	}
+	if len(h.mails) != 1 || h.mails[0] != "ada@example.org:One vault from losing keys: group g" {
+		t.Fatalf("mails: %v", h.mails)
+	}
+	if got := h.d.Unresolved("fleet:"); len(got) != 1 || got[0] != n.Key {
+		t.Fatalf("unresolved: %v", got)
+	}
+	h.d.Resolve(ctx, n.Key)
+	if len(h.d.Unresolved("fleet:")) != 0 || len(h.wallet.messages) != 3 ||
+		!strings.HasSuffix(h.wallet.messages[0], ":Over: "+n.Title) {
+		t.Fatalf("messages: %v", h.wallet.messages)
+	}
+}

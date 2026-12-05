@@ -1,0 +1,257 @@
+// Copyright (c) Privasys. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0. See LICENSE.
+
+// Package fleet pages the platform's team when one of the platform's own
+// runtimes is lost: an enclave, a vault, or so many vaults of a group that
+// one more loss, or none, separates its keys from being unreadable.
+//
+// What is wrong is worked out afresh from the fleet's state every time, and
+// the open pages are brought in line with it. So a page missed while the
+// monitor was down is sent when it is back, and one whose cause ended then is
+// closed.
+package fleet
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/Privasys/container-app-service-monitoring/internal/clock"
+	"github.com/Privasys/container-app-service-monitoring/internal/core"
+	"github.com/Privasys/container-app-service-monitoring/internal/oncall"
+)
+
+const (
+	prefix        = "fleet:"
+	enclaveKey    = prefix + "enclave:"
+	vaultKey      = prefix + "vault:"
+	groupKey      = prefix + "group:"
+	vaultCheckKey = prefix + "vault-check"
+
+	// interval is how often the pages are brought in line.
+	interval = time.Minute
+	// checkStale is how old the control plane's own check of the vaults may
+	// be before its silence is itself paged about.
+	checkStale = 15 * time.Minute
+	// listStale is how old the fleet's list may be and still close a page.
+	listStale = 5 * time.Minute
+)
+
+// problem is one thing to page about.
+type problem struct {
+	oncall.Notice
+	// planned is true while work announced on the host explains it.
+	planned bool
+}
+
+// assess works out what is wrong with the fleet at now. unknown reports the
+// keys nothing can be said about: their pages stay as they are.
+func assess(f clock.Survey, now time.Time) (problems map[string]problem, unknown func(key string) bool) {
+	problems = map[string]problem{}
+	listed := map[string]bool{}
+	var silent []string
+	add := func(p problem) { problems[p.Key] = p }
+
+	for _, e := range f.Enclaves {
+		what, key := "enclave", enclaveKey+e.ID
+		if e.IsVault() {
+			what, key = "vault", vaultKey+e.ID
+		}
+		listed[key] = true
+		reason := ""
+		if a, ok := f.Standing[e.ID]; ok {
+			reason = a.Reason
+		}
+		if st := f.States[e.ID]; st.Quarantined {
+			reason = st.QuarantineReason
+		} else if reason == "" && st.FailedPolls >= clock.MaxFailedPolls {
+			reason = "no answer to several polls in a row"
+		}
+		if reason == "" {
+			continue
+		}
+		add(problem{
+			Notice: oncall.Notice{
+				Key: key, Title: "A platform " + what + " needs attention",
+				Subject: e.Name, Detail: reason,
+			},
+			planned: e.PlannedWork.Covers(now),
+		})
+	}
+
+	stale := ""
+	for _, g := range f.Groups {
+		if now.Sub(g.CheckedAt) > checkStale {
+			stale = g.Name
+			silent = append(silent, groupKey+g.ID+":")
+			for _, m := range g.Members {
+				silent = append(silent, vaultKey+m.ID)
+			}
+			continue
+		}
+		for _, m := range g.Members {
+			// A member declared lost is known to be. What its loss means
+			// still shows in the group.
+			if m.Lost {
+				delete(problems, vaultKey+m.ID)
+				continue
+			}
+			if _, known := problems[vaultKey+m.ID]; m.Answering || known {
+				continue
+			}
+			detail := "no attested answer"
+			if m.Reason != "" {
+				detail = m.Reason
+			}
+			add(problem{Notice: oncall.Notice{
+				Key: vaultKey + m.ID, Title: "A platform vault needs attention",
+				Subject: m.Name, Detail: detail,
+			}})
+		}
+		count := fmt.Sprintf("%d of %d vaults answer, %d needed", g.Answering, g.Total, g.Needed)
+		switch {
+		case g.Answering < g.Needed:
+			add(problem{Notice: oncall.Notice{
+				Key: groupKey + g.ID + ":lost", Title: "Vault keys cannot be read", Subject: g.Name,
+				Detail: count, Urgent: true,
+				Advice: "Do not restart, redeploy or stop anything whose key is on this group: its data could not be opened again.",
+			}})
+		case g.Answering == g.Needed:
+			add(problem{Notice: oncall.Notice{
+				Key: groupKey + g.ID + ":margin", Title: "One vault from losing keys", Subject: g.Name,
+				Detail: count, Urgent: true,
+				Advice: "If one more vault is lost, the keys on this group cannot be read. Do not touch the remaining ones.",
+			}})
+		}
+	}
+	if stale != "" {
+		add(problem{Notice: oncall.Notice{
+			Key: vaultCheckKey, Title: "The vaults are not being checked", Subject: stale,
+			Detail: fmt.Sprintf("the control plane's last check is over %d minutes old", int(checkStale.Minutes())),
+		}})
+	}
+	return problems, func(key string) bool {
+		if f.Groups == nil {
+			// The control plane said nothing about the groups, nor about the
+			// vaults only they name.
+			return strings.HasPrefix(key, groupKey) || key == vaultCheckKey ||
+				strings.HasPrefix(key, vaultKey) && !listed[key]
+		}
+		for _, p := range silent {
+			if strings.HasPrefix(key, p) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// Pager is the on-call side of the platform's team.
+type Pager interface {
+	OpenNotice(ctx context.Context, n oncall.Notice)
+	Resolve(ctx context.Context, key string)
+	Unresolved(prefix string) []string
+}
+
+// Watcher keeps the pages in line with the fleet.
+type Watcher struct {
+	Fleet func(ctx context.Context) (clock.Survey, error)
+	// Pager is the platform team's. Nil while it cannot be had, which is
+	// logged: nobody would be told.
+	Pager func() Pager
+	Log   *slog.Logger
+	Now   func() time.Time
+
+	// held is when each problem first waited for planned work.
+	held map[string]time.Time
+}
+
+// Run keeps the pages in line until ctx ends.
+func (w *Watcher) Run(ctx context.Context) {
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			w.Check(ctx)
+		}
+	}
+}
+
+// Check works out what is wrong now, pages for what is new and closes what is
+// over.
+func (w *Watcher) Check(ctx context.Context) {
+	now := time.Now()
+	if w.Now != nil {
+		now = w.Now()
+	}
+	f, err := w.Fleet(ctx)
+	if err != nil {
+		w.Log.Error("could not read the state of the fleet", "error", err)
+		return
+	}
+	if f.ListedAt.IsZero() {
+		return
+	}
+	problems, unknown := assess(f, now)
+	pager := w.Pager()
+	if pager == nil {
+		if len(problems) > 0 {
+			w.Log.Error("the fleet has problems and nobody can be paged: the monitor's own app is not monitored",
+				"problems", len(problems))
+		}
+		return
+	}
+
+	open := map[string]bool{}
+	for _, key := range pager.Unresolved(prefix) {
+		open[key] = true
+	}
+	keys := make([]string, 0, len(problems))
+	for key := range problems {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if p := problems[key]; !open[key] && !w.wait(p, now) {
+			w.Log.Warn("paging about the fleet", "what", p.Title, "subject", p.Subject, "detail", p.Detail)
+			pager.OpenNotice(ctx, p.Notice)
+		}
+	}
+	for key := range w.held {
+		if _, still := problems[key]; !still {
+			delete(w.held, key)
+		}
+	}
+	// An old list says nothing about what has recovered since.
+	if now.Sub(f.ListedAt) > listStale {
+		return
+	}
+	for key := range open {
+		if _, still := problems[key]; !still && !unknown(key) {
+			pager.Resolve(ctx, key)
+		}
+	}
+}
+
+// wait reports whether a page waits for work announced on the host. However
+// often work is announced, it waits for core.PlannedMax at most.
+func (w *Watcher) wait(p problem, now time.Time) bool {
+	if !p.planned {
+		return false
+	}
+	if w.held == nil {
+		w.held = map[string]time.Time{}
+	}
+	since, ok := w.held[p.Key]
+	if !ok {
+		since = now
+		w.held[p.Key] = now
+	}
+	return now.Sub(since) < core.PlannedMax
+}

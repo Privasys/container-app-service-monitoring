@@ -73,9 +73,10 @@ type fakePlatform struct {
 	quarantined map[string]string
 	calls       []string
 	lists       int
+	groups      []VaultGroup
 }
 
-func (p *fakePlatform) Enclaves(context.Context) ([]Enclave, error) {
+func (p *fakePlatform) Enclaves(context.Context) (Listing, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.lists++
@@ -85,7 +86,7 @@ func (p *fakePlatform) Enclaves(context.Context) ([]Enclave, error) {
 		e.Quarantined, e.QuarantineReason = q, reason
 		out[i] = e
 	}
-	return out, nil
+	return Listing{Enclaves: out, Groups: p.groups}, nil
 }
 
 func (p *fakePlatform) Quarantine(_ context.Context, id, reason string, evidence map[string]any) (int, error) {
