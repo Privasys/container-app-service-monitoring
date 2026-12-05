@@ -134,14 +134,17 @@ func (m *Monitor) anchorCurrentState(tx *store.Tx) (*model.SignedCheckpoint, err
 	return latestCheckpoint(tx)
 }
 
+// checkpointSummary describes the state a checkpoint covers. It holds the
+// store while every page waits, so it counts only what stays small. The
+// transactions are never deleted, so the last one's number counts them. The
+// readings are not counted: that cost grows with the history, and took minutes
+// on a record of three months.
 func (m *Monitor) checkpointSummary(tx *store.Tx) (map[string]any, uint64, error) {
 	counts := map[string]int64{}
 	for name, stmt := range map[string]string{
-		"transactions": "SELECT COUNT(*) FROM `transactions`",
-		"monitors":     "SELECT COUNT(*) FROM `monitors` WHERE enabled = TRUE",
-		"samples":      "SELECT COUNT(*) FROM `samples` WHERE pruned = FALSE",
-		"incidents":    "SELECT COUNT(*) FROM `incidents`",
-		"reports":      "SELECT COUNT(*) FROM `reports`",
+		"monitors":  "SELECT COUNT(*) FROM `monitors` WHERE enabled = TRUE",
+		"incidents": "SELECT COUNT(*) FROM `incidents`",
+		"reports":   "SELECT COUNT(*) FROM `reports`",
 	} {
 		n, err := tx.Count(stmt)
 		if err != nil {
@@ -154,9 +157,8 @@ func (m *Monitor) checkpointSummary(tx *store.Tx) (map[string]any, uint64, error
 		seq = row.Uint("seq")
 	}
 	return map[string]any{
-		"transactions":        counts["transactions"],
+		"transactions":        int64(seq),
 		"monitors":            counts["monitors"],
-		"samples":             counts["samples"],
 		"incidents":           counts["incidents"],
 		"reports":             counts["reports"],
 		"vantage":             m.opts.Vantage,

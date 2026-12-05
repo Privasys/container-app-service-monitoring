@@ -7,6 +7,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/auth"
 	"github.com/Privasys/container-app-service-monitoring/internal/keys"
@@ -27,7 +28,7 @@ func TestSyncGivesEachAppItsStatusAndRemovesDeletedApps(t *testing.T) {
 	if err := h.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer h.Close()
+	defer h.Close(time.Time{})
 
 	a, err := h.Ensure(appA)
 	if err != nil {
@@ -109,7 +110,7 @@ func TestTheMonitorDoesNotWatchItself(t *testing.T) {
 	if err := h.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer h.Close()
+	defer h.Close(time.Time{})
 	a, err := h.Ensure(appA)
 	if err != nil {
 		t.Fatal(err)
@@ -141,7 +142,7 @@ func TestAPublicAddressByNameComesFromThePlatformsList(t *testing.T) {
 	if err := h.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer h.Close()
+	defer h.Close(time.Time{})
 	a, err := h.Ensure(appA)
 	if err != nil {
 		t.Fatal(err)

@@ -104,3 +104,25 @@ func TestTheSummaryAgreesWithTheStatusPage(t *testing.T) {
 	h.record(3, model.VerdictUp)
 	check(core.IndicatorNone)
 }
+
+// A checkpoint holds the store too, at every stop and every six hours.
+func TestACheckpointDoesNotCountTheWholeHistory(t *testing.T) {
+	h := newHarness(t)
+	cost := func() time.Duration {
+		h.record(1, model.VerdictUp)
+		start := time.Now()
+		cp, err := h.mon.IssueCheckpoint(core.ReasonScheduled)
+		if err != nil || cp == nil {
+			t.Fatalf("no checkpoint: %v", err)
+		}
+		return time.Since(start)
+	}
+	h.recordMany(600)
+	short := cost()
+	h.recordMany(6_000)
+	long := cost()
+	t.Logf("a checkpoint took %v after 600 readings, %v after 6,600", short, long)
+	if long > 5*short+50*time.Millisecond {
+		t.Fatalf("a checkpoint took %v after 6,600 readings and %v after 600", long, short)
+	}
+}

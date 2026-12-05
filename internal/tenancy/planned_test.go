@@ -85,7 +85,7 @@ func TestPlannedWorkIsOnTheAppsRecordOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := newHost(t, dir, mat)
-	defer h.Close()
+	defer h.Close(time.Time{})
 	tenant, err := h.Ensure(plannedApp)
 	if err != nil {
 		t.Fatal(err)

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/auth"
 	"github.com/Privasys/container-app-service-monitoring/internal/core"
@@ -92,7 +93,7 @@ func buildAppServer(t *testing.T) (*httptest.Server, *tenancy.Host, *int, *Serve
 	if err := host.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { cancel(); host.Close() })
+	t.Cleanup(func() { cancel(); host.Close(time.Time{}) })
 
 	s := NewServer(log, mon, auth.DevVerifier{}, roles, probe.New(mon, log))
 	s.Tenants, s.AppRoles = host, appRoles

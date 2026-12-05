@@ -339,7 +339,9 @@ func run(log *slog.Logger) error {
 	go func() {
 		defer close(stopped)
 		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		// The platform kills the process 10 seconds after it asks it to stop.
+		stopBy := time.Now().Add(8 * time.Second)
+		shutdown, cancel := context.WithDeadline(context.Background(), stopBy)
 		defer cancel()
 		// The clock first: no new background polls, the ones in flight
 		// cancelled and waited for, and nothing it writes after this.
@@ -350,8 +352,10 @@ func run(log *slog.Logger) error {
 		}
 		_ = srv.Shutdown(shutdown)
 		// The apps' monitors after the server: a request still in
-		// flight may be writing to one of them.
-		host.Close()
+		// flight may be writing to one of them. The platform kills the
+		// process 10 seconds after asking it to stop, so what is left of
+		// that time decides how many of them are anchored first.
+		host.Close(stopBy)
 	}()
 
 	log.Info("listening", "port", cfg.Port)

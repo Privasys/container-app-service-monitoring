@@ -33,6 +33,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/auth"
 	"github.com/Privasys/container-app-service-monitoring/internal/core"
@@ -232,7 +233,7 @@ func (h *Host) Remove(appID string) error {
 }
 
 // Close stops every tenant and closes its record.
-func (h *Host) Close() {
+func (h *Host) Close(by time.Time) {
 	h.mu.Lock()
 	h.closed = true
 	all := make([]*Tenant, 0, len(h.tenants))
@@ -242,9 +243,13 @@ func (h *Host) Close() {
 	h.tenants = map[string]*Tenant{}
 	h.mu.Unlock()
 	for _, t := range all {
-		_ = t.Mon.RecordRuntimeEvent(model.EventShutdown, "the monitor is stopping")
-		if _, err := t.Mon.IssueCheckpoint(core.ReasonScheduled); err != nil {
-			h.log.Error("could not anchor an app's state on shutdown", "app", t.ID, "error", err)
+		// The checkpoint is evidence, and is issued again every six hours;
+		// a record closed cleanly is what matters at a stop.
+		if by.IsZero() || time.Now().Before(by) {
+			_ = t.Mon.RecordRuntimeEvent(model.EventShutdown, "the monitor is stopping")
+			if _, err := t.Mon.IssueCheckpoint(core.ReasonScheduled); err != nil {
+				h.log.Error("could not anchor an app's state on shutdown", "app", t.ID, "error", err)
+			}
 		}
 		t.close()
 	}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/auth"
 	"github.com/Privasys/container-app-service-monitoring/internal/core"
@@ -93,7 +94,7 @@ func TestTenantsAreSeparateAndSurviveARestart(t *testing.T) {
 	}
 
 	cancel()
-	h.Close()
+	h.Close(time.Time{})
 
 	// After a restart both apps come back with their configuration and
 	// their credentials, without anything being delivered again.
@@ -128,5 +129,5 @@ func TestTenantsAreSeparateAndSurviveARestart(t *testing.T) {
 	if _, err := h2.Get(appA); err != ErrUnknownTenant {
 		t.Fatalf("a removed app was reopened: %v", err)
 	}
-	h2.Close()
+	h2.Close(time.Time{})
 }
