@@ -179,8 +179,8 @@ func (s *Server) publicAppIndex(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				e := entry{App: t.ID, Service: svc.Name, Slug: svc.Slug, Page: appPage(known, t.ID)}
-				if page, err := t.Mon.Status(svc.ID, now); err == nil && page != nil {
-					e.Indicator, e.Headline = page.Indicator, page.Headline
+				if indicator, headline, err := t.Mon.Summary(svc.ID, now); err == nil {
+					e.Indicator, e.Headline = indicator, headline
 				}
 				out = append(out, e)
 			}

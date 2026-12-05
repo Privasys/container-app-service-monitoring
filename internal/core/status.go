@@ -160,20 +160,9 @@ func (m *Monitor) Status(serviceID string, now int64) (*StatusPage, error) {
 		byComponent[b.ComponentID] = append(byComponent[b.ComponentID], b)
 	}
 
-	inMaintenance := map[string]bool{}
-	active, err := m.ActiveMaintenance(now)
+	inMaintenance, err := m.componentsInMaintenance(components, now)
 	if err != nil {
 		return nil, err
-	}
-	for _, w := range active {
-		for _, c := range w.Components {
-			inMaintenance[c] = true
-		}
-		if len(w.Components) == 0 {
-			for _, c := range components {
-				inMaintenance[c.ID] = true
-			}
-		}
 	}
 
 	page := &StatusPage{
@@ -191,14 +180,10 @@ func (m *Monitor) Status(serviceID string, now int64) (*StatusPage, error) {
 	for _, c := range components {
 		cs := ComponentStatus{
 			ID: c.ID, Name: c.Name, Description: c.Description, ParentID: c.ParentID,
-			Status: StatusOperational,
 		}
+		cs.Status = componentStatus(c.ID, states, inMaintenance)
 		if st, ok := states[c.ID]; ok {
-			cs.Status = statusOf(st.Verdict)
 			cs.Since = st.Since
-		}
-		if inMaintenance[c.ID] {
-			cs.Status = StatusUnderMaintenance
 		}
 		cs.Days, cs.UptimePPM = uptimeBars(byComponent[c.ID], c.Rollup, from, endOfToday, loc)
 		page.Components = append(page.Components, cs)
@@ -219,6 +204,57 @@ func (m *Monitor) Status(serviceID string, now int64) (*StatusPage, error) {
 		return nil, err
 	}
 	return page, nil
+}
+
+// Summary is a service's indicator and headline, the same as its status page
+// shows, without reading the history behind the page's bars.
+func (m *Monitor) Summary(serviceID string, now int64) (indicator, line string, err error) {
+	components, err := m.Components(serviceID)
+	if err != nil {
+		return "", "", err
+	}
+	states, err := m.States()
+	if err != nil {
+		return "", "", err
+	}
+	inMaintenance, err := m.componentsInMaintenance(components, now)
+	if err != nil {
+		return "", "", err
+	}
+	worst := IndicatorNone
+	for _, c := range components {
+		worst = worseIndicator(worst, indicatorOf(componentStatus(c.ID, states, inMaintenance)))
+	}
+	return worst, headline(worst), nil
+}
+
+func (m *Monitor) componentsInMaintenance(components []model.Component, now int64) (map[string]bool, error) {
+	out := map[string]bool{}
+	active, err := m.ActiveMaintenance(now)
+	if err != nil {
+		return nil, err
+	}
+	for _, w := range active {
+		for _, c := range w.Components {
+			out[c] = true
+		}
+		if len(w.Components) == 0 {
+			for _, c := range components {
+				out[c.ID] = true
+			}
+		}
+	}
+	return out, nil
+}
+
+func componentStatus(id string, states map[string]model.State, inMaintenance map[string]bool) string {
+	if inMaintenance[id] {
+		return StatusUnderMaintenance
+	}
+	if st, ok := states[id]; ok {
+		return statusOf(st.Verdict)
+	}
+	return StatusOperational
 }
 
 // uptimeBars computes one bar per day from the folded readings.

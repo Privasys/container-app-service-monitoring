@@ -176,6 +176,26 @@ func (m *Monitor) Fold(before int64) (*model.Transaction, error) {
 	return tr, err
 }
 
+// queryByService runs one query per service and joins the rows. The indexes
+// on readings and on buckets begin with the service, so a time range alone
+// reads the whole table, with the store held. A service is never deleted,
+// so every row belongs to one listed here.
+func queryByService(tx *store.Tx, stmt func(service string) string) ([]store.Row, error) {
+	services, err := tx.Query("SELECT id FROM `services` ORDER BY id")
+	if err != nil {
+		return nil, err
+	}
+	var out []store.Row
+	for _, s := range services {
+		rows, err := tx.Query(stmt(s.Str("id")))
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rows...)
+	}
+	return out, nil
+}
+
 // foldMinutes folds every closed minute that has readings and no bucket.
 func (m *Monitor) foldMinutes(tx *store.Tx, before int64) ([]model.WriteOp, int, error) {
 	watermark, err := m.watermark(tx, "fold.minute")
@@ -196,8 +216,11 @@ func (m *Monitor) foldMinutes(tx *store.Tx, before int64) ([]model.WriteOp, int,
 		return nil, 0, nil
 	}
 
-	rows, err := tx.Query("SELECT * FROM `samples` WHERE started_at >= " + store.Lit(watermark) +
-		" AND started_at < " + store.Lit(before) + " AND manual = FALSE ORDER BY started_at")
+	rows, err := queryByService(tx, func(service string) string {
+		return "SELECT * FROM `samples` WHERE service_id = " + store.Lit(service) +
+			" AND started_at >= " + store.Lit(watermark) +
+			" AND started_at < " + store.Lit(before) + " AND manual = FALSE ORDER BY started_at"
+	})
 	if err != nil {
 		return nil, 0, err
 	}
@@ -245,9 +268,12 @@ func (m *Monitor) foldHours(tx *store.Tx, before int64) ([]model.WriteOp, int, e
 		return nil, 0, nil
 	}
 
-	rows, err := tx.Query("SELECT * FROM `buckets` WHERE width_seconds = " + store.Lit(WidthMinute) +
-		" AND bucket_start >= " + store.Lit(watermark) + " AND bucket_start < " + store.Lit(before) +
-		" ORDER BY bucket_start")
+	rows, err := queryByService(tx, func(service string) string {
+		return "SELECT * FROM `buckets` WHERE service_id = " + store.Lit(service) +
+			" AND width_seconds = " + store.Lit(WidthMinute) +
+			" AND bucket_start >= " + store.Lit(watermark) + " AND bucket_start < " + store.Lit(before) +
+			" ORDER BY bucket_start"
+	})
 	if err != nil {
 		return nil, 0, err
 	}

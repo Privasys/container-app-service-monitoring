@@ -50,6 +50,24 @@ func (m *Monitor) PruneSamples(p *auth.Principal, before int64) (*PruneResult, e
 	}
 
 	out := &PruneResult{Scope: "samples", Before: before}
+	for range pruneBatches {
+		n, err := m.pruneBatch(p, before, out)
+		if err != nil || n < pruneBatch {
+			return out, err
+		}
+	}
+	return out, nil
+}
+
+// A prune removes readings in batches, each a transaction that fits the
+// record's 64 KiB, and gives the store back between them.
+const (
+	pruneBatch   = 300
+	pruneBatches = 20
+)
+
+func (m *Monitor) pruneBatch(p *auth.Principal, before int64, out *PruneResult) (int, error) {
+	removed := 0
 	err := m.st.Do(func(tx *store.Tx) error {
 		// Only readings that have been folded are removed. A reading
 		// whose interval was never folded is the only record of that
@@ -65,11 +83,15 @@ func (m *Monitor) PruneSamples(p *auth.Principal, before int64) (*PruneResult, e
 		if before <= 0 {
 			return nil
 		}
-		rows, err := tx.Query("SELECT id FROM `samples` WHERE started_at < " + store.Lit(before) +
-			" AND pruned = FALSE ORDER BY started_at LIMIT 5000")
+		rows, err := queryByService(tx, func(service string) string {
+			return "SELECT id FROM `samples` WHERE service_id = " + store.Lit(service) +
+				" AND started_at < " + store.Lit(before) +
+				" AND pruned = FALSE ORDER BY started_at LIMIT " + store.Lit(int64(pruneBatch))
+		})
 		if err != nil {
 			return err
 		}
+		rows = rows[:min(len(rows), pruneBatch)]
 		if len(rows) == 0 {
 			return nil
 		}
@@ -94,12 +116,13 @@ func (m *Monitor) PruneSamples(p *auth.Principal, before int64) (*PruneResult, e
 		if err != nil {
 			return err
 		}
-		out.Rows = int64(len(rows))
+		removed = len(rows)
+		out.Rows += int64(removed)
 		out.TxID = tr.TxID
 		out.Version = tr.VersionAfter
 		return nil
 	})
-	return out, err
+	return removed, err
 }
 
 // ReclaimStorage removes the ledger history behind a version whose
