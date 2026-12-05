@@ -433,3 +433,17 @@ func TestAnUrgentNoticeDoesNotEndInSilence(t *testing.T) {
 		t.Fatalf("message at the end: %s", last)
 	}
 }
+
+func TestAFullRecordKeepsWhatPeopleDid(t *testing.T) {
+	p := &Page{}
+	p.log(1, "opened", "", "")
+	p.log(2, "declined", "ada", "")
+	for i := range 300 {
+		p.log(int64(3+i), "repeated", "", "")
+	}
+	p.log(400, "unwatched", "", "gone")
+	if len(p.History) != maxHistory || p.History[0].What != "opened" || p.History[1].What != "declined" ||
+		p.History[len(p.History)-1].What != "unwatched" {
+		t.Fatalf("kept %d entries: first %+v, second %+v, last %+v", len(p.History), p.History[0], p.History[1], p.History[len(p.History)-1])
+	}
+}

@@ -344,10 +344,18 @@ type Page struct {
 }
 
 func (p *Page) log(at int64, what, sub string, detail string) {
-	// Full: the opening stays, and the oldest entry after it makes room, so
-	// the newest, how the page ended among them, are always kept.
+	// Full: the opening stays, and the oldest entry the platform wrote by
+	// itself makes room, so what people did (who took it, who declined it)
+	// and the newest entries, how it ended among them, are kept.
 	if len(p.History) >= maxHistory {
-		p.History = append(p.History[:1], p.History[2:]...)
+		drop := 1
+		for i := 1; i < len(p.History); i++ {
+			if w := p.History[i].What; w != "taken" && w != "declined" {
+				drop = i
+				break
+			}
+		}
+		p.History = append(p.History[:drop], p.History[drop+1:]...)
 	}
 	p.History = append(p.History, Entry{At: at, What: what, Sub: sub, Level: p.Level, Detail: detail})
 }
