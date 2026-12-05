@@ -330,16 +330,17 @@ type Page struct {
 	Title  string `json:"title,omitempty"`
 	Advice string `json:"advice,omitempty"`
 	// Urgent reaches everybody at once, away or not.
-	Urgent   bool            `json:"urgent,omitempty"`
-	State    string          `json:"state"`
-	Level    int             `json:"level"`
-	OpenedAt int64           `json:"opened_at"`
-	LevelAt  int64           `json:"level_at"`
-	TakenBy  string          `json:"taken_by,omitempty"`
-	TakenAt  int64           `json:"taken_at,omitempty"`
-	ClosedAt int64           `json:"closed_at,omitempty"`
-	Forms    map[string]Sent `json:"forms,omitempty"`
-	History  []Entry         `json:"history,omitempty"`
+	Urgent     bool            `json:"urgent,omitempty"`
+	State      string          `json:"state"`
+	Level      int             `json:"level"`
+	OpenedAt   int64           `json:"opened_at"`
+	LevelAt    int64           `json:"level_at"`
+	TakenBy    string          `json:"taken_by,omitempty"`
+	TakenAt    int64           `json:"taken_at,omitempty"`
+	ClosedAt   int64           `json:"closed_at,omitempty"`
+	RemindedAt int64           `json:"reminded_at,omitempty"`
+	Forms      map[string]Sent `json:"forms,omitempty"`
+	History    []Entry         `json:"history,omitempty"`
 }
 
 func (p *Page) log(at int64, what, sub string, detail string) {
@@ -482,7 +483,8 @@ func (s *Store) prefsLocked() map[string]Preference {
 func (s *Store) pruneLocked() {
 	closed := 0
 	for i := len(s.st.Pages) - 1; i >= 0; i-- {
-		if s.st.Pages[i].State == PageOpen || s.st.Pages[i].State == PageTaken {
+		p := s.st.Pages[i]
+		if p.State == PageOpen || p.State == PageTaken || p.Urgent && p.State == PageExhausted {
 			continue
 		}
 		closed++

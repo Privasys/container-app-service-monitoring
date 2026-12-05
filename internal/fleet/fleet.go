@@ -30,12 +30,19 @@ const (
 	vaultKey      = prefix + "vault:"
 	groupKey      = prefix + "group:"
 	vaultCheckKey = prefix + "vault-check"
+	listKey       = prefix + "list"
 
 	// interval is how often the pages are brought in line.
 	interval = time.Minute
 	// checkStale is how old the control plane's own check of the vaults may
 	// be before its silence is itself paged about.
+	// The same goes for the fleet's list.
 	checkStale = 15 * time.Minute
+	// checkAhead is how far in the future that check may claim to be.
+	checkAhead = 5 * time.Minute
+	// settled is how long a vault must have been silent to count as lost: one
+	// slow answer wakes nobody.
+	settled = 3 * time.Minute
 	// listStale is how old the fleet's list may be and still close a page.
 	listStale = 5 * time.Minute
 )
@@ -45,6 +52,12 @@ type problem struct {
 	oncall.Notice
 	// planned is true while work announced on the host explains it.
 	planned bool
+}
+
+// silentMember reports whether a member has not answered for long enough to
+// count. The control plane dates its silence from the first failed check.
+func silentMember(m clock.VaultMember, now time.Time) bool {
+	return !m.Answering && (m.Lost || m.FailingSince == nil || now.Sub(*m.FailingSince) >= settled)
 }
 
 // assess works out what is wrong with the fleet at now. unknown reports the
@@ -61,14 +74,19 @@ func assess(f clock.Survey, now time.Time) (problems map[string]problem, unknown
 			what, key = "vault", vaultKey+e.ID
 		}
 		listed[key] = true
-		reason := ""
+		// Work on the host explains a silent enclave, and nothing else.
+		reason, st := "", f.States[e.ID]
+		silentNow := st.FailedPolls >= clock.MaxFailedPolls
+		if silentNow {
+			reason = "no answer to several polls in a row"
+		}
 		if a, ok := f.Standing[e.ID]; ok {
 			reason = a.Reason
+			silentNow = a.Event == core.EventClockUnconfiguredUnreachable || a.Event == core.EventClockVaultUnreachable
 		}
-		if st := f.States[e.ID]; st.Quarantined {
+		if st.Quarantined {
 			reason = st.QuarantineReason
-		} else if reason == "" && st.FailedPolls >= clock.MaxFailedPolls {
-			reason = "no answer to several polls in a row"
+			silentNow = strings.HasPrefix(reason, "unreachable:")
 		}
 		if reason == "" {
 			continue
@@ -78,13 +96,25 @@ func assess(f clock.Survey, now time.Time) (problems map[string]problem, unknown
 				Key: key, Title: "A platform " + what + " needs attention",
 				Subject: e.Name, Detail: reason,
 			},
-			planned: e.PlannedWork.Covers(now),
+			planned: silentNow && e.PlannedWork.Covers(now),
 		})
+	}
+
+	// On a list that cannot be read, the groups say nothing about now.
+	oldList := now.Sub(f.ListedAt) > checkStale
+	if oldList {
+		add(problem{Notice: oncall.Notice{
+			Key: listKey, Title: "The platform's list cannot be read", Subject: "control plane",
+			Detail: fmt.Sprintf("the monitor last read it over %d minutes ago, and cannot see whether vaults are lost", int(checkStale.Minutes())),
+		}})
 	}
 
 	stale := ""
 	for _, g := range f.Groups {
-		if now.Sub(g.CheckedAt) > checkStale {
+		if oldList {
+			break
+		}
+		if now.Sub(g.CheckedAt) > checkStale || g.CheckedAt.Sub(now) > checkAhead {
 			stale = g.Name
 			silent = append(silent, groupKey+g.ID+":")
 			for _, m := range g.Members {
@@ -92,14 +122,18 @@ func assess(f clock.Survey, now time.Time) (problems map[string]problem, unknown
 			}
 			continue
 		}
+		answering := g.Answering
 		for _, m := range g.Members {
+			if !m.Answering && !silentMember(m, now) {
+				answering++
+			}
 			// A member declared lost is known to be. What its loss means
 			// still shows in the group.
 			if m.Lost {
 				delete(problems, vaultKey+m.ID)
 				continue
 			}
-			if _, known := problems[vaultKey+m.ID]; m.Answering || known {
+			if _, known := problems[vaultKey+m.ID]; !silentMember(m, now) || known {
 				continue
 			}
 			detail := "no attested answer"
@@ -111,15 +145,18 @@ func assess(f clock.Survey, now time.Time) (problems map[string]problem, unknown
 				Subject: m.Name, Detail: detail,
 			}})
 		}
-		count := fmt.Sprintf("%d of %d vaults answer, %d needed", g.Answering, g.Total, g.Needed)
+		count := fmt.Sprintf("%d of %d vaults answer, %d needed", answering, g.Total, g.Needed)
 		switch {
-		case g.Answering < g.Needed:
+		case answering < g.Needed:
+			// Its earlier page says less than this one, and must not be
+			// reported as over now: it stays until the group is well.
+			silent = append(silent, groupKey+g.ID+":margin")
 			add(problem{Notice: oncall.Notice{
 				Key: groupKey + g.ID + ":lost", Title: "Vault keys cannot be read", Subject: g.Name,
 				Detail: count, Urgent: true,
 				Advice: "Do not restart, redeploy or stop anything whose key is on this group: its data could not be opened again.",
 			}})
-		case g.Answering == g.Needed:
+		case answering == g.Needed:
 			add(problem{Notice: oncall.Notice{
 				Key: groupKey + g.ID + ":margin", Title: "One vault from losing keys", Subject: g.Name,
 				Detail: count, Urgent: true,
@@ -134,7 +171,7 @@ func assess(f clock.Survey, now time.Time) (problems map[string]problem, unknown
 		}})
 	}
 	return problems, func(key string) bool {
-		if f.Groups == nil {
+		if f.Groups == nil || oldList {
 			// The control plane said nothing about the groups, nor about the
 			// vaults only they name.
 			return strings.HasPrefix(key, groupKey) || key == vaultCheckKey ||
@@ -153,6 +190,8 @@ func assess(f clock.Survey, now time.Time) (problems map[string]problem, unknown
 type Pager interface {
 	OpenNotice(ctx context.Context, n oncall.Notice)
 	Resolve(ctx context.Context, key string)
+	// Unwatch ends a page whose subject is gone, not well, saying why.
+	Unwatch(ctx context.Context, key, why string)
 	Unresolved(prefix string) []string
 }
 
@@ -165,6 +204,7 @@ type Watcher struct {
 	Log   *slog.Logger
 	Now   func() time.Time
 
+	started time.Time
 	// held is when each problem first waited for planned work.
 	held map[string]time.Time
 }
@@ -195,8 +235,12 @@ func (w *Watcher) Check(ctx context.Context) {
 		w.Log.Error("could not read the state of the fleet", "error", err)
 		return
 	}
+	if w.started.IsZero() {
+		w.started = now
+	}
 	if f.ListedAt.IsZero() {
-		return
+		// Nothing was read since the monitor started.
+		f.ListedAt = w.started
 	}
 	problems, unknown := assess(f, now)
 	pager := w.Pager()
@@ -233,10 +277,51 @@ func (w *Watcher) Check(ctx context.Context) {
 		return
 	}
 	for key := range open {
-		if _, still := problems[key]; !still && !unknown(key) {
+		if _, still := problems[key]; still || unknown(key) {
+			continue
+		}
+		if why := gone(f, key); why != "" {
+			pager.Unwatch(ctx, key, why)
+		} else {
 			pager.Resolve(ctx, key)
 		}
 	}
+}
+
+// gone says why a page ends when what it was about is not in the list any
+// more: that is not a recovery, and must not read like one.
+func gone(f clock.Survey, key string) string {
+	if rest, ok := strings.CutPrefix(key, groupKey); ok {
+		id, _, _ := strings.Cut(rest, ":")
+		for _, g := range f.Groups {
+			if g.ID == id {
+				return ""
+			}
+		}
+		return "The platform records no live key on this vault group any more."
+	}
+	id, enclave := strings.CutPrefix(key, enclaveKey)
+	if !enclave {
+		var vault bool
+		if id, vault = strings.CutPrefix(key, vaultKey); !vault {
+			return ""
+		}
+	}
+	for _, g := range f.Groups {
+		for _, m := range g.Members {
+			if m.ID == id && !m.Lost {
+				return ""
+			} else if m.ID == id {
+				return "An operator declared this vault lost."
+			}
+		}
+	}
+	for _, e := range f.Enclaves {
+		if e.ID == id {
+			return ""
+		}
+	}
+	return "It is not in the platform's list any more."
 }
 
 // wait reports whether a page waits for work announced on the host. However

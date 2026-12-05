@@ -20,13 +20,22 @@ import (
 type fakePager struct {
 	open map[string]oncall.Notice
 	sent int
+	// told is every message that ended a page, in order.
+	told []string
 }
 
 func (p *fakePager) OpenNotice(_ context.Context, n oncall.Notice) {
 	p.open[n.Key] = n
 	p.sent++
 }
-func (p *fakePager) Resolve(_ context.Context, key string) { delete(p.open, key) }
+func (p *fakePager) Resolve(_ context.Context, key string) {
+	delete(p.open, key)
+	p.told = append(p.told, "over "+key)
+}
+func (p *fakePager) Unwatch(_ context.Context, key, _ string) {
+	delete(p.open, key)
+	p.told = append(p.told, "gone "+key)
+}
 func (p *fakePager) Unresolved(string) []string {
 	var out []string
 	for k := range p.open {
@@ -121,15 +130,67 @@ func TestAGroupPagesUrgentlyAtItsThresholdAndBelow(t *testing.T) {
 	if !x.pager.open["fleet:group:g:margin"].Urgent || x.pager.open["fleet:vault:v3"].Urgent {
 		t.Fatal("the group's page is urgent, a vault's is not")
 	}
+	// Getting worse tells nobody that anything is over.
 	x.group(1, 4, 2)
-	x.check("fleet:group:g:lost", "fleet:vault:v2", "fleet:vault:v3", "fleet:vault:v4")
+	x.check("fleet:group:g:lost", "fleet:group:g:margin", "fleet:vault:v2", "fleet:vault:v3", "fleet:vault:v4")
+	if len(x.pager.told) != 0 {
+		t.Fatalf("told %v as the group got worse", x.pager.told)
+	}
 	x.group(4, 4, 2)
 	x.check()
-	// A group with no key left is gone from the list.
+	x.pager.told = nil
+	// A group with no key left is gone from the list, which is no recovery.
 	x.group(1, 4, 2)
 	x.check("fleet:group:g:lost", "fleet:vault:v2", "fleet:vault:v3", "fleet:vault:v4")
 	x.fleet.Groups = []clock.VaultGroup{}
 	x.check()
+	if len(x.pager.told) != 4 || strings.Contains(strings.Join(x.pager.told, " "), "over fleet:group") {
+		t.Fatalf("told %v about a group that left the list", x.pager.told)
+	}
+}
+
+func TestOneSlowAnswerWakesNobody(t *testing.T) {
+	x := newWorld(t)
+	x.group(2, 4, 2)
+	since := x.now.Add(-2 * time.Minute)
+	x.fleet.Groups[0].Members[2].FailingSince = &since
+	x.fleet.Groups[0].Members[3].FailingSince = &since
+	x.check()
+	x.now = x.now.Add(time.Minute)
+	x.fleet.Groups[0].CheckedAt = x.now
+	x.check("fleet:group:g:margin", "fleet:vault:v3", "fleet:vault:v4")
+}
+
+func TestACheckFromTheFutureIsNotBelieved(t *testing.T) {
+	x := newWorld(t)
+	x.group(1, 4, 2)
+	x.fleet.Groups[0].CheckedAt = x.now.Add(6 * time.Minute)
+	x.check("fleet:vault-check")
+}
+
+func TestAListThatCannotBeReadIsPagedAsThat(t *testing.T) {
+	x := newWorld(t)
+	x.group(4, 4, 2)
+	x.check()
+	x.now = x.now.Add(16 * time.Minute)
+	x.round("fleet:list")
+	x.group(4, 4, 2)
+	x.check()
+	// Also when nothing was ever read since the monitor started.
+	x = newWorld(t)
+	x.fleet.Enclaves = nil
+	x.round()
+	x.now = x.now.Add(16 * time.Minute)
+	x.round("fleet:list")
+}
+
+func TestWorkOnTheHostDoesNotExplainAWrongClock(t *testing.T) {
+	x := newWorld(t)
+	x.fleet.Enclaves[0].PlannedWork = &clock.PlannedWork{ID: "a", StartsAt: x.now, EndsAt: x.now.Add(30 * time.Minute)}
+	x.fleet.States["m1"] = model.ClockEnclave{EnclaveID: "m1", Quarantined: true, QuarantineReason: "unreachable: 2 polls"}
+	x.check()
+	x.fleet.States["m1"] = model.ClockEnclave{EnclaveID: "m1", Quarantined: true, QuarantineReason: "clock: host_clock_wrong"}
+	x.check("fleet:enclave:m1")
 }
 
 func TestAMemberDeclaredLostStillCountsInItsGroup(t *testing.T) {

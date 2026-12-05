@@ -386,10 +386,72 @@ func (d *Dispatcher) Tick(ctx context.Context) {
 			due = append(due, p.ID)
 		}
 	}
+	again, remind := d.repeatUrgentLocked(now)
 	d.Store.mu.Unlock()
+	for _, id := range again {
+		d.sendLevel(ctx, id)
+	}
+	for _, p := range remind {
+		d.remind(ctx, p)
+	}
 	for _, id := range due {
 		if d.advance(id, "no_answer") {
 			d.sendLevel(ctx, id)
+		}
+	}
+}
+
+const (
+	// repeatEvery is how soon an urgent page nobody took is sent again, and
+	// remindEvery how often whoever took one is told it still stands.
+	repeatEvery = time.Hour
+	remindEvery = 24 * time.Hour
+)
+
+// repeatUrgentLocked reopens the urgent pages that ended with nobody taking
+// them, and lists the taken ones due a reminder. The danger stands until the
+// page is resolved, so neither may end in silence.
+func (d *Dispatcher) repeatUrgentLocked(now time.Time) (again []string, remind []Page) {
+	for _, p := range d.Store.st.Pages {
+		if !p.Urgent {
+			continue
+		}
+		switch p.State {
+		case PageExhausted:
+			if now.Sub(time.Unix(p.ClosedAt, 0)) >= repeatEvery {
+				p.State, p.Level, p.LevelAt, p.ClosedAt = PageOpen, LevelLeads, now.Unix(), 0
+				p.log(now.Unix(), "repeated", "", "")
+				again = append(again, p.ID)
+			}
+		case PageTaken:
+			if now.Sub(time.Unix(max(p.TakenAt, p.RemindedAt), 0)) >= remindEvery {
+				p.RemindedAt = now.Unix()
+				p.log(now.Unix(), "reminded", p.TakenBy, "")
+				remind = append(remind, *p)
+			}
+		}
+	}
+	if len(again)+len(remind) > 0 {
+		d.saveOrLog()
+	}
+	return again, remind
+}
+
+// remind tells whoever took an urgent page that its cause still stands.
+func (d *Dispatcher) remind(ctx context.Context, p Page) {
+	title := clip("Still there: "+p.Title, 180)
+	body := p.Component
+	if p.Advice != "" {
+		body += ". " + p.Advice
+	}
+	if d.Wallet != nil {
+		if _, err := d.Wallet.Message(ctx, p.TakenBy, title, body); err != nil {
+			d.note(p.ID, "wallet_failed", p.TakenBy, err.Error())
+		}
+	}
+	if pref := d.Preference(p.TakenBy); pref.Email != "" && d.Mail != nil {
+		if err := d.Mail(ctx, pref.Email, title, body+d.consoleLine()); err != nil {
+			d.note(p.ID, "email_failed", p.TakenBy, err.Error())
 		}
 	}
 }
@@ -418,8 +480,8 @@ func (d *Dispatcher) Answer(ctx context.Context, formID, sub, digest, action str
 	escalate := false
 	switch action {
 	case ActionTake:
-		if page.State == PageOpen {
-			page.State, page.TakenBy, page.TakenAt = PageTaken, sub, now
+		if page.takeable() {
+			page.State, page.TakenBy, page.TakenAt, page.ClosedAt = PageTaken, sub, now, 0
 			page.log(now, "taken", sub, "")
 		}
 	case ActionDecline:
@@ -438,6 +500,12 @@ func (d *Dispatcher) Answer(ctx context.Context, formID, sub, digest, action str
 		d.sendLevel(ctx, id)
 	}
 	return nil
+}
+
+// takeable reports whether a form about the page can still be answered. An
+// urgent one can after everybody was tried: its danger is still there.
+func (p *Page) takeable() bool {
+	return p.State == PageOpen || p.Urgent && p.State == PageExhausted
 }
 
 func allDeclined(p *Page) bool {
@@ -473,6 +541,13 @@ func (d *Dispatcher) Take(pageID, sub string) error {
 
 // Resolve closes the component's page and tells whoever was paged.
 func (d *Dispatcher) Resolve(ctx context.Context, componentID string) {
+	d.resolve(ctx, componentID, "")
+}
+
+// Unwatch closes a notice whose subject is gone rather than well, saying why.
+func (d *Dispatcher) Unwatch(ctx context.Context, key, why string) { d.resolve(ctx, key, why) }
+
+func (d *Dispatcher) resolve(ctx context.Context, componentID, gone string) {
 	now := d.now().Unix()
 	d.Store.mu.Lock()
 	var page *Page
@@ -501,6 +576,9 @@ func (d *Dispatcher) Resolve(ctx context.Context, componentID string) {
 	body := fmt.Sprintf("%s is answering again.", component)
 	if notice != "" {
 		title, body = clip("Over: "+notice, 180), component
+	}
+	if gone != "" {
+		title, body = clip("No longer watched: "+component, 180), gone
 	}
 	for sub := range told {
 		if d.Wallet == nil {
@@ -659,7 +737,7 @@ func (d *Dispatcher) FormOpen(formID, digest string) bool {
 	for _, p := range d.Store.st.Pages {
 		s, ok := p.Forms[formID]
 		if ok {
-			return p.State == PageOpen && !s.Declined && s.Digest == digest
+			return p.takeable() && !s.Declined && s.Digest == digest
 		}
 	}
 	return false

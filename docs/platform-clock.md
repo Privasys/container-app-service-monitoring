@@ -340,8 +340,11 @@ The alerts above go to a callback. People are told by the on-call of the monitor
 | one vault from losing keys | a group with live keys has exactly as many vaults answering as it needs | everybody at once |
 | vault keys cannot be read | fewer answer than it needs | everybody at once |
 | the vaults are not being checked | the control plane's last check is over 15 minutes old | on call, then as usual |
+| the platform's list cannot be read | the monitor has not read it for 15 minutes | on call, then as usual |
 
-A page for an enclave waits while work is announced on its host, for two hours at most. The pages about a group never wait. A page closes when its cause is over, and only on a list read in the last five minutes.
+A vault counts as silent after three minutes. A page for an enclave that does not answer waits while work is announced on its host, for two hours at most; one for a wrong clock does not wait, nor do the pages about a group. A page closes when its cause is over, and only on a list read in the last five minutes. When what it was about left the list, the message says so instead of reporting a recovery.
+
+A page about a group that nobody takes is sent again every hour, and whoever took it is reminded every day, until the group is well.
 
 Monitoring has to be turned on for the monitor's own app, or there is nobody to page, and the log says so. The wallet is reached through the control plane: while it is down, nobody can be paged. The monitor cannot page about the host it runs on.
 

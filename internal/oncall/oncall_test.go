@@ -388,3 +388,43 @@ func TestAnUrgentNoticeReachesEverybodyAtOnceAndSaysWhatItIs(t *testing.T) {
 		t.Fatalf("messages: %v", h.wallet.messages)
 	}
 }
+
+func TestAnUrgentNoticeDoesNotEndInSilence(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, Plan{AckMinutes: 5})
+	h.d.OpenNotice(ctx, Notice{Key: "fleet:g", Title: "Vault keys cannot be read", Subject: "g", Urgent: true})
+	h.d.OpenNotice(ctx, Notice{Key: "fleet:m", Title: "A platform enclave needs attention", Subject: "m"})
+	count := func() int { return len(h.wallet.forms["bo"]) }
+	pass := func(d time.Duration) {
+		for end := h.now.Add(d); h.now.Before(end); {
+			h.now = h.now.Add(5 * time.Minute)
+			h.d.Tick(ctx)
+		}
+	}
+	pass(30 * time.Minute)
+	first := count()
+	pass(time.Hour)
+	if count() != first+1 {
+		t.Fatalf("an hour later %d forms, want %d: the urgent page again and not the other", count(), first+1)
+	}
+	id, digest := formOf(t, h.wallet.forms["bo"][count()-1])
+	if !h.d.FormOpen(id, digest) {
+		t.Fatal("an urgent form closed before its cause did")
+	}
+	if err := h.d.Answer(ctx, id, "bo", digest, ActionTake); err != nil {
+		t.Fatal(err)
+	}
+	taken := count()
+	pass(23 * time.Hour)
+	if count() != taken || len(h.wallet.messages) != 0 {
+		t.Fatalf("a taken page was sent again: %d, %v", count()-taken, h.wallet.messages)
+	}
+	pass(2 * time.Hour)
+	if len(h.wallet.messages) != 1 || h.wallet.messages[0] != "bo:Still there: Vault keys cannot be read" {
+		t.Fatalf("reminders: %v", h.wallet.messages)
+	}
+	h.d.Unwatch(ctx, "fleet:g", "No live key is recorded on it.")
+	if last := h.wallet.messages[len(h.wallet.messages)-1]; !strings.HasSuffix(last, ":No longer watched: g") {
+		t.Fatalf("message at the end: %s", last)
+	}
+}
