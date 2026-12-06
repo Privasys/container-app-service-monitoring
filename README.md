@@ -23,9 +23,9 @@ worth what its tamper-evidence is worth, so every incident, state change,
 maintenance window and report here is a signed transaction in
 [immutable-ledger](https://github.com/Privasys/immutable-ledger), an
 authenticated key-value store whose single 32-byte root attests the
-whole record. Readings are committed an hour at a time, each hour by a
+whole record. Readings are committed every five minutes, each window by a
 Merkle root over its readings, so any single reading is provable through
-its hour. An SLA report carries the readings its arithmetic used,
+its window. An SLA report carries the readings its arithmetic used,
 and the verifier shipped in the same image recomputes the number rather
 than checking that somebody signed it.
 
@@ -115,7 +115,7 @@ journey runs ─▶ reading ─▶ folded interval ─▶ availability ─▶ re
  the build     incident       anyone can ask for          hash of the readings
 ```
 
-Everything on that line is committed to by one root (a reading through the root of its hour), and every incident, hour and report is a signed transaction with an author and a reason.
+Everything on that line is committed to by one root (a reading through the root of its window), and every incident, window and report is a signed transaction with an author and a reason.
 
 ## Running it
 

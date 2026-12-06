@@ -47,7 +47,8 @@ the history chain enabled, over Pebble, on the LUKS2 volume.
 - Every row is a ledger entry, so one 32-byte root attests the whole
   record and any row can be returned with an inclusion proof. Raw
   readings are the exception: they sit beside the ledger and are
-  committed an hour at a time (see below).
+  committed a window at a time, every five minutes by default (see
+  below).
 - The SQL layer is embedded with no network listener: the application is
   the only policy boundary in front of its data.
 - The history chain writes one reserved leaf per commit whose value
@@ -93,11 +94,11 @@ A reading is not a ledger row. Since v0.1.41 a tick of the scheduler appends its
 
 What the readings change is still a ledger transaction. A monitor or component that changes state, an incident that opens or closes, an alert: each is one commit, written under the same hold of the store as the readings that caused it, naming them. Those are rare, and they are what an audit asks about. A reading that changes nothing costs the ledger nothing.
 
-Once an hour has closed (90 seconds after it ends), one transaction commits it. For every check it writes the hour bucket (counts, latency percentiles, the verdict) and a `reading_hours` row: the number of readings and the SHA-256 Merkle root over them, in the tree of RFC 9162. Each leaf is the canonical JSON of one reading, and the leaves are in the order the readings were taken, then by id. For an hour that was not uniformly up the row also keeps the hour's minute buckets, compactly, because that is what a report reads. Minute buckets are otherwise not committed: whatever shows minutes (the status page's today, a report's interesting hours, the minute API) computes them from the log by the same arithmetic that used to write them. An app with more checks than one transaction holds commits its hour in several parts, the last carrying the watermark.
+Readings are committed in windows: five minutes by default (`MONITOR_READING_WINDOW`; whole minutes, at least one, dividing an hour, so windows tile every hour). Once a window has closed and the commit lag has passed (`MONITOR_ROLLUP_LAG`, 45 seconds by default), the scheduler's next fold, every 15 seconds, commits it in one transaction. For every check that took readings in it, the transaction writes a `reading_windows` row: the number of readings and the SHA-256 Merkle root over them, in the tree of RFC 9162, and the window's minute buckets, compactly. Each leaf is the canonical JSON of one reading, and the leaves are in the order the readings were taken, then by id. The hour bucket (counts, latency percentiles, the verdict) stays the long-lived aggregate: it is folded from the hour's minutes in the transaction of the hour's last window. Minutes of the window still open are computed from the log when they are read, by the same arithmetic. An app with more checks than one transaction holds commits its window in several parts, the last carrying the watermark.
 
-One check on a sixty second interval therefore costs one version an hour, where it cost 120.
+One check on a sixty second interval therefore costs twelve versions an hour, where v0.1.40 cost 120, and every figure on the status page is provable within about a minute of its window closing. Keeping every minute in every window costs about 3 KiB an hour per check. The window can be set from one minute (sixty versions an hour a check) to an hour (one).
 
-A reading that arrives after its hour was committed (a journey whose timeout runs past the lag) is kept under its own tag and left out of the hour, so the hour's root and every other reading's proof stay valid.
+A reading that arrives after its window was committed (a journey whose timeout runs past the lag) is kept under its own tag and left out of the window, so the window's root and every other reading's proof stay valid.
 
 Readings recorded by v0.1.40 and earlier are `samples` rows, and their minutes `buckets` rows. Both stay, readable and provable as rows. Every read joins them with the log for times before the log began, so the history does not restart at the upgrade.
 
