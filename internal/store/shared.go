@@ -347,7 +347,10 @@ func (b *spaceBackend) Scan(start, end []byte, limit uint32) ([]ledger.KV, error
 
 // -- moving a record in ------------------------------------------------------
 
-// moved is what the marker of a completed move records.
+// moved is what the marker of a completed move records. Root and Version
+// are the record's latest root and version at the move (empty and 0 for a
+// record that held nothing); every marker has carried them since the
+// first one.
 type moved struct {
 	From    string `json:"from"`
 	Keys    int64  `json:"keys"`
@@ -358,6 +361,42 @@ type moved struct {
 	At      string `json:"at"`
 }
 
+// ErrDiverged is what Open returns, wrapped in a *DivergedError, when a
+// record's old database has moved on since the record was moved into the
+// shared database.
+var ErrDiverged = errors.New("store: the record's old database has changed since its move")
+
+// DivergedError says a record was refused because its old database is no
+// longer at the version and root its move recorded. That happens when a
+// rollback to a version from before the shared database wrote to the old
+// database: the two now hold different histories after the move, and
+// neither is chosen for the operator.
+type DivergedError struct {
+	Record       string
+	Old          string // the old database's directory
+	OldVersion   uint64
+	OldRoot      string
+	MovedVersion uint64 // what the marker recorded at the move
+	MovedRoot    string
+	MovedAt      string
+}
+
+func (e *DivergedError) Error() string {
+	return fmt.Sprintf("store: the record of %s is refused: it was moved into the shared database at version %d (root %s) on %s, "+
+		"but its old database at %s is now at version %d (root %s), so a rollback wrote to it after the move. "+
+		"Neither history is chosen automatically; see \"A record is refused after a rollback\" in docs/operations.md",
+		e.Record, e.MovedVersion, orNone(e.MovedRoot), e.MovedAt, e.Old, e.OldVersion, orNone(e.OldRoot))
+}
+
+func (e *DivergedError) Unwrap() error { return ErrDiverged }
+
+func orNone(root string) string {
+	if root == "" {
+		return "none"
+	}
+	return root
+}
+
 // migrate copies a record from the database of its own at dir/ledger into
 // its space, once.
 //
@@ -365,10 +404,16 @@ type moved struct {
 // untouched: a rollback to a version from before the shared database
 // finds its record as it was at the upgrade. The marker in the shared
 // database, written last and synced after the copy is durable and
-// checked, is what says the record was moved; once it is there the old
-// directory is never opened again. So at start:
+// checked, is what says the record was moved, and it records the root and
+// version the record had then. So at start:
 //
-//   - a marker: nothing to do, whatever the old directory holds;
+//   - a marker and no old database: nothing to do;
+//   - a marker and an old database: the old database is read, read-only,
+//     and must still be at the version and root the marker recorded. If a
+//     rollback wrote to it since, the record is refused with a
+//     *DivergedError: carrying on from the marker would sign a second,
+//     different history for versions the rollback already signed, and
+//     lose what it recorded;
 //   - no marker and no old database: nothing to move (a new record);
 //   - no marker and an old database: any data in the space is a copy that
 //     did not finish, so it is wiped and the copy done again.
@@ -376,9 +421,15 @@ func (sh *Shared) migrate(sp Space, dir string, ck [32]byte) error {
 	if dir == "" {
 		return nil
 	}
-	if _, closer, err := sh.db.Get(sp.marker()); err == nil {
+	var done *moved
+	if raw, closer, err := sh.db.Get(sp.marker()); err == nil {
+		var m moved
+		err := json.Unmarshal(raw, &m)
 		closer.Close()
-		return nil
+		if err != nil {
+			return fmt.Errorf("store: the move marker of %s: %w", sp, err)
+		}
+		done = &m
 	} else if !errors.Is(err, pebble.ErrNotFound) {
 		return err
 	}
@@ -398,6 +449,10 @@ func (sh *Shared) migrate(sp Space, dir string, ck [32]byte) error {
 	}
 	defer src.Close()
 
+	if done != nil {
+		return checkUnchanged(sp, old, src, ck, done)
+	}
+
 	if found, err := sh.backend(sp).Scan(nil, nil, 1); err != nil {
 		return err
 	} else if len(found) > 0 {
@@ -413,12 +468,20 @@ func (sh *Shared) migrate(sp Space, dir string, ck [32]byte) error {
 	if err := sh.verify(sp, src, ck, keys, size, digest); err != nil {
 		return err
 	}
-	root, version, _ := rootOf(pebblebackend.Wrap(src), ck)
-	done := moved{
+	// The root and version at the move go in the marker: every later open
+	// compares the old database with them (see checkUnchanged). A record
+	// that held nothing has neither.
+	var root string
+	var version uint64
+	if keys > 0 {
+		if root, version, err = rootOf(pebblebackend.Wrap(src), ck); err != nil {
+			return fmt.Errorf("store: the record of %s before its move: %w", sp, err)
+		}
+	}
+	body, _ := json.Marshal(moved{
 		From: old, Keys: keys, Bytes: size, Digest: digest, Root: root, Version: version,
 		At: time.Now().UTC().Format(time.RFC3339),
-	}
-	body, _ := json.Marshal(done)
+	})
 	if err := sh.db.Set(sp.marker(), body, pebble.Sync); err != nil {
 		return err
 	}
@@ -426,6 +489,28 @@ func (sh *Shared) migrate(sp Space, dir string, ck [32]byte) error {
 		"record", sp.String(), "keys", keys, "bytes", size, "version", version,
 		"root", root, "old", old, "took_ms", time.Since(started).Milliseconds())
 	return nil
+}
+
+// checkUnchanged checks that a moved record's old database is still at
+// the version and root its marker recorded.
+func checkUnchanged(sp Space, old string, src *pebble.DB, ck [32]byte, done *moved) error {
+	var root string
+	var version uint64
+	if first, err := pebblebackend.Wrap(src).Scan(nil, nil, 1); err != nil {
+		return fmt.Errorf("store: read the old database of %s: %w", sp, err)
+	} else if len(first) > 0 {
+		if root, version, err = rootOf(pebblebackend.Wrap(src), ck); err != nil {
+			return fmt.Errorf("store: the record of %s is refused: its old database at %s cannot be read to compare it with its move: %w", sp, old, err)
+		}
+	}
+	if root == done.Root && version == done.Version {
+		return nil
+	}
+	return &DivergedError{
+		Record: sp.String(), Old: old,
+		OldVersion: version, OldRoot: root,
+		MovedVersion: done.Version, MovedRoot: done.Root, MovedAt: done.At,
+	}
 }
 
 // copy writes every key of src into the space, in bounded batches, and

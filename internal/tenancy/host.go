@@ -172,7 +172,13 @@ func (h *Host) Start(ctx context.Context) error {
 		return err
 	}
 	for _, id := range ids {
-		if _, err := h.open(id, false); err != nil {
+		if _, err := h.open(id, false); errors.Is(err, store.ErrDiverged) {
+			// The app's old database was written by a rollback after its
+			// move. Only an operator can choose which history stands (see
+			// docs/operations.md); until then the app is not watched.
+			h.log.Error("REFUSED an app's record: a rollback wrote to its old database after the move, and the app is NOT being monitored until an operator resolves it",
+				"app", id, "error", err)
+		} else if err != nil {
 			// One app's record that will not open must not keep every
 			// other app unwatched. It is logged and left closed.
 			h.log.Error("could not open an app's record", "app", id, "error", err)

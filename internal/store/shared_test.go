@@ -417,13 +417,143 @@ func TestAHalfDoneMoveIsRedone(t *testing.T) {
 	}
 }
 
-// A move that finished but whose old directory was not renamed is only
-// renamed, after checking the old database still matches; one that no
-// longer matches is refused and neither copy is changed.
-// Once the marker says a record was moved, its old directory is never
-// read again, whatever it holds now: the shared database is the record.
-func TestAnOldRecordIsNotReadAfterTheMove(t *testing.T) {
+// rootNow returns a record's latest root and version.
+func rootNow(t *testing.T, s *Store) (string, uint64) {
+	t.Helper()
+	var root string
+	var version uint64
+	if err := s.Do(func(tx *Tx) error { root, version = tx.Root(); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	return root, version
+}
+
+// A rollback to a version from before the shared database wrote to the
+// old database after the move, and the new version had moved on too. A
+// roll forward must not carry on from the marker, which would sign a
+// second history for the versions the rollback signed: the record is
+// refused, naming both, and neither copy is changed.
+func TestARecordWrittenByARollbackIsRefused(t *testing.T) {
 	ck := testKey(5)
+	dir, _ := legacyRecord(t, ck)
+	sh := openShared(t)
+	sp := mustSpace(t, "0f2c1d9e-3b4a-4c5d-8e6f-7a8b9c0d1e2f")
+	s, err := sh.Open(sp, dir, ck)
+	if err != nil {
+		t.Fatal(err)
+	}
+	movedRoot, movedVersion := rootNow(t, s)
+	// The new version records more.
+	if err := s.Do(func(tx *Tx) error { return tx.Exec("DELETE FROM things WHERE id = 5") }); err != nil {
+		t.Fatal(err)
+	}
+	newRoot, newVersion := rootNow(t, s)
+	s.Close()
+
+	// The rollback records more in the old database.
+	old, err := Open(dir, ck)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Do(func(tx *Tx) error { return tx.Exec("DELETE FROM things WHERE id = 4") }); err != nil {
+		t.Fatal(err)
+	}
+	oldRoot, oldVersion := rootNow(t, old)
+	old.Close()
+	if oldVersion <= movedVersion || oldRoot == movedRoot {
+		t.Fatalf("the rollback did not move the old record on: %s at %d", oldRoot, oldVersion)
+	}
+	before := snapshot(t, dir)
+
+	// The roll forward.
+	_, err = sh.Open(sp, dir, ck)
+	var diverged *DivergedError
+	if !errors.Is(err, ErrDiverged) || !errors.As(err, &diverged) {
+		t.Fatalf("a record written by a rollback was opened: %v", err)
+	}
+	if diverged.OldVersion != oldVersion || diverged.OldRoot != oldRoot ||
+		diverged.MovedVersion != movedVersion || diverged.MovedRoot != movedRoot {
+		t.Fatalf("the refusal names the wrong states: %+v", diverged)
+	}
+	for _, want := range []string{oldRoot, movedRoot, fmt.Sprintf("version %d", oldVersion), fmt.Sprintf("version %d", movedVersion)} {
+		if !bytes.Contains([]byte(err.Error()), []byte(want)) {
+			t.Fatalf("the refusal does not say %q: %v", want, err)
+		}
+	}
+	t.Log(err)
+	// Refused again on every open, and nothing was changed on either side.
+	if _, err := sh.Open(sp, dir, ck); !errors.Is(err, ErrDiverged) {
+		t.Fatalf("a second open did not refuse: %v", err)
+	}
+	if after := snapshot(t, dir); !reflect.DeepEqual(before, after) {
+		t.Fatal("the refusal changed the old directory")
+	}
+	if got, v, err := rootOf(sh.backend(sp), ck); err != nil || got != newRoot || v != newVersion {
+		t.Fatalf("the refusal changed the shared record: %s at %d, %v", got, v, err)
+	}
+
+	// The first way out: keep the new history, remove the old directory.
+	keepNew := filepath.Join(t.TempDir(), "kept")
+	if err := os.Rename(filepath.Join(dir, "ledger"), keepNew); err != nil {
+		t.Fatal(err)
+	}
+	s, err = sh.Open(sp, dir, ck)
+	if err != nil {
+		t.Fatalf("the record did not open once its old directory was removed: %v", err)
+	}
+	if r, v := rootNow(t, s); r != newRoot || v != newVersion {
+		t.Fatalf("the record opened at %s %d, not the new history's %s %d", r, v, newRoot, newVersion)
+	}
+	s.Close()
+
+	// The second way out: take the old history by deleting the record's
+	// space; the next open copies the old database in again.
+	if err := os.Rename(keepNew, filepath.Join(dir, "ledger")); err != nil {
+		t.Fatal(err)
+	}
+	if err := sh.Remove(sp); err != nil {
+		t.Fatal(err)
+	}
+	s, err = sh.Open(sp, dir, ck)
+	if err != nil {
+		t.Fatalf("the old history was not taken: %v", err)
+	}
+	defer s.Close()
+	if r, v := rootNow(t, s); r != oldRoot || v != oldVersion {
+		t.Fatalf("the record opened at %s %d, not the old history's %s %d", r, v, oldRoot, oldVersion)
+	}
+}
+
+// An old directory nothing wrote to since the move does not stop the
+// record from opening, however far the new version has moved on.
+func TestAnUntouchedOldRecordOpens(t *testing.T) {
+	ck := testKey(8)
+	dir, _ := legacyRecord(t, ck)
+	sh := openShared(t)
+	sp := mustSpace(t, "0f2c1d9e-3b4a-4c5d-8e6f-7a8b9c0d1e2f")
+	s, err := sh.Open(sp, dir, ck)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Do(func(tx *Tx) error { return tx.Exec("DELETE FROM things WHERE id = 5") }); err != nil {
+		t.Fatal(err)
+	}
+	root, version := rootNow(t, s)
+	s.Close()
+	s, err = sh.Open(sp, dir, ck)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if r, v := rootNow(t, s); r != root || v != version {
+		t.Fatalf("reopened at %s %d, not %s %d", r, v, root, version)
+	}
+}
+
+// Once the old directory is removed the marker alone is the record's
+// state, and it opens.
+func TestARecordOpensWithItsOldDirectoryRemoved(t *testing.T) {
+	ck := testKey(10)
 	dir, twin := legacyRecord(t, ck)
 	sh := openShared(t)
 	sp := mustSpace(t, "0f2c1d9e-3b4a-4c5d-8e6f-7a8b9c0d1e2f")
@@ -432,23 +562,36 @@ func TestAnOldRecordIsNotReadAfterTheMove(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Close()
-
-	// As after a rollback that wrote to the old record.
-	old, err := Open(dir, ck)
-	if err != nil {
+	if err := os.RemoveAll(filepath.Join(dir, "ledger")); err != nil {
 		t.Fatal(err)
 	}
-	if err := old.Do(func(tx *Tx) error { return tx.Exec("DELETE FROM things WHERE id = 4") }); err != nil {
-		t.Fatal(err)
-	}
-	old.Close()
-
 	s, err = sh.Open(sp, dir, ck)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
 	compare(t, twin, s)
+}
+
+// A record that was empty at its move has an empty root and version 0 in
+// its marker, and opens while its old database stays empty.
+func TestAnEmptyMovedRecordOpens(t *testing.T) {
+	ck := testKey(11)
+	dir := filepath.Join(t.TempDir(), "record")
+	be, err := pebblebackend.Open(filepath.Join(dir, "ledger"), &pebblebackend.Options{Pebble: &pebble.Options{Logger: quietLogger{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	be.Close()
+	sh := openShared(t)
+	sp := mustSpace(t, "0f2c1d9e-3b4a-4c5d-8e6f-7a8b9c0d1e2f")
+	for i := 0; i < 2; i++ {
+		s, err := sh.Open(sp, dir, ck)
+		if err != nil {
+			t.Fatalf("open %d: %v", i+1, err)
+		}
+		s.Close()
+	}
 }
 
 func TestTheSharedDatabaseClosesAfterItsRecords(t *testing.T) {

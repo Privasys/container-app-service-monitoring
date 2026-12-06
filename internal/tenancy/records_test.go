@@ -4,10 +4,15 @@
 package tenancy
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +20,7 @@ import (
 	"github.com/Privasys/container-app-service-monitoring/internal/core"
 	"github.com/Privasys/container-app-service-monitoring/internal/journey"
 	"github.com/Privasys/container-app-service-monitoring/internal/keys"
+	"github.com/Privasys/container-app-service-monitoring/internal/model"
 	"github.com/Privasys/container-app-service-monitoring/internal/secrets"
 	"github.com/Privasys/container-app-service-monitoring/internal/store"
 )
@@ -102,6 +108,109 @@ func TestAnAppsOwnRecordIsMovedOnStart(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// An app whose old database a rollback wrote to after the move is refused
+// and left unopened, loudly, while the other apps on the host open and
+// work.
+func TestAnAppRefusedAfterARollbackLeavesTheOthersRunning(t *testing.T) {
+	dir := t.TempDir()
+	mat, err := keys.Load(filepath.Join(dir, "keys"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	idA, _ := Canonical(appA)
+	tenantDir := filepath.Join(dir, "tenants", idA)
+	tk, err := mat.TenantKeys(idA, tenantDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// App A in the old layout, app B new.
+	old, err := store.Open(filepath.Join(tenantDir, "record"), tk.Commitment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	old.Close()
+	h := newHost(t, dir, mat)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := h.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Get(appA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Ensure(appB); err != nil {
+		t.Fatal(err)
+	}
+	h.Close(time.Time{})
+
+	// The rollback writes to A's old database.
+	old, err = store.Open(filepath.Join(tenantDir, "record"), tk.Commitment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Do(func(tx *store.Tx) error {
+		return tx.Exec("CREATE TABLE written_by_the_rollback (id BIGINT PRIMARY KEY)")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old.Close()
+
+	// The roll forward.
+	var logged lockedBuffer
+	h = New(Options{
+		Dir: filepath.Join(dir, "tenants"), Records: recordsFor(t, dir), Material: mat,
+		Base: core.Options{Name: "test", Vantage: "test"},
+	}, slog.New(slog.NewTextHandler(&logged, nil)))
+	if err := h.Start(ctx); err != nil {
+		t.Fatalf("one refused app stopped the host: %v", err)
+	}
+	defer h.Close(time.Time{})
+	if !strings.Contains(logged.String(), "REFUSED") || !strings.Contains(logged.String(), idA) {
+		t.Fatalf("the refusal was not logged loudly:\n%s", logged.String())
+	}
+	if _, err := h.Get(appA); !errors.Is(err, store.ErrDiverged) {
+		t.Fatalf("the refused app opened: %v", err)
+	}
+	list := h.List()
+	if len(list) != 1 || list[0].ID != mustCanonical(t, appB) {
+		t.Fatalf("expected only app B open, got %d apps", len(list))
+	}
+	if err := list[0].Mon.RecordRuntimeEvent(model.EventBoot, "still working"); err != nil {
+		t.Fatalf("app B does not work beside the refused app: %v", err)
+	}
+}
+
+// lockedBuffer is a log destination the tenants' goroutines can write to
+// while the test reads it.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func mustCanonical(t *testing.T, id string) string {
+	t.Helper()
+	c, err := Canonical(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
 }
 
 // Three hundred apps, each with its own monitor and record, keep the
