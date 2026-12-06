@@ -65,6 +65,14 @@ row would advance the version past the one it states. They live beside
 the ledger in their own keyspace, and the chain carries its own
 integrity by naming its predecessor.
 
+### One database, one space per record
+
+Every record in the process, the instance's own and each app's, lives in one Pebble database at `/data/records`. Each record has a space of its own in it: every key it writes is stored under a fixed-length prefix, `t/` followed by the 16 bytes of the app's id and `/` for an app, and `i/`, 16 zero bytes and `/` for the instance. The ledger never sees the prefix. It talks to a backend that adds the prefix to every key it writes or reads, stops every scan at the end of its space (an open-ended scan included), and takes the prefix off every key it returns. So each record keeps its own ledger, commitment key, history chain, SQL layer and root, and its roots, proofs and audits are byte for byte what they would be in a database of its own. The tests replay the same work into both and compare them.
+
+One database rather than one per record is a matter of scale. Each database had 8 file descriptors, a memtable of up to 4 MiB, an 8 MiB block cache and 6 goroutines of its own, and with the platform's limit of 1024 descriptors a monitor stopped at about 93 apps. The shared database has one 64 MiB block cache, a 32 MiB memtable (two at most while one is written out), one write-ahead log, and at most 256 table files open, whatever the number of apps. It is not split into shards: one write-ahead log lets concurrent commits share a sync, and a shard would only add back descriptors and goroutines.
+
+Before this, each record had a database of its own, at `record/ledger` for the instance and `tenants/<app-id>/record/ledger` for an app. A record found there is moved into its space when it is first opened, as described in [operations](operations.md#storage).
+
 ## Transactions
 
 Every state change goes through one function. It validates the envelope,
@@ -146,14 +154,7 @@ This is app-enforced, not kernel-enforced, and the docs say so.
 
 ## One monitor per app
 
-The shared platform instance also runs a monitor for each app the
-platform hosts, under `tenants/<app-id>/`. Each has its own record,
-opened under a commitment key derived for that app alone, its own
-credential vault under its own key, and its own outbound allowlist. Only
-the process, the signing key and a limit on concurrent journeys are
-shared. A query that forgot to filter by app has nothing else in the
-database to leak, a report is about one app, and removing an app is
-removing its directory.
+The shared platform instance also runs a monitor for each app the platform hosts, under `tenants/<app-id>/`. Each has its own record, opened under a commitment key derived for that app alone, its own credential vault under its own key, and its own outbound allowlist. Only the process, the signing key, the storage database the records live in (each in a space of its own, see [Storage](#storage)) and a limit on concurrent journeys are shared. A query that forgot to filter by app has nothing else in its ledger to leak, a report is about one app, and removing an app is removing its space from the database and its directory.
 
 Every authenticated route is also served under `/api/v1/apps/{app}/`
 for that app's monitor, with the tools under the same prefix. The caller

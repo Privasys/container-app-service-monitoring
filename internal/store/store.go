@@ -20,6 +20,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -49,18 +50,28 @@ const DBName = "monitoring"
 // transaction log: while an action holds the store, no other statement
 // can slip between its write-set and the commit that marks it applied.
 type Store struct {
-	mu      sync.Mutex
-	led     *ledger.Store
-	sql     *sqlledger.Store
-	engine  *sqlledger.Engine
-	backend *pebblebackend.Backend
+	mu     sync.Mutex
+	led    *ledger.Store
+	sql    *sqlledger.Store
+	engine *sqlledger.Engine
+	// release lets go of the storage under the record: the record's own
+	// database for a store opened with Open, its place in the shared
+	// database for one opened with Shared.Open.
+	release func() error
 	dir     string
 	closed  bool
 	ck      [32]byte
 }
 
-// Open opens (or creates) the register's store under dir with the given
-// commitment key.
+// ErrClosed is returned for work asked of a store after it was closed.
+var ErrClosed = errors.New("store: the record is closed")
+
+// Open opens (or creates) a record in a Pebble database of its own, at
+// dir/ledger, with the given commitment key.
+//
+// The monitor itself keeps every record in one shared database (see
+// Shared). Open remains for tests, and it is the layout every record had
+// before the shared database, which Shared.Open moves records from.
 func Open(dir string, ck [32]byte) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("store: data directory: %w", err)
@@ -76,6 +87,17 @@ func Open(dir string, ck [32]byte) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: open backend: %w", err)
 	}
+	s, err := openOn(backend, dir, ck, backend.Close)
+	if err != nil {
+		backend.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// openOn opens the ledger and its SQL layer over a backend. release is
+// what Close calls once the record is closed.
+func openOn(backend ledger.Backend, dir string, ck [32]byte, release func() error) (*Store, error) {
 	// The history chain is what makes the register auditable: every
 	// commit extends a hash chain over the root sequence, and the chain
 	// head is itself a leaf, so the live root pins the entire lineage.
@@ -86,20 +108,18 @@ func Open(dir string, ck [32]byte) (*Store, error) {
 	if err != nil {
 		led, err = ledger.OpenOrCreate(backend, ck)
 		if err != nil {
-			backend.Close()
 			return nil, fmt.Errorf("store: open ledger: %w", err)
 		}
 	}
 	sqlStore, err := sqlledger.Open(led, backend, DBName)
 	if err != nil {
-		backend.Close()
 		return nil, fmt.Errorf("store: open sql layer: %w", err)
 	}
 	return &Store{
 		led:     led,
 		sql:     sqlStore,
 		engine:  sqlledger.NewEngine(sqlStore),
-		backend: backend,
+		release: release,
 		dir:     dir,
 		ck:      ck,
 	}, nil
@@ -144,8 +164,9 @@ func (quietLogger) Fatalf(format string, args ...any) {
 	panic(fmt.Sprintf("store: storage engine: "+format, args...))
 }
 
-// Close releases the backend. Closing twice is not an error: shutdown
-// paths overlap, and a double close should not be a panic.
+// Close releases the record's storage. Closing twice is not an error:
+// shutdown paths overlap, and a double close should not be a panic.
+// Work asked of the store afterwards fails with ErrClosed.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -153,10 +174,11 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.closed = true
-	return s.backend.Close()
+	return s.release()
 }
 
-// Dir is the directory the store lives in.
+// Dir is the record's directory: where a record opened with Open lives,
+// and where one in the shared database lived before it moved there.
 func (s *Store) Dir() string { return s.dir }
 
 // Do runs fn with exclusive access to the store. Everything that
@@ -164,6 +186,11 @@ func (s *Store) Dir() string { return s.dir }
 func (s *Store) Do(fn func(*Tx) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		// The storage under a closed record may be gone (the shared
+		// database closes after every record), so nothing reaches it.
+		return ErrClosed
+	}
 	// One session for the whole block. A SQL transaction is session
 	// state, so a fresh context per statement would silently discard
 	// BEGIN and commit each statement on its own.

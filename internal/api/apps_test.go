@@ -85,15 +85,19 @@ func buildAppServer(t *testing.T) (*httptest.Server, *tenancy.Host, *int, *Serve
 	if err != nil {
 		t.Fatal(err)
 	}
+	records, err := store.OpenShared(filepath.Join(dir, "records"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	host := tenancy.New(tenancy.Options{
-		Dir: filepath.Join(dir, "tenants"), Material: material,
+		Dir: filepath.Join(dir, "tenants"), Records: records, Material: material,
 		Base: core.Options{Name: "test", Vantage: "test"},
 	}, log)
 	ctx, cancel := context.WithCancel(context.Background())
 	if err := host.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { cancel(); host.Close(time.Time{}) })
+	t.Cleanup(func() { cancel(); host.Close(time.Time{}); records.Close(time.Time{}) })
 
 	s := NewServer(log, mon, auth.DevVerifier{}, roles, probe.New(mon, log))
 	s.Tenants, s.AppRoles = host, appRoles

@@ -9,12 +9,14 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/auth"
 	"github.com/Privasys/container-app-service-monitoring/internal/core"
 	"github.com/Privasys/container-app-service-monitoring/internal/keys"
+	"github.com/Privasys/container-app-service-monitoring/internal/store"
 )
 
 const (
@@ -25,10 +27,39 @@ const (
 func newHost(t *testing.T, dir string, mat *keys.Material) *Host {
 	t.Helper()
 	h := New(Options{
-		Dir: filepath.Join(dir, "tenants"), Material: mat,
+		Dir: filepath.Join(dir, "tenants"), Records: recordsFor(t, dir), Material: mat,
 		Base: core.Options{Name: "test", Vantage: "test"},
 	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	return h
+}
+
+var (
+	recordsMu sync.Mutex
+	records   = map[string]*store.Shared{}
+)
+
+// recordsFor returns the record database of a test's data directory,
+// opened once and kept across the hosts the test opens on it, the way the
+// process keeps it across its tenants.
+func recordsFor(t *testing.T, dir string) *store.Shared {
+	t.Helper()
+	recordsMu.Lock()
+	defer recordsMu.Unlock()
+	if r := records[dir]; r != nil {
+		return r
+	}
+	r, err := store.OpenShared(filepath.Join(dir, "records"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records[dir] = r
+	t.Cleanup(func() {
+		recordsMu.Lock()
+		delete(records, dir)
+		recordsMu.Unlock()
+		r.Close(time.Time{})
+	})
+	return r
 }
 
 func TestTenantsAreSeparateAndSurviveARestart(t *testing.T) {
@@ -125,6 +156,14 @@ func TestTenantsAreSeparateAndSurviveARestart(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "tenants", a.ID)); !os.IsNotExist(err) {
 		t.Fatalf("app A's directory survived its removal: %v", err)
+	}
+	spaceA, _ := store.AppSpace(a.ID)
+	spaceB, _ := store.AppSpace(b.ID)
+	if held, err := recordsFor(t, dir).Holds(spaceA); err != nil || held {
+		t.Fatalf("app A's record survived its removal: %v %v", held, err)
+	}
+	if held, err := recordsFor(t, dir).Holds(spaceB); err != nil || !held {
+		t.Fatalf("removing app A removed app B's record: %v %v", held, err)
 	}
 	if _, err := h2.Get(appA); err != ErrUnknownTenant {
 		t.Fatalf("a removed app was reopened: %v", err)

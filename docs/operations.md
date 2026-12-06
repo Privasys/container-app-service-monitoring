@@ -176,6 +176,23 @@ measurement, so `container_storage=true` is required: without it the
 signing key changes on every deploy and no previously issued evidence
 verifies against the new one.
 
+What is on the volume:
+
+| Path | What |
+| --- | --- |
+| `keys/` | the sealed key material |
+| `secrets/` | the instance's credential vault |
+| `records/` | the one database every record lives in, the instance's and each app's, each in a space of its own |
+| `tenants/<app-id>/` | an app's credential vault, desk and on-call state |
+| `accounts/` | each account's rota and desk defaults |
+| `mail/` | the mail credential |
+
+Up to v0.1.40 each record had a database of its own, at `record/ledger` and `tenants/<app-id>/record/ledger`. The first start of a later version copies each of them into `records/` when the record is first opened, the instance's before anything else and the apps' as the host starts. For each record it copies every key in batches of at most 4 MiB, checks that the copy holds the same keys and values and opens at the same root and version, and then writes a marker for that record in the shared database. The marker alone says the record was moved: from then on the monitor never opens the old directory again. A copy interrupted by a stop has no marker, so it is wiped and done again on the next start. The log line `moved a record into the shared record database` gives each record's root, version and size. Copying a 30 MiB record took about half a second on a development machine, so eight such records add a few seconds to that first start, before the server listens.
+
+After the move the volume holds both: `records/` with every record, and each old `record/ledger` and `tenants/<app-id>/record/ledger` exactly as it was at the upgrade. The old directories are only read, never changed, renamed or deleted. Removing them is for a later release. Removing an app deletes its old directory with the rest of its own.
+
+To roll back to v0.1.40, deploy it: it opens the old directories, which hold each record as it was when the new version first started, and it does not look at `records/`. Everything recorded after the upgrade is not in them, so those apps' histories go back to the upgrade. Rolling forward again afterwards does not copy again, because the markers are still in `records/`: the records continue from where the new version left them, and what the old version wrote during the rollback stays only in the old directories. To make a roll forward take the old directories again instead, delete `records/` before it, which discards everything the new version wrote.
+
 Raw readings are kept for `raw_retention_days` (90 by default) and then removed in whole hours, every six hours, under a signed prune mark. Only hours whose commitment is in the ledger are removed. What stays is each hour's aggregate and commitment, and the minutes of any hour that was not uniformly up.
 
 The ledger's own history is reclaimed after each scheduled checkpoint, behind the newest checkpoint that has been published for a whole checkpoint interval. Each reclaim that removes anything is logged and recorded as a `storage_reclaimed` runtime event. See [auditing.md](auditing.md) for what that means for proofs.

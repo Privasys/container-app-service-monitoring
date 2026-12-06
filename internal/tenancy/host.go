@@ -12,9 +12,14 @@
 // signs every tenant's evidence, and a limit on how many journeys run at
 // once. That is a deliberate choice over one ledger with an app column:
 // a query that forgot to filter by app cannot leak one team's incidents
-// to another when there is nothing else in the database to leak, a
-// report and its proofs are about one app only, and removing an app is
-// removing its directory.
+// to another when there is nothing else in its ledger to leak, a report
+// and its proofs are about one app only, and removing an app is removing
+// its directory and its record.
+//
+// The records themselves share one storage database per process (see
+// store.Shared), each confined to a key prefix of its own, because a
+// database per app ran the process out of descriptors at about 93 apps.
+// Each keeps its own ledger, key, history chain and root.
 //
 // The platform's own tenant is not in here. It is the instance's
 // original record, which keeps the platform clock and its history, and
@@ -76,6 +81,10 @@ type Tenant struct {
 type Options struct {
 	// Dir is where the tenants live, one directory each.
 	Dir string
+	// Records is the process's shared record database. Each app's record
+	// is its own space in it; the process opens it before the host and
+	// closes it after.
+	Records *store.Shared
 	// Material is the instance's sealed key material.
 	Material *keys.Material
 	// Base is the template every tenant's monitor is built from; Tenant
@@ -229,6 +238,18 @@ func (h *Host) Remove(appID string) error {
 	if t != nil {
 		t.close()
 	}
+	// The record first: it is in the shared database, not the directory.
+	// If its removal fails the directory stays, so the app is still known
+	// here and the removal can be asked again.
+	if h.opts.Records != nil {
+		space, err := store.AppSpace(id)
+		if err != nil {
+			return err
+		}
+		if err := h.opts.Records.Remove(space); err != nil {
+			return fmt.Errorf("tenancy: remove the record of %s: %w", id, err)
+		}
+	}
 	return os.RemoveAll(h.tenantDir(id))
 }
 
@@ -316,11 +337,20 @@ func (h *Host) open(id string, create bool) (*Tenant, error) {
 		return nil, ErrUnknownTenant
 	}
 
+	if h.opts.Records == nil {
+		return nil, errors.New("tenancy: no record database")
+	}
+	space, err := store.AppSpace(id)
+	if err != nil {
+		return nil, err
+	}
 	tk, err := h.opts.Material.TenantKeys(id, dir)
 	if err != nil {
 		return nil, err
 	}
-	st, err := store.Open(filepath.Join(dir, "record"), tk.Commitment)
+	// The record's old directory is given so a record still in a database
+	// of its own is moved into the shared one on its first open.
+	st, err := h.opts.Records.Open(space, filepath.Join(dir, "record"), tk.Commitment)
 	if err != nil {
 		return nil, err
 	}

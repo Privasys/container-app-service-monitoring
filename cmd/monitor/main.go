@@ -29,6 +29,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -97,7 +98,26 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	st, err := store.Open(filepath.Join(cfg.DataDir, "record"), ck)
+	// Every record, the instance's own and each app's, lives in one
+	// database, each under a prefix of its own. A record still in a
+	// database of its own from an earlier version is moved in when it is
+	// first opened. The database closes once, after every record (defers
+	// run last first), within what is left of the stop's deadline.
+	records, err := store.OpenShared(filepath.Join(cfg.DataDir, "records"), log)
+	if err != nil {
+		return err
+	}
+	var stopDeadline atomic.Int64
+	defer func() {
+		var by time.Time
+		if n := stopDeadline.Load(); n != 0 {
+			by = time.Unix(0, n)
+		}
+		if err := records.Close(by); err != nil {
+			log.Error("could not close the record database", "error", err)
+		}
+	}()
+	st, err := records.Open(store.InstanceSpace(), filepath.Join(cfg.DataDir, "record"), ck)
 	if err != nil {
 		return err
 	}
@@ -183,7 +203,7 @@ func run(log *slog.Logger) error {
 	// Each account's desk defaults, in the same account directories.
 	supportAccounts := tickets.NewAccounts(filepath.Join(cfg.DataDir, "accounts"))
 	host := tenancy.New(tenancy.Options{
-		Dir: filepath.Join(cfg.DataDir, "tenants"), Material: material,
+		Dir: filepath.Join(cfg.DataDir, "tenants"), Records: records, Material: material,
 		Base: core.Options{
 			Name: cfg.Name, Vantage: cfg.Vantage, ImageDigest: cfg.ImageDigest,
 			CheckpointInterval: cfg.CheckpointInterval, CommitmentSource: keys.SourceDerived,
@@ -348,6 +368,7 @@ func run(log *slog.Logger) error {
 		<-ctx.Done()
 		// The platform kills the process 10 seconds after it asks it to stop.
 		stopBy := time.Now().Add(8 * time.Second)
+		stopDeadline.Store(stopBy.UnixNano())
 		shutdown, cancel := context.WithDeadline(context.Background(), stopBy)
 		defer cancel()
 		// The clock first: no new background polls, the ones in flight
