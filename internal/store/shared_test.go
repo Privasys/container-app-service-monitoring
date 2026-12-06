@@ -5,6 +5,7 @@ package store
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -12,7 +13,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -307,15 +307,41 @@ func legacyRecord(t *testing.T, ck [32]byte) (dir string, twin *Store) {
 	return dir, twin
 }
 
-func migratedDirs(t *testing.T, dir string) []string {
+// snapshot lists every file of a directory with a hash of its contents,
+// to show they were not changed. Times are left out: reading a Pebble
+// database, even read-only, takes its LOCK file, which on Windows moves
+// that empty file's time.
+func snapshot(t *testing.T, dir string) map[string]string {
 	t.Helper()
-	m, _ := filepath.Glob(filepath.Join(dir, "ledger.migrated-*"))
-	return m
+	out := map[string]string{}
+	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			out[path] = "dir"
+			return nil
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		out[path] = fmt.Sprintf("%x", sha256.Sum256(raw))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
+// A record is copied into the shared database and its old database is
+// left exactly where and as it was, so a rollback finds it intact.
 func TestARecordIsMovedIntoTheSharedDatabase(t *testing.T) {
 	ck := testKey(3)
 	dir, twin := legacyRecord(t, ck)
+	oldDir := filepath.Join(dir, "ledger")
+	before := snapshot(t, dir)
 	sh := openShared(t)
 	sp := mustSpace(t, "0f2c1d9e-3b4a-4c5d-8e6f-7a8b9c0d1e2f")
 
@@ -324,12 +350,6 @@ func TestARecordIsMovedIntoTheSharedDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	compare(t, twin, s)
-	if _, err := os.Stat(filepath.Join(dir, "ledger")); !os.IsNotExist(err) {
-		t.Fatalf("the old database is still where it was: %v", err)
-	}
-	if m := migratedDirs(t, dir); len(m) != 1 {
-		t.Fatalf("the old database was not kept aside: %v", m)
-	}
 	// It keeps working, and it is not moved again.
 	if err := s.Do(func(tx *Tx) error { return tx.Exec("DELETE FROM things WHERE id = 1") }); err != nil {
 		t.Fatal(err)
@@ -341,23 +361,26 @@ func TestARecordIsMovedIntoTheSharedDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
 	if n, _ := s.Query("SELECT COUNT(*) AS c FROM things"); n[0].Int("c") != 38 {
 		t.Fatalf("expected 38 rows after the delete, got %v", n)
 	}
-	// The old database is still readable at the version it was moved at.
-	old, err := pebble.Open(migratedDirs(t, dir)[0], &pebble.Options{Logger: quietLogger{}, ReadOnly: true})
+	s.Close()
+
+	if after := snapshot(t, dir); !reflect.DeepEqual(before, after) {
+		t.Fatalf("the old directory was touched:\nbefore %v\nafter  %v", before, after)
+	}
+	// A rollback opens the old record as it was at the upgrade.
+	rolledBack, err := Open(dir, ck)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer old.Close()
-	if _, _, err := rootOf(pebblebackend.Wrap(old), ck); err != nil {
+	defer rolledBack.Close()
+	compare(t, twin, rolledBack)
+	if _, err := os.Stat(oldDir); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// A copy that stopped part way, whatever it left in the space, is wiped
-// and done again.
 func TestAHalfDoneMoveIsRedone(t *testing.T) {
 	ck := testKey(4)
 	dir, twin := legacyRecord(t, ck)
@@ -397,7 +420,9 @@ func TestAHalfDoneMoveIsRedone(t *testing.T) {
 // A move that finished but whose old directory was not renamed is only
 // renamed, after checking the old database still matches; one that no
 // longer matches is refused and neither copy is changed.
-func TestAMoveThatWasNotRenamed(t *testing.T) {
+// Once the marker says a record was moved, its old directory is never
+// read again, whatever it holds now: the shared database is the record.
+func TestAnOldRecordIsNotReadAfterTheMove(t *testing.T) {
 	ck := testKey(5)
 	dir, twin := legacyRecord(t, ck)
 	sh := openShared(t)
@@ -407,38 +432,23 @@ func TestAMoveThatWasNotRenamed(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Close()
-	// As if the process stopped between the marker and the rename.
-	if err := os.Rename(migratedDirs(t, dir)[0], filepath.Join(dir, "ledger")); err != nil {
+
+	// As after a rollback that wrote to the old record.
+	old, err := Open(dir, ck)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if err := old.Do(func(tx *Tx) error { return tx.Exec("DELETE FROM things WHERE id = 4") }); err != nil {
+		t.Fatal(err)
+	}
+	old.Close()
+
 	s, err = sh.Open(sp, dir, ck)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer s.Close()
 	compare(t, twin, s)
-	if err := s.Do(func(tx *Tx) error { return tx.Exec("DELETE FROM things WHERE id = 2") }); err != nil {
-		t.Fatal(err)
-	}
-	s.Close()
-
-	// Now an old database that differs from what was moved appears.
-	if err := os.Rename(migratedDirs(t, dir)[0], filepath.Join(dir, "ledger")); err != nil {
-		t.Fatal(err)
-	}
-	changed, err := Open(dir, ck)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := changed.Do(func(tx *Tx) error { return tx.Exec("DELETE FROM things WHERE id = 4") }); err != nil {
-		t.Fatal(err)
-	}
-	changed.Close()
-	if _, err := sh.Open(sp, dir, ck); err == nil || !strings.Contains(err.Error(), "differs") {
-		t.Fatalf("a record that differs from the one moved was accepted: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "ledger")); err != nil {
-		t.Fatalf("the old database was touched: %v", err)
-	}
 }
 
 func TestTheSharedDatabaseClosesAfterItsRecords(t *testing.T) {

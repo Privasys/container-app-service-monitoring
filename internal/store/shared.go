@@ -358,23 +358,29 @@ type moved struct {
 	At      string `json:"at"`
 }
 
-// migrate moves a record from the database of its own at dir/ledger into
-// its space, when that database is still there.
+// migrate copies a record from the database of its own at dir/ledger into
+// its space, once.
 //
-// The copy is crash-safe. The marker is written last, after the copy is
-// durable and checked, and the old directory is renamed (never deleted)
-// only after the marker. So at start:
+// The old database is only ever read, and it is left where it is,
+// untouched: a rollback to a version from before the shared database
+// finds its record as it was at the upgrade. The marker in the shared
+// database, written last and synced after the copy is durable and
+// checked, is what says the record was moved; once it is there the old
+// directory is never opened again. So at start:
 //
-//   - no old database: nothing to move;
-//   - an old database and no marker: any data in the space is a copy that
-//     did not finish, so it is wiped and the copy redone;
-//   - an old database and a marker: the copy finished but the rename did
-//     not. The old database is compared with the space again, and renamed
-//     only if they still match; otherwise the record refuses to open and
-//     neither is changed.
+//   - a marker: nothing to do, whatever the old directory holds;
+//   - no marker and no old database: nothing to move (a new record);
+//   - no marker and an old database: any data in the space is a copy that
+//     did not finish, so it is wiped and the copy done again.
 func (sh *Shared) migrate(sp Space, dir string, ck [32]byte) error {
 	if dir == "" {
 		return nil
+	}
+	if _, closer, err := sh.db.Get(sp.marker()); err == nil {
+		closer.Close()
+		return nil
+	} else if !errors.Is(err, pebble.ErrNotFound) {
+		return err
 	}
 	old := filepath.Join(dir, "ledger")
 	if info, err := os.Stat(old); errors.Is(err, os.ErrNotExist) {
@@ -390,72 +396,35 @@ func (sh *Shared) migrate(sp Space, dir string, ck [32]byte) error {
 	if err != nil {
 		return fmt.Errorf("store: open the record of %s to move it: %w", sp, err)
 	}
-	srcOpen := true
-	closeSrc := func() error {
-		if !srcOpen {
-			return nil
-		}
-		srcOpen = false
-		return src.Close()
-	}
-	defer closeSrc()
+	defer src.Close()
 
-	var done moved
-	if raw, closer, err := sh.db.Get(sp.marker()); err == nil {
-		err = json.Unmarshal(raw, &done)
-		closer.Close()
-		if err != nil {
-			return fmt.Errorf("store: the move marker of %s: %w", sp, err)
-		}
-		// The copy finished earlier. Rename only what still matches it.
-		keys, size, digest, err := digestOf(src, nil, nil, 0)
-		if err != nil {
-			return err
-		}
-		if digest != done.Digest || keys != done.Keys {
-			return fmt.Errorf("store: %s holds a record of %s that differs from the one moved on %s; neither was changed", old, sp, done.At)
-		}
-		if err := sh.verify(sp, src, ck, keys, size, digest); err != nil {
-			return err
-		}
-	} else if !errors.Is(err, pebble.ErrNotFound) {
+	if found, err := sh.backend(sp).Scan(nil, nil, 1); err != nil {
 		return err
-	} else {
-		if found, err := sh.backend(sp).Scan(nil, nil, 1); err != nil {
-			return err
-		} else if len(found) > 0 {
-			sh.log.Warn("wiping a move into the shared record database that did not finish", "record", sp.String())
-			if err := sh.db.DeleteRange(sp.prefix, sp.upper(), pebble.Sync); err != nil {
-				return err
-			}
-		}
-		keys, size, digest, err := sh.copy(sp, src)
-		if err != nil {
-			return fmt.Errorf("store: move the record of %s: %w", sp, err)
-		}
-		if err := sh.verify(sp, src, ck, keys, size, digest); err != nil {
-			return err
-		}
-		root, version, _ := rootOf(pebblebackend.Wrap(src), ck)
-		done = moved{
-			From: old, Keys: keys, Bytes: size, Digest: digest, Root: root, Version: version,
-			At: time.Now().UTC().Format(time.RFC3339),
-		}
-		body, _ := json.Marshal(done)
-		if err := sh.db.Set(sp.marker(), body, pebble.Sync); err != nil {
+	} else if len(found) > 0 {
+		sh.log.Warn("wiping a move into the shared record database that did not finish", "record", sp.String())
+		if err := sh.db.DeleteRange(sp.prefix, sp.upper(), pebble.Sync); err != nil {
 			return err
 		}
 	}
-	if err := closeSrc(); err != nil {
+	keys, size, digest, err := sh.copy(sp, src)
+	if err != nil {
+		return fmt.Errorf("store: move the record of %s: %w", sp, err)
+	}
+	if err := sh.verify(sp, src, ck, keys, size, digest); err != nil {
 		return err
 	}
-	renamed := old + ".migrated-" + time.Now().UTC().Format("20060102T150405Z")
-	if err := os.Rename(old, renamed); err != nil {
-		return fmt.Errorf("store: the record of %s was moved, but its old directory was not renamed: %w", sp, err)
+	root, version, _ := rootOf(pebblebackend.Wrap(src), ck)
+	done := moved{
+		From: old, Keys: keys, Bytes: size, Digest: digest, Root: root, Version: version,
+		At: time.Now().UTC().Format(time.RFC3339),
 	}
-	sh.log.Info("moved a record into the shared record database",
-		"record", sp.String(), "keys", done.Keys, "bytes", done.Bytes, "version", done.Version,
-		"root", done.Root, "old", renamed, "took_ms", time.Since(started).Milliseconds())
+	body, _ := json.Marshal(done)
+	if err := sh.db.Set(sp.marker(), body, pebble.Sync); err != nil {
+		return err
+	}
+	sh.log.Info("moved a record into the shared record database; its old directory is left as it was",
+		"record", sp.String(), "keys", keys, "bytes", size, "version", version,
+		"root", root, "old", old, "took_ms", time.Since(started).Milliseconds())
 	return nil
 }
 

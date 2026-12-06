@@ -21,7 +21,7 @@ import (
 
 // An app whose record is still in a database of its own, as every app's
 // was before the shared database, is moved into it when the host starts,
-// with its history intact, and its old database is kept aside.
+// with its history intact, and its old database is left as it was.
 func TestAnAppsOwnRecordIsMovedOnStart(t *testing.T) {
 	dir := t.TempDir()
 	mat, err := keys.Load(filepath.Join(dir, "keys"))
@@ -85,11 +85,22 @@ func TestAnAppsOwnRecordIsMovedOnStart(t *testing.T) {
 	if rootThen != before.Root {
 		t.Fatalf("the moved record has root %s at version %d, not %s", rootThen, before.Version, before.Root)
 	}
-	if _, err := os.Stat(filepath.Join(tenantDir, "record", "ledger")); !os.IsNotExist(err) {
-		t.Fatalf("the old database was not set aside: %v", err)
+	// The old database stays where it was, as it was at the move, for a
+	// rollback.
+	h.Close(time.Time{})
+	rolledBack, err := store.Open(filepath.Join(tenantDir, "record"), tk.Commitment)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if m, _ := filepath.Glob(filepath.Join(tenantDir, "record", "ledger.migrated-*")); len(m) != 1 {
-		t.Fatalf("the old database was not kept: %v", m)
+	defer rolledBack.Close()
+	if err := rolledBack.Do(func(tx *store.Tx) error {
+		root, version := tx.Root()
+		if root != before.Root || version != before.Version {
+			return fmt.Errorf("the old record is at %s %d, not %s %d", root, version, before.Root, before.Version)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 
