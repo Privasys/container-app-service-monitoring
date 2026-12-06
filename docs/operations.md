@@ -176,9 +176,9 @@ measurement, so `container_storage=true` is required: without it the
 signing key changes on every deploy and no previously issued evidence
 verifies against the new one.
 
-Readings are pruned on the retention window by a signed transaction;
-reclaiming the storage behind them is a separate, deliberate step that
-refuses to run for a version no checkpoint covers.
+Raw readings are kept for `raw_retention_days` (90 by default) and then removed in whole hours, every six hours, under a signed prune mark. Only hours whose commitment is in the ledger are removed. What stays is each hour's aggregate and commitment, and the minutes of any hour that was not uniformly up.
+
+The ledger's own history is reclaimed after each scheduled checkpoint, behind the newest checkpoint that has been published for a whole checkpoint interval. Each reclaim that removes anything is logged and recorded as a `storage_reclaimed` runtime event. See [auditing.md](auditing.md) for what that means for proofs.
 
 ## Troubleshooting
 

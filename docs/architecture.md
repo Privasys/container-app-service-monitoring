@@ -45,7 +45,9 @@ quiet period.
 the history chain enabled, over Pebble, on the LUKS2 volume.
 
 - Every row is a ledger entry, so one 32-byte root attests the whole
-  record and any row can be returned with an inclusion proof.
+  record and any row can be returned with an inclusion proof. Raw
+  readings are the exception: they sit beside the ledger and are
+  committed an hour at a time (see below).
 - The SQL layer is embedded with no network listener: the application is
   the only policy boundary in front of its data.
 - The history chain writes one reserved leaf per commit whose value
@@ -77,11 +79,19 @@ envelope and the write set are hashed together into the transaction id,
 so a change and the reason for it are one object and neither can be
 substituted.
 
-A tick of the scheduler writes all of that tick's readings as one
-transaction. At two hundred monitors on a thirty second interval that is
-about seven readings per commit and one commit per second, comfortably
-inside what the ledger sustains, and it keeps the version count
-proportional to time rather than to how many things are watched.
+## Readings and the hours that commit them
+
+A reading is not a ledger row. Since v0.1.41 a tick of the scheduler appends its readings to a raw log: a plain keyspace (prefix `R`) of the same Pebble store the ledger uses, on the same sealed volume, outside every prefix the ledger, its SQL layer and the checkpoints use. The readings and the detection counters they move (how many identical readings in a row) are one atomic write batch, so a crash leaves both or neither. The log adds no file and no descriptor: an app costs the descriptors its store already costs, whether the store is its own or shared with other apps.
+
+What the readings change is still a ledger transaction. A monitor or component that changes state, an incident that opens or closes, an alert: each is one commit, written under the same hold of the store as the readings that caused it, naming them. Those are rare, and they are what an audit asks about. A reading that changes nothing costs the ledger nothing.
+
+Once an hour has closed (90 seconds after it ends), one transaction commits it. For every check it writes the hour bucket (counts, latency percentiles, the verdict) and a `reading_hours` row: the number of readings and the SHA-256 Merkle root over them, in the tree of RFC 9162. Each leaf is the canonical JSON of one reading, and the leaves are in the order the readings were taken, then by id. For an hour that was not uniformly up the row also keeps the hour's minute buckets, compactly, because that is what a report reads. Minute buckets are otherwise not committed: whatever shows minutes (the status page's today, a report's interesting hours, the minute API) computes them from the log by the same arithmetic that used to write them. An app with more checks than one transaction holds commits its hour in several parts, the last carrying the watermark.
+
+One check on a sixty second interval therefore costs one version an hour, where it cost 120.
+
+A reading that arrives after its hour was committed (a journey whose timeout runs past the lag) is kept under its own tag and left out of the hour, so the hour's root and every other reading's proof stay valid.
+
+Readings recorded by v0.1.40 and earlier are `samples` rows, and their minutes `buckets` rows. Both stay, readable and provable as rows. Every read joins them with the log for times before the log began, so the history does not restart at the upgrade.
 
 ## The journey engine
 

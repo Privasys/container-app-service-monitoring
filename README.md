@@ -19,11 +19,13 @@ sent to. So the monitor can log in as a real least-privilege account and
 exercise the functionality the agreement is actually about.
 
 The second half follows from the first. An availability record is only
-worth what its tamper-evidence is worth, so every reading, incident,
+worth what its tamper-evidence is worth, so every incident, state change,
 maintenance window and report here is a signed transaction in
 [immutable-ledger](https://github.com/Privasys/immutable-ledger), an
 authenticated key-value store whose single 32-byte root attests the
-whole record. An SLA report carries the readings its arithmetic used,
+whole record. Readings are committed an hour at a time, each hour by a
+Merkle root over its readings, so any single reading is provable through
+its hour. An SLA report carries the readings its arithmetic used,
 and the verifier shipped in the same image recomputes the number rather
 than checking that somebody signed it.
 
@@ -113,8 +115,7 @@ journey runs ─▶ reading ─▶ folded interval ─▶ availability ─▶ re
  the build     incident       anyone can ask for          hash of the readings
 ```
 
-Everything on that line is a ledger row committed to by one root, and
-every arrow is a signed transaction with an author and a reason.
+Everything on that line is committed to by one root (a reading through the root of its hour), and every incident, hour and report is a signed transaction with an author and a reason.
 
 ## Running it
 
