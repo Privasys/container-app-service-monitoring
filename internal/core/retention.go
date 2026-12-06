@@ -24,8 +24,9 @@ import (
 // is written down, so it is written down.
 //
 // The ledger's own history is reclaimed separately, and only behind a
-// checkpoint that has been anchored outside: verify the lineage, review
-// what changed, hold the anchor, and only then let the bytes go.
+// checkpoint that has been published for a full checkpoint interval:
+// verify the lineage, review what changed, publish the checkpoint and give
+// it time to be fetched, and only then let the bytes go.
 
 // PruneResult reports what a prune removed.
 type PruneResult struct {
@@ -204,8 +205,8 @@ func countReadingsBefore(tx *store.Tx, before int64) (n, oldest int64, err error
 	return n, oldest, nil
 }
 
-// ReclaimStorage removes the ledger history behind a version whose
-// state has been anchored.
+// ReclaimStorage removes the ledger history behind a version a signed
+// checkpoint covers.
 //
 // This is the second half of audit-then-prune, and it is irreversible.
 // It refuses to run for a version no signed checkpoint covers, because
@@ -235,37 +236,40 @@ func (m *Monitor) ReclaimStorage(p *auth.Principal, beforeVersion uint64) (int64
 	return removed, err
 }
 
-// ReclaimResult reports what reclaiming behind an anchor removed.
+// ReclaimResult reports what reclaiming behind a checkpoint removed.
 type ReclaimResult struct {
-	// BeforeVersion is the version of the anchor; history before it is
+	// BeforeVersion is the version of the checkpoint; history before it is
 	// gone, and the state at it and after it is whole.
 	BeforeVersion uint64 `json:"before_version"`
-	// AnchorIssuedAt is when that checkpoint was issued.
-	AnchorIssuedAt int64 `json:"anchor_issued_at"`
+	// CheckpointIssuedAt is when that checkpoint was issued.
+	CheckpointIssuedAt int64 `json:"checkpoint_issued_at"`
 	// Records counts the storage records removed: superseded tree nodes,
-	// superseded values and the roots of the versions before the anchor.
+	// superseded values and the roots of the versions before the checkpoint.
 	Records int64 `json:"records"`
 }
 
-// ReclaimAnchored reclaims the ledger history behind the newest checkpoint
-// that has been anchored outside.
+// ReclaimBehindPublished reclaims the ledger history behind the newest
+// checkpoint that has been published for a full checkpoint interval.
 //
 // A checkpoint is signed and published the moment it is issued: on the
-// public checkpoint chain, in every evidence bundle and every report. It
-// counts as anchored outside once it has been published for a whole
-// checkpoint interval, so the next scheduled checkpoint has already
-// followed it and anyone who keeps the chain has had a full interval to
-// fetch it and the roots behind it. History is never reclaimed behind a
-// checkpoint younger than that, so the lineage from the last anchor anyone
-// could hold to the current state always folds.
+// public checkpoint chain, in every evidence bundle and every report. Once
+// it has been published for a full checkpoint interval, the next scheduled
+// checkpoint has already followed it and anyone who keeps the chain has had
+// that interval to fetch it and the roots behind it. Nothing here shows that
+// anyone outside did keep it: the rule is about how long the checkpoint has
+// been published, not about a copy held elsewhere. History is never
+// reclaimed behind a checkpoint published for less than that, so whoever
+// keeps the chain can always fold the lineage from the last checkpoint they
+// hold to the current state.
 //
-// What goes is what the anchor stands in for: the tree nodes and values
-// that versions before it superseded, and the roots of those versions.
-// Proofs at those versions, and the lineage fold from an earlier anchor,
-// are no longer served; the current state, every proof at or after the
-// anchor and the checkpoint chain itself are untouched. Each reclaim that
-// removes anything is recorded in the ledger as a runtime event.
-func (m *Monitor) ReclaimAnchored(p *auth.Principal) (*ReclaimResult, error) {
+// What goes is what the checkpoint stands in for: the tree nodes and
+// values that versions before it superseded, and the roots of those
+// versions. Proofs at those versions, and the lineage fold from an earlier
+// checkpoint, are no longer served; the current state, every proof at or
+// after the checkpoint and the checkpoint chain itself are untouched. Each
+// reclaim that removes anything is recorded in the ledger as a runtime
+// event.
+func (m *Monitor) ReclaimBehindPublished(p *auth.Principal) (*ReclaimResult, error) {
 	if !p.Can(auth.PermRetention) {
 		return nil, fmt.Errorf("%s may not reclaim storage", p.Acting)
 	}
@@ -294,12 +298,12 @@ func (m *Monitor) ReclaimAnchored(p *auth.Principal) (*ReclaimResult, error) {
 		return nil, err
 	}
 	out := &ReclaimResult{
-		BeforeVersion: anchor.Checkpoint.Version, AnchorIssuedAt: anchor.Checkpoint.IssuedAt, Records: removed,
+		BeforeVersion: anchor.Checkpoint.Version, CheckpointIssuedAt: anchor.Checkpoint.IssuedAt, Records: removed,
 	}
 	if removed == 0 {
 		return out, nil
 	}
-	detail := fmt.Sprintf("Reclaimed %d records of ledger history behind version %d, anchored by the checkpoint issued at %s (root %s)",
+	detail := fmt.Sprintf("Reclaimed %d records of ledger history behind version %d, the version of the checkpoint issued at %s (root %s), which had been published for a full checkpoint interval",
 		removed, anchor.Checkpoint.Version, time.Unix(anchor.Checkpoint.IssuedAt, 0).UTC().Format(time.RFC3339),
 		anchor.Checkpoint.Root)
 	if err := m.RecordRuntimeEvent(model.EventReclaim, detail); err != nil {

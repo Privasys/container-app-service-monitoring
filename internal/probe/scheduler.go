@@ -280,17 +280,18 @@ func (s *Scheduler) prune() {
 }
 
 // reclaim lets go of the ledger history behind the newest checkpoint that
-// has been anchored outside. It runs after each scheduled checkpoint.
+// has been published for a full checkpoint interval. It runs after each
+// scheduled checkpoint.
 func (s *Scheduler) reclaim() {
-	out, err := s.mon.ReclaimAnchored(systemPrincipal(s.mon))
+	out, err := s.mon.ReclaimBehindPublished(systemPrincipal(s.mon))
 	if err != nil {
-		s.log.Error("could not reclaim the history behind the anchor", "error", err)
+		s.log.Error("could not reclaim the history behind a checkpoint published for a full checkpoint interval", "error", err)
 		return
 	}
 	if out != nil && out.Records > 0 {
-		s.log.Info("reclaimed the history behind an anchored checkpoint",
+		s.log.Info("reclaimed the history behind a checkpoint published for a full checkpoint interval",
 			"records", out.Records, "before_version", out.BeforeVersion,
-			"anchor_issued_at", out.AnchorIssuedAt)
+			"checkpoint_issued_at", out.CheckpointIssuedAt)
 	}
 }
 

@@ -699,8 +699,8 @@ const (
 	EventShutdown  = "shutdown"
 	EventConfigure = "configure"
 	EventGap       = "coverage_gap"
-	// EventReclaim records that ledger history behind an anchored
-	// checkpoint was removed from storage.
+	// EventReclaim records that ledger history behind a checkpoint
+	// published for a full checkpoint interval was removed from storage.
 	EventReclaim = "storage_reclaimed"
 )
 

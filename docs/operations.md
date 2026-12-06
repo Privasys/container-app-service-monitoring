@@ -199,7 +199,7 @@ Rolling forward again after a rollback does not simply carry on: any record the 
 
 Raw readings are kept for `raw_retention_days` (90 by default) and then removed in whole hours, every six hours, under a signed prune mark. Only hours whose commitment is in the ledger are removed. What stays is each hour's aggregate and commitment, and the minutes of any hour that was not uniformly up.
 
-The ledger's own history is reclaimed after each scheduled checkpoint, behind the newest checkpoint that has been published for a whole checkpoint interval. Each reclaim that removes anything is logged and recorded as a `storage_reclaimed` runtime event. See [auditing.md](auditing.md) for what that means for proofs.
+The ledger's own history is reclaimed after each scheduled checkpoint, behind the newest checkpoint that has been published for a full checkpoint interval. That rule is about time: nothing shows that anyone outside holds the checkpoint. Each reclaim that removes anything is logged and recorded as a `storage_reclaimed` runtime event. See [auditing.md](auditing.md) for what that means for proofs.
 
 ### A record is refused after a rollback
 

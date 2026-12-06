@@ -13,8 +13,8 @@ import (
 )
 
 // History is reclaimed only behind a checkpoint that has been published for
-// a whole checkpoint interval, and what is reclaimed is said in the record.
-func TestReclaimRunsOnlyBehindAnAnchoredCheckpoint(t *testing.T) {
+// a full checkpoint interval, and what is reclaimed is said in the record.
+func TestReclaimRunsOnlyBehindACheckpointPublishedForAFullInterval(t *testing.T) {
 	h := newHarness(t)
 	p := h.reader()
 	h.record(130, model.VerdictUp)
@@ -28,7 +28,7 @@ func TestReclaimRunsOnlyBehindAnAnchoredCheckpoint(t *testing.T) {
 	}
 
 	// Just issued: nobody has had the time to hold it.
-	out, err := h.mon.ReclaimAnchored(p)
+	out, err := h.mon.ReclaimBehindPublished(p)
 	if err != nil || out != nil {
 		t.Fatalf("reclaimed behind a checkpoint issued now: %+v %v", out, err)
 	}
@@ -40,7 +40,7 @@ func TestReclaimRunsOnlyBehindAnAnchoredCheckpoint(t *testing.T) {
 	if _, err := h.mon.IssueCheckpoint(core.ReasonScheduled); err != nil {
 		t.Fatal(err)
 	}
-	out, err = h.mon.ReclaimAnchored(p)
+	out, err = h.mon.ReclaimBehindPublished(p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +80,7 @@ func TestReclaimRunsOnlyBehindAnAnchoredCheckpoint(t *testing.T) {
 	}
 
 	// Nothing more behind the same anchor, and nothing recorded for it.
-	again, err := h.mon.ReclaimAnchored(p)
+	again, err := h.mon.ReclaimBehindPublished(p)
 	if err != nil || again == nil || again.Records != 0 {
 		t.Fatalf("a second reclaim gave %+v %v", again, err)
 	}
