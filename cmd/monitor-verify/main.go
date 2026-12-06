@@ -13,6 +13,7 @@
 //	monitor-verify reading  reading.json   --key key.json
 //	monitor-verify chain    chain.json     --key key.json
 //	monitor-verify lineage  lineage.json
+//	monitor-verify continuity continuity.json --key key.json [--from held.json]
 //	monitor-verify report   report.json    --key key.json
 //
 // The one that matters most is `report`. It does not check that a
@@ -52,6 +53,7 @@ func main() {
 	keyPath := flags.String("key", "", "a key document from GET /api/v1/checkpoints/key")
 	pubKey := flags.String("public-key", "", "the base64 verification key, instead of --key")
 	quiet := flags.Bool("quiet", false, "print nothing; report the result in the exit status")
+	heldPath := flags.String("from", "", "continuity: a signed checkpoint you already hold, which the run must start from")
 	if err := flags.Parse(os.Args[3:]); err != nil {
 		os.Exit(2)
 	}
@@ -71,6 +73,8 @@ func main() {
 		checks, err = verifyChain(path, pub)
 	case "lineage":
 		checks, err = verifyLineage(path, pub)
+	case "continuity":
+		checks, err = verifyContinuity(path, *heldPath, pub)
 	case "report":
 		checks, err = verifyReport(path, pub)
 	default:
@@ -107,6 +111,7 @@ monitor-verify checks a Privasys service monitor's evidence offline.
   monitor-verify reading <reading.json>  --key <key.json>
   monitor-verify chain   <chain.json>    --key <key.json>
   monitor-verify lineage <lineage.json>
+  monitor-verify continuity <continuity.json> --key <key.json> [--from <checkpoint.json>]
   monitor-verify report  <report.json>   --key <key.json>
 `))
 }
@@ -374,6 +379,50 @@ func verifyLineage(path string, pub ed25519.PublicKey) ([]check, error) {
 	return append(checks, pass("lineage",
 		fmt.Sprintf("%d roots fold from version %d to the head anchored at %d",
 			len(roots), doc.From.Checkpoint.Version, doc.To.Checkpoint.Version))), nil
+}
+
+// -- continuity ------------------------------------------------------------
+
+// verifyContinuity checks that the last checkpoint of a run extends the
+// first, through every checkpoint between, from the roots kept between
+// each pair. It needs no access to the monitor and works across history
+// the monitor has reclaimed. With --from, the run must start at the
+// checkpoint the auditor already holds.
+func verifyContinuity(path, heldPath string, pub ed25519.PublicKey) ([]check, error) {
+	var doc model.Continuity
+	if err := readJSON(path, &doc); err != nil {
+		return nil, err
+	}
+	var checks []check
+	if heldPath != "" {
+		var held model.SignedCheckpoint
+		if err := readJSON(heldPath, &held); err != nil {
+			return nil, err
+		}
+		if err := checkpoint.VerifyCheckpoint(pub, &held); err != nil {
+			return append(checks, fault("held checkpoint", err.Error())), nil
+		}
+		if len(doc.Checkpoints) == 0 || doc.Checkpoints[0] == nil ||
+			!checkpoint.SameCheckpoint(&held.Checkpoint, &doc.Checkpoints[0].Checkpoint) {
+			return append(checks, fault("held checkpoint",
+				fmt.Sprintf("the run does not start at the checkpoint you hold (version %d, root %s)",
+					held.Checkpoint.Version, short(held.Checkpoint.Root)))), nil
+		}
+		checks = append(checks, pass("held checkpoint",
+			fmt.Sprintf("the run starts at the checkpoint you hold, version %d", held.Checkpoint.Version)))
+	}
+	last, err := checkpoint.VerifyContinuity(pub, &doc)
+	if err != nil {
+		return append(checks, fault("continuity", err.Error())), nil
+	}
+	roots := 0
+	for _, s := range doc.Segments {
+		roots += len(s.Roots)
+	}
+	first := doc.Checkpoints[0].Checkpoint
+	return append(checks, pass("continuity",
+		fmt.Sprintf("%d signed checkpoints, each extending the one before: %d roots fold from version %d (root %s) to version %d (root %s)",
+			len(doc.Checkpoints), roots, first.Version, short(first.Root), last.Checkpoint.Version, short(last.Checkpoint.Root)))), nil
 }
 
 func parseHash(encoded string) (ledger.Hash, error) {

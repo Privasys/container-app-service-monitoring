@@ -792,6 +792,13 @@ func (s *Server) readingProof(req *request) (any, error) {
 	return req.mon.ReadingEvidence(req.p, req.r.PathValue("id"))
 }
 
+// continuityProof proves the checkpoint at version to (the latest when it is
+// left out) extends the one at version from, through every checkpoint
+// between, including across history already reclaimed.
+func (s *Server) continuityProof(req *request) (any, error) {
+	return req.mon.Continuity(req.p, uint64(int64Param(req.r, "from")), uint64(int64Param(req.r, "to")))
+}
+
 func (s *Server) prune(req *request) (any, error) {
 	var body struct {
 		Before int64 `json:"before"`

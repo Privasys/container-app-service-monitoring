@@ -100,6 +100,32 @@ type RootAt struct {
 	Root    string `json:"root"`
 }
 
+// Continuity proves that each checkpoint in a run extends the one before
+// it: that the newer checkpoint's history contains the older checkpoint's
+// state, unrewritten.
+//
+// Checkpoints are the signed checkpoints in version order, and Segments
+// holds one segment for each consecutive pair. A segment is what lets a
+// verifier recompute the newer checkpoint's lineage head from the older
+// one's: the roots of every version strictly between the two. The older
+// checkpoint supplies its own root and head, so nothing else is needed.
+// The monitor keeps a segment for every pair of checkpoints before it
+// reclaims the history behind the newer one, and serves it after.
+type Continuity struct {
+	Instance    string              `json:"instance"`
+	Checkpoints []*SignedCheckpoint `json:"checkpoints"`
+	Segments    []ContinuitySegment `json:"segments"`
+}
+
+// ContinuitySegment links the checkpoint at FromVersion to the one at
+// ToVersion. Roots are the roots of versions FromVersion+1 to ToVersion-1,
+// in order, hex-encoded.
+type ContinuitySegment struct {
+	FromVersion uint64   `json:"from_version"`
+	ToVersion   uint64   `json:"to_version"`
+	Roots       []string `json:"roots"`
+}
+
 // ReadingEvidence proves one raw reading.
 //
 // A reading is not a ledger row of its own. It is a leaf of its hour's

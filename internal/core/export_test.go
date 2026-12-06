@@ -120,3 +120,9 @@ func (m *Monitor) FoldLegacy(before int64) error {
 		return err
 	})
 }
+
+// CheckpointKey and ContinuityKey are where a checkpoint and the continuity
+// ending at it are kept, for the tests that damage them.
+func CheckpointKey(version uint64) []byte { return checkpointKey(version) }
+
+func ContinuityKey(version uint64) []byte { return continuityKey(version) }
