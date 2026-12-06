@@ -47,7 +47,22 @@ curl "https://…/api/v1/public/evidence/bucket?monitor=$MONITOR&width=60&start=
 That is what the status page itself does when a reader clicks a bar. The
 arithmetic runs in the browser; the page is only the messenger.
 
-Minutes are ledger rows only up to v0.1.40. For a later minute the same endpoints answer with the bundle of the hour's commitment row (`reading_hours`, keyed by check and hour), whose statement says so. That row holds the minutes of any hour that was not uniformly up, and the root over the hour's readings. An hour that was all up has no minutes kept: its hour bucket is the evidence, and each of its readings can be proven as below.
+### A minute, from v0.1.41
+
+Hours are ledger rows, and so are the minutes recorded up to v0.1.40: their bundles are unchanged, and a report issued before v0.1.41 verifies as it always did. A later minute is not a row of its own. It is proven by the row that holds it, and the bundle names the minute in its `bucket` field:
+
+| The minute | The row the bundle proves |
+| --- | --- |
+| in an hour that was not uniformly up, once the hour is committed | the hour's commitment (`reading_hours`, keyed by check and hour), which keeps that hour's minutes |
+| cited by a report, in an hour still open, or at the edge of a period in an hour that was uniformly up | the report (`reports`), whose row commits to the exact evidence its arithmetic used |
+
+A report commits its evidence when it is issued, so every minute a report cites is provable from the moment the report exists, whichever case it falls in. `monitor-verify bundle` then runs a fourth check, `interval`: it finds the named minute in the proven row (in the commitment's kept minutes, or in the report's evidence, which must also hash to the report's `evidence_hash`) and requires the start, width, check, counts, latencies and verdict all to be equal. Editing the `bucket` field breaks that check and the signature; claiming the row absent breaks the inclusion proof; editing the row breaks the signature.
+
+A minute held by neither row is not committed anywhere, and the endpoints answer with an error that says what is, never with an absence proof. That is the case of a minute in a uniformly up hour no report cites (its hour bucket, width 3600, is its evidence, and each of its readings can be proven as below), and of a minute in the hour still open that no report cites (it is committed when its hour is, about 90 seconds after the hour ends). Asking for an hour that is not committed is an error too.
+
+Why not prove a minute of a uniformly up hour from the hour alone: an up hour with no errors says every minute that had readings was up, but not which minutes had readings, nor their counts or latencies, so it does not prove the figures a report cites. A report therefore proves those minutes itself.
+
+A report issued with `include_proofs` attaches these bundles for the minutes inside its outages, and `monitor-verify report` checks each one and that it proves a minute the report's evidence holds. The status page's in-browser check verifies a minute's bundle (proof, signature, anchor) but leaves the `interval` check to `monitor-verify`.
 
 ## One reading: `reading`
 
@@ -134,6 +149,7 @@ was signed. It recomputes the number.
 | recorded row | the report is a row in the authenticated state, with its proof |
 | document | the numbers match the bytes the ledger row holds |
 | anchor | that state is one a signed checkpoint attests |
+| interval proofs | with `include_proofs`, each minute inside an outage is proven by the row that holds it, and is one the evidence cites |
 | agreed service time, downtime, availability, user-weighted availability, coverage | each recomputed from the readings and compared |
 | objectives | each verdict reproduced, including an indeterminate one |
 | declared outages | **no interval the readings show as down is missing from the report** |
