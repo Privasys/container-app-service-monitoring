@@ -370,7 +370,9 @@ func TestCheckpointsChainAndAnchorTheLineage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.record(5, model.VerdictUp)
+	// Readings alone do not move the record; the hour they close does.
+	h.record(60, model.VerdictUp)
+	h.fold()
 	second, err := h.mon.IssueCheckpoint(core.ReasonManual)
 	if err != nil {
 		t.Fatal(err)

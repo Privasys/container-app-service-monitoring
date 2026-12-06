@@ -70,6 +70,10 @@ type Monitor struct {
 	// hooks is where alert delivery is plugged in, so the core does not
 	// depend on the transport.
 	hooks Hooks
+
+	// rawSince is when the raw log received its first reading, once known.
+	// Guarded by the store's lock, like everything read inside Do.
+	rawSince int64
 }
 
 // Hooks lets the surrounding process observe what the core decides
@@ -212,6 +216,7 @@ var pkColumns = map[string][]string{
 	"alerts":              {"id"},
 	"alert_deliveries":    {"id"},
 	"reports":             {"id"},
+	"reading_hours":       {"monitor_id", "hour_start"},
 	"runtime_events":      {"id"},
 	"states":              {"subject"},
 	"prune_marks":         {"txid", "idx"},

@@ -10,6 +10,7 @@
 // a public key.
 //
 //	monitor-verify bundle   evidence.json  --key key.json
+//	monitor-verify reading  reading.json   --key key.json
 //	monitor-verify chain    chain.json     --key key.json
 //	monitor-verify lineage  lineage.json
 //	monitor-verify report   report.json    --key key.json
@@ -64,6 +65,8 @@ func main() {
 	switch command {
 	case "bundle":
 		checks, err = verifyBundle(path, pub)
+	case "reading":
+		checks, err = verifyReading(path, pub)
 	case "chain":
 		checks, err = verifyChain(path, pub)
 	case "lineage":
@@ -101,6 +104,7 @@ func usage() {
 monitor-verify checks a Privasys service monitor's evidence offline.
 
   monitor-verify bundle  <evidence.json> --key <key.json>
+  monitor-verify reading <reading.json>  --key <key.json>
   monitor-verify chain   <chain.json>    --key <key.json>
   monitor-verify lineage <lineage.json>
   monitor-verify report  <report.json>   --key <key.json>
@@ -160,6 +164,13 @@ func verifyBundle(path string, pub ed25519.PublicKey) ([]check, error) {
 	if err := readJSON(path, &bundle); err != nil {
 		return nil, err
 	}
+	return bundleChecks(&bundle, pub), nil
+}
+
+// bundleChecks verifies one row's bundle: its proof, its signature and its
+// anchor.
+func bundleChecks(b *model.EvidenceBundle, pub ed25519.PublicKey) []check {
+	bundle := *b
 	var checks []check
 
 	if err := checkpoint.VerifyBundleProof(&bundle); err != nil {
@@ -177,8 +188,7 @@ func verifyBundle(path string, pub ed25519.PublicKey) ([]check, error) {
 	}
 
 	if bundle.Checkpoint == nil {
-		checks = append(checks, fault("anchor", "the bundle carries no checkpoint"))
-		return checks, nil
+		return append(checks, fault("anchor", "the bundle carries no checkpoint"))
 	}
 	if err := checkpoint.VerifyCheckpoint(pub, bundle.Checkpoint); err != nil {
 		checks = append(checks, fault("anchor", err.Error()))
@@ -188,7 +198,42 @@ func verifyBundle(path string, pub ed25519.PublicKey) ([]check, error) {
 		checks = append(checks, pass("anchor",
 			fmt.Sprintf("version %d is the state the checkpoint attests", bundle.Version)))
 	}
-	return checks, nil
+	return checks
+}
+
+// -- reading ---------------------------------------------------------------
+
+// verifyReading checks one reading's evidence. A reading in the raw log is a
+// leaf of its hour's tree: the path folds it to a root, and that root is a
+// row of the ledger whose bundle is checked like any other. A reading from
+// before v0.1.41 is a row itself.
+func verifyReading(path string, pub ed25519.PublicKey) ([]check, error) {
+	var ev model.ReadingEvidence
+	if err := readJSON(path, &ev); err != nil {
+		return nil, err
+	}
+	if ev.LedgerRow != nil {
+		if ev.LedgerRow.Table != "samples" || fmt.Sprint(ev.LedgerRow.Row["id"]) != ev.ReadingID {
+			return []check{fault("reading", "the row is not the reading claimed")}, nil
+		}
+		return append([]check{pass("reading", ev.ReadingID+" is a ledger row of its own")},
+			bundleChecks(ev.LedgerRow, pub)...), nil
+	}
+
+	var checks []check
+	if err := checkpoint.VerifyReadingPath(&ev); err != nil {
+		checks = append(checks, fault("reading path", err.Error()))
+	} else {
+		checks = append(checks, pass("reading path",
+			fmt.Sprintf("leaf %d of %d folds to the hour's root %s", ev.Index, ev.Count, short(ev.MerkleRoot))))
+	}
+	if err := checkpoint.VerifyReadingCommitment(&ev); err != nil {
+		return append(checks, fault("commitment", err.Error())), nil
+	}
+	checks = append(checks, pass("commitment",
+		fmt.Sprintf("the ledger row for %s over the hour beginning %d holds that root and that count",
+			ev.MonitorID, ev.HourStart)))
+	return append(checks, bundleChecks(ev.Hour, pub)...), nil
 }
 
 func presence(present bool) string {

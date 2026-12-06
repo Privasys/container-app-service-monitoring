@@ -5,6 +5,7 @@ package core
 
 import (
 	"fmt"
+	"sort"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/auth"
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
@@ -113,10 +114,16 @@ func (m *Monitor) Schedule(id string) (*model.Schedule, error) {
 
 // Buckets reads folded intervals for a service over a range, at one
 // width. The status page's uptime bars are hour buckets; a report's
-// evidence is both widths.
+// evidence is both widths. Hours are ledger rows; minutes are computed
+// from the readings, or read from the rows written before v0.1.41.
 func (m *Monitor) Buckets(serviceID string, width, from, to int64) ([]model.Bucket, error) {
 	var out []model.Bucket
 	err := m.st.Do(func(tx *store.Tx) error {
+		if width == WidthMinute {
+			var err error
+			out, err = m.minuteBuckets(tx, serviceID, from, to)
+			return err
+		}
 		rows, err := tx.Query("SELECT * FROM `buckets` WHERE service_id = " + store.Lit(serviceID) +
 			" AND width_seconds = " + store.Lit(width) +
 			" AND bucket_start >= " + store.Lit(from) +
@@ -142,6 +149,46 @@ func (m *Monitor) Samples(p *auth.Principal, monitorID string, from, to int64, l
 	}
 	var out []model.Sample
 	err := m.st.Do(func(tx *store.Tx) error {
+		var err error
+		out, err = m.recentReadings(tx, monitorID, from, to, limit)
+		return err
+	})
+	return out, err
+}
+
+// recentReadings lists readings newest first, from the raw log and from the
+// ledger rows written before it.
+func (m *Monitor) recentReadings(tx *store.Tx, monitorID string, from, to int64, limit int) ([]model.Sample, error) {
+	var out []model.Sample
+	oldest, ok, err := nextReadingAt(tx, max(from, 0))
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		upper := to
+		if upper <= 0 {
+			upper = m.Now() + WidthHour
+		}
+		// The log is read an hour at a time, newest hour first, until the
+		// limit is met.
+		for h := ((upper - 1) / WidthHour) * WidthHour; h >= (oldest/WidthHour)*WidthHour && len(out) < limit; h -= WidthHour {
+			raws, err := readingsBetween(tx, max(h, from), min64(h+WidthHour, upper))
+			if err != nil {
+				return nil, err
+			}
+			for i := len(raws) - 1; i >= 0; i-- {
+				if monitorID == "" || raws[i].sample.MonitorID == monitorID {
+					out = append(out, raws[i].sample)
+				}
+			}
+		}
+	}
+
+	legacyEnd, err := m.readLegacyEnd(tx)
+	if err != nil {
+		return nil, err
+	}
+	if from < legacyEnd {
 		where := "pruned = FALSE"
 		if monitorID != "" {
 			where += " AND monitor_id = " + store.Lit(monitorID)
@@ -155,14 +202,17 @@ func (m *Monitor) Samples(p *auth.Principal, monitorID string, from, to int64, l
 		rows, err := tx.Query("SELECT * FROM `samples` WHERE " + where +
 			" ORDER BY started_at DESC LIMIT " + store.Lit(int64(limit)))
 		if err != nil {
-			return err
+			return nil, err
 		}
 		for _, row := range rows {
 			out = append(out, sampleFromRow(row))
 		}
-		return nil
-	})
-	return out, err
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].StartedAt > out[j].StartedAt })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 
 // Log returns the transaction log, newest first: who changed what, when

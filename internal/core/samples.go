@@ -4,24 +4,35 @@
 package core
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/Privasys/container-app-service-monitoring/internal/canon"
+	"github.com/Privasys/container-app-service-monitoring/internal/merkle"
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
 	"github.com/Privasys/container-app-service-monitoring/internal/store"
 )
 
-// Readings, and the intervals they are folded into.
+// Readings, and the hours they are committed in.
 //
 // A tick of the scheduler produces every reading that was due in that
-// second, and they are written as one transaction: one ledger commit,
-// one link on the lineage chain, one root that covers the lot. At two
-// hundred monitors on a thirty second interval that is about seven
-// readings a commit and one commit a second, comfortably inside what
-// the ledger sustains, and it keeps the record's version count
-// proportional to time rather than to how many things are watched.
+// second. They are appended to the raw log (readings.go) together with the
+// detection counters they moved, in one atomic write, and they cost the
+// ledger nothing. Only what they change does: a monitor or a component that
+// changes state, an incident that opens or closes, an alert. Those are rare,
+// they are what an audit asks about, and each is one ledger transaction
+// carrying the change, the incident and the alert together.
+//
+// Once an hour closes, one transaction commits it: for every check, the
+// hour's aggregate and the Merkle root over the hour's readings. A day of a
+// check on a sixty second interval is therefore twenty four versions rather
+// than two thousand eight hundred and eighty, and every one of its readings
+// is still provable.
 
 // Bucket widths.
 const (
@@ -31,10 +42,13 @@ const (
 
 // RecordSamples writes a tick's readings and runs detection over them.
 //
-// Detection happens inside the same transaction, so an alert names the
-// root and version at which the change it reports was recorded. A
-// consumer can therefore take the alert to the monitor, ask for that
-// version, and be handed the readings that caused it.
+// Detection runs under the same hold of the store. A reading that changes a
+// state is followed, in the same hold, by the ledger transaction recording
+// the change, and an alert names the root and version of that transaction.
+// The transaction lists the readings that caused it, and each of them can be
+// proven through its hour once the hour is committed.
+//
+// The transaction is nil when nothing changed, which is the common case.
 func (m *Monitor) RecordSamples(samples []model.Sample) (*model.Transaction, []Alert, error) {
 	if len(samples) == 0 {
 		return nil, nil, nil
@@ -44,7 +58,6 @@ func (m *Monitor) RecordSamples(samples []model.Sample) (*model.Transaction, []A
 	var alerts []Alert
 
 	err := m.st.Do(func(tx *store.Tx) error {
-		ops := make([]model.WriteOp, 0, len(samples)*2)
 		ids := make([]string, 0, len(samples))
 		for i := range samples {
 			s := &samples[i]
@@ -58,27 +71,30 @@ func (m *Monitor) RecordSamples(samples []model.Sample) (*model.Transaction, []A
 			// The images go to the volume; the reading keeps their
 			// measurements and their digests.
 			s.Captures = m.storeCaptures(s.Captures)
-			op, err := sampleOp(*s)
-			if err != nil {
-				return err
-			}
-			ops = append(ops, op)
+			s.Detail = clip(s.Detail, 1024)
 			ids = append(ids, s.ID)
 		}
 
-		detected, detectOps, err := m.detect(tx, samples, now)
+		detected, ops, working, err := m.detect(tx, samples, now)
 		if err != nil {
 			return err
 		}
-		ops = append(ops, detectOps...)
-
-		message := fmt.Sprintf("Record %d readings", len(samples))
-		if len(samples) == 1 {
-			message = fmt.Sprintf("Record a reading of %s", summarise(monitorName(tx, samples[0].MonitorID), 40))
+		// The readings first: a transition names them, so they exist
+		// before it does. A crash between the two loses the transition
+		// and keeps the counters, and the next reading makes it again.
+		if err := m.appendReadings(tx, samples, working); err != nil {
+			return err
 		}
-		serviceID := samples[0].ServiceID
+		if len(ops) == 0 {
+			return nil
+		}
+
+		message := fmt.Sprintf("Record what %d readings changed", len(samples))
+		if len(samples) == 1 {
+			message = fmt.Sprintf("Record what a reading of %s changed", summarise(monitorName(tx, samples[0].MonitorID), 36))
+		}
 		tr, err = m.commit(tx, model.Envelope{
-			Kind: model.KindSamples, Service: serviceID, ObjectIDs: ids,
+			Kind: model.KindStateChange, Service: samples[0].ServiceID, ObjectIDs: ids,
 			Author: model.SystemAuthor(), Timestamp: now, Message: message,
 		}, ops)
 		if err != nil {
@@ -111,28 +127,6 @@ func (m *Monitor) RecordSamples(samples []model.Sample) (*model.Transaction, []A
 	return tr, alerts, nil
 }
 
-func sampleOp(s model.Sample) (model.WriteOp, error) {
-	steps, err := jsonBytes(s.Steps)
-	if err != nil {
-		return model.WriteOp{}, err
-	}
-	captures, err := jsonBytes(s.Captures)
-	if err != nil {
-		return model.WriteOp{}, err
-	}
-	return model.WriteOp{
-		Table: "samples", Key: map[string]any{"id": s.ID},
-		Values: map[string]any{
-			"monitor_id": s.MonitorID, "monitor_version": s.MonitorVersion,
-			"component_id": s.ComponentID, "service_id": s.ServiceID,
-			"vantage": s.Vantage, "started_at": s.StartedAt, "duration_ms": s.DurationMs,
-			"verdict": s.Verdict, "failed_step": s.FailedStep, "error_class": s.ErrorClass,
-			"detail": clip(s.Detail, 1024), "steps": steps, "captures": captures,
-			"manual": s.Manual, "in_maintenance": s.InMaintenance, "pruned": false,
-		},
-	}, nil
-}
-
 func monitorName(tx *store.Tx, id string) string {
 	row, err := tx.QueryOne("SELECT name FROM `monitors` WHERE id = " + store.Lit(id))
 	if err != nil || row == nil {
@@ -141,39 +135,357 @@ func monitorName(tx *store.Tx, id string) string {
 	return row.Str("name")
 }
 
-// Fold turns readings into intervals.
+// Fold commits every closed hour that has readings, oldest first, one
+// transaction an hour.
 //
-// It only ever folds intervals that are closed, so a bucket is written
-// once and never revised: a folded reading that could still change is
-// not evidence. Minute buckets are folded from readings, hour buckets
-// from minute buckets, and both are ledger rows in their own right, so
-// a report can bundle them with inclusion proofs.
+// It only commits hours that are closed, so an hour is written once and
+// never revised: an aggregate that could still change is not evidence. Each
+// hour is its own hold of the store, so a catch-up after a long stop does
+// not keep the pages waiting for all of it.
 func (m *Monitor) Fold(before int64) (*model.Transaction, error) {
-	minuteEnd := (before / WidthMinute) * WidthMinute
 	hourEnd := (before / WidthHour) * WidthHour
+	var last *model.Transaction
+	for range foldHoursPerCall {
+		var tr *model.Transaction
+		more := false
+		err := m.st.Do(func(tx *store.Tx) error {
+			var err error
+			tr, more, err = m.foldNextHour(tx, hourEnd)
+			return err
+		})
+		if err != nil {
+			return last, err
+		}
+		if tr != nil {
+			last = tr
+		}
+		if !more {
+			break
+		}
+	}
+	return last, nil
+}
 
-	var tr *model.Transaction
-	err := m.st.Do(func(tx *store.Tx) error {
-		ops, folded, err := m.foldMinutes(tx, minuteEnd)
+// foldHoursPerCall bounds a catch-up; the rest waits for the next call.
+// maxSkippedHours bounds how many empty hours before the log one call looks
+// through.
+const (
+	foldHoursPerCall = 48
+	maxSkippedHours  = 24 * 31
+)
+
+func (m *Monitor) foldNextHour(tx *store.Tx, hourEnd int64) (*model.Transaction, bool, error) {
+	watermark, err := m.watermark(tx, "fold.hour")
+	if err != nil {
+		return nil, false, err
+	}
+	legacyEnd, err := m.foldLegacyEnd(tx)
+	if err != nil {
+		return nil, false, err
+	}
+	if watermark == 0 {
+		first, ok, err := m.firstReadingHour(tx)
+		if err != nil || !ok {
+			return nil, false, err
+		}
+		watermark = first
+	}
+	hour := watermark
+	var ops []model.WriteOp
+	readings, checks := 0, 0
+	// Before the log began, the ledger's own readings are folded hour by
+	// hour; an hour with none is passed over rather than committed.
+	for hour < legacyEnd && hour < hourEnd && hour < watermark+maxSkippedHours*WidthHour {
+		if ops, readings, checks, err = m.hourOps(tx, hour, legacyEnd); err != nil {
+			return nil, false, err
+		}
+		if len(ops) > 0 {
+			break
+		}
+		hour += WidthHour
+	}
+	if len(ops) == 0 && hour >= legacyEnd && hour < hourEnd {
+		// Past them, an hour with nothing in the log has nothing to
+		// commit: go straight to the next one that does.
+		next, ok, err := nextReadingAt(tx, hour)
 		if err != nil {
-			return err
+			return nil, false, err
 		}
-		hourOps, hourFolded, err := m.foldHours(tx, hourEnd)
+		if ok && (next/WidthHour)*WidthHour < hourEnd {
+			hour = (next / WidthHour) * WidthHour
+			if ops, readings, checks, err = m.hourOps(tx, hour, legacyEnd); err != nil {
+				return nil, false, err
+			}
+		}
+	}
+	if len(ops) == 0 {
+		if hour == watermark {
+			return nil, false, nil
+		}
+		// Only empty hours were passed: say so once, rather than once an
+		// hour.
+		tr, err := m.commit(tx, model.Envelope{
+			Kind: model.KindRollup, Author: model.SystemAuthor(), Timestamp: m.Now(),
+			Message: fmt.Sprintf("Pass %d hours with no readings", (hour-watermark)/WidthHour),
+		}, []model.WriteOp{watermarkOp("fold.hour", hour)})
+		return tr, hour < hourEnd && hour < legacyEnd, err
+	}
+	ops = append(ops, watermarkOp("fold.hour", hour+WidthHour))
+	message := fmt.Sprintf("Commit the hour from %s: %d readings of %d checks",
+		time.Unix(hour, 0).UTC().Format("2006-01-02 15:04"), readings, checks)
+	tr, err := m.commitInParts(tx, model.Envelope{
+		Kind: model.KindRollup, Author: model.SystemAuthor(),
+		Timestamp: m.Now(), Message: message,
+	}, ops)
+	return tr, hour+WidthHour < hourEnd, err
+}
+
+// maxWriteSet keeps a transaction inside the 64 KiB the transaction log's
+// write_set column holds, with room for the envelope.
+const maxWriteSet = 48 << 10
+
+// commitInParts commits ops as one transaction, or as several in order when
+// they are more than one can hold: an app with a hundred checks has more to
+// commit in an hour than fits in one. The last part carries the watermark,
+// so an hour is only marked done once all of it is in.
+func (m *Monitor) commitInParts(tx *store.Tx, env model.Envelope, ops []model.WriteOp) (*model.Transaction, error) {
+	var parts [][]model.WriteOp
+	var part []model.WriteOp
+	size := 0
+	for _, op := range ops {
+		n := len(canon.MustMarshal(op))
+		if len(part) > 0 && size+n > maxWriteSet {
+			parts = append(parts, part)
+			part, size = nil, 0
+		}
+		part = append(part, op)
+		size += n
+	}
+	parts = append(parts, part)
+
+	var last *model.Transaction
+	summary := env.Message
+	for i, p := range parts {
+		if len(parts) > 1 {
+			env.Message = summarise(clip(summary, model.MaxSummary-12), model.MaxSummary-12) +
+				fmt.Sprintf(" (%d of %d)", i+1, len(parts))
+		}
+		tr, err := m.commit(tx, env, p)
 		if err != nil {
-			return err
+			return last, err
 		}
-		ops = append(ops, hourOps...)
-		if len(ops) == 0 {
-			return nil
+		last = tr
+	}
+	return last, nil
+}
+
+// hourOps builds the commit of one hour: per check, the hour's aggregate and
+// the commitment to its readings.
+func (m *Monitor) hourOps(tx *store.Tx, hour, legacyEnd int64) ([]model.WriteOp, int, int, error) {
+	end := hour + WidthHour
+	raws, err := readingsBetween(tx, hour, end)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	trees := map[string]*hourTree{}
+	var obs []observation
+	for _, r := range raws {
+		s := r.sample
+		t := trees[s.MonitorID]
+		if t == nil {
+			t = &hourTree{monitorID: s.MonitorID, componentID: s.ComponentID, serviceID: s.ServiceID}
+			trees[s.MonitorID] = t
 		}
-		message := fmt.Sprintf("Fold %d minutes and %d hours of readings", folded, hourFolded)
-		tr, err = m.commit(tx, model.Envelope{
-			Kind: model.KindRollup, Author: model.SystemAuthor(),
-			Timestamp: m.Now(), Message: message,
-		}, ops)
-		return err
-	})
-	return tr, err
+		t.leaves = append(t.leaves, merkle.LeafHash(r.data))
+		t.ids = append(t.ids, s.ID)
+		if !s.Manual {
+			obs = append(obs, observationOf(s))
+		}
+	}
+
+	var legacy []model.Bucket
+	if hour < legacyEnd {
+		legacy, err = legacyMinuteBuckets(tx, "", hour, end)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		older, err := legacyObservations(tx, "", hour, end)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		obs = append(older, obs...)
+	}
+	minutes := mergeMinutes(legacy, minuteBucketsOf(obs))
+
+	hours := map[string]*fold{}
+	byMonitor := map[string][]model.Bucket{}
+	for _, b := range minutes {
+		f := hours[b.MonitorID]
+		if f == nil {
+			f = &fold{
+				monitorID: b.MonitorID, componentID: b.ComponentID,
+				serviceID: b.ServiceID, start: hour, width: WidthHour,
+			}
+			hours[b.MonitorID] = f
+		}
+		f.addBucket(b)
+		byMonitor[b.MonitorID] = append(byMonitor[b.MonitorID], b)
+	}
+
+	monitors := map[string]bool{}
+	for id := range hours {
+		monitors[id] = true
+	}
+	for id := range trees {
+		monitors[id] = true
+	}
+	ids := make([]string, 0, len(monitors))
+	for id := range monitors {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	now := m.Now()
+	var ops []model.WriteOp
+	for _, id := range ids {
+		var bucket *model.Bucket
+		if f := hours[id]; f != nil {
+			b := f.bucket()
+			bucket = &b
+			ops = append(ops, bucketOp(b))
+		}
+		t := trees[id]
+		if t == nil {
+			continue
+		}
+		// The minutes of an hour that was not uniformly up are what a
+		// report reads; they stay with the commitment after the readings
+		// themselves have passed their retention.
+		var kept []model.Bucket
+		if bucket != nil && (bucket.Verdict != model.VerdictUp || bucket.Errors > 0) {
+			kept = byMonitor[id]
+		}
+		root := t.root()
+		ops = append(ops, model.WriteOp{
+			Table: "reading_hours",
+			Key:   map[string]any{"monitor_id": id, "hour_start": hour},
+			Values: map[string]any{
+				"component_id": t.componentID, "service_id": t.serviceID,
+				"reading_count": int64(len(t.leaves)), "merkle_root": hex.EncodeToString(root[:]),
+				"scheme": ReadingScheme, "minutes": model.Binary(encodeMinutes(kept)),
+				"created_at": now, "txid": model.TxIDPlaceholder,
+			},
+		})
+	}
+	return ops, len(raws), len(ids), nil
+}
+
+// firstReadingHour is where folding starts on a record that never folded.
+func (m *Monitor) firstReadingHour(tx *store.Tx) (int64, bool, error) {
+	first := int64(math.MaxInt64)
+	if at, ok, err := nextReadingAt(tx, 0); err != nil {
+		return 0, false, err
+	} else if ok {
+		first = at
+	}
+	for _, stmt := range []string{
+		"SELECT MIN(started_at) AS first FROM `samples`",
+		"SELECT MIN(bucket_start) AS first FROM `buckets` WHERE width_seconds = " + store.Lit(WidthMinute),
+	} {
+		row, err := tx.QueryOne(stmt)
+		if err != nil {
+			return 0, false, err
+		}
+		if row != nil && row.Has("first") && row["first"] != nil {
+			first = min64(first, row.Int("first"))
+		}
+	}
+	if first == math.MaxInt64 {
+		return 0, false, nil
+	}
+	return (first / WidthHour) * WidthHour, true, nil
+}
+
+// -- the readings recorded before the log ----------------------------------
+//
+// Up to v0.1.40 every reading was a `samples` row and every minute a
+// `buckets` row. Those rows stay, and stay provable as rows. Everything that
+// reads readings or minutes reads them as well as the log, for times before
+// the log began, so the history does not start again at the upgrade.
+
+// readLegacyEnd is the time before which ledger rows may hold readings.
+func (m *Monitor) readLegacyEnd(tx *store.Tx) (int64, error) {
+	since, err := m.logSince(tx)
+	if err != nil || since > 0 {
+		return since, err
+	}
+	return math.MaxInt64, nil
+}
+
+// foldLegacyEnd is the same bound for folding. Before the log has its first
+// reading, only what the old minute fold reached is folded from the ledger:
+// a record that stopped watching anything must not commit an empty hour
+// every hour for ever.
+func (m *Monitor) foldLegacyEnd(tx *store.Tx) (int64, error) {
+	since, err := m.logSince(tx)
+	if err != nil || since > 0 {
+		return since, err
+	}
+	return m.watermark(tx, "fold.minute")
+}
+
+// legacyMinuteBuckets reads minute rows. An empty service reads them all.
+func legacyMinuteBuckets(tx *store.Tx, serviceID string, from, to int64) ([]model.Bucket, error) {
+	stmt := func(service string) string {
+		return "SELECT * FROM `buckets` WHERE service_id = " + store.Lit(service) +
+			" AND width_seconds = " + store.Lit(WidthMinute) +
+			" AND bucket_start >= " + store.Lit(from) + " AND bucket_start < " + store.Lit(to) +
+			" ORDER BY bucket_start"
+	}
+	var rows []store.Row
+	var err error
+	if serviceID == "" {
+		rows, err = queryByService(tx, stmt)
+	} else {
+		rows, err = tx.Query(stmt(serviceID))
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]model.Bucket, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, bucketFromRow(row))
+	}
+	return out, nil
+}
+
+// legacyObservations reads the readings that are rows, manual runs left out.
+func legacyObservations(tx *store.Tx, serviceID string, from, to int64) ([]observation, error) {
+	stmt := func(service string) string {
+		return "SELECT * FROM `samples` WHERE service_id = " + store.Lit(service) +
+			" AND started_at >= " + store.Lit(from) +
+			" AND started_at < " + store.Lit(to) + " AND manual = FALSE ORDER BY started_at"
+	}
+	var rows []store.Row
+	var err error
+	if serviceID == "" {
+		rows, err = queryByService(tx, stmt)
+	} else {
+		rows, err = tx.Query(stmt(serviceID))
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]observation, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, observation{
+			monitorID: row.Str("monitor_id"), componentID: row.Str("component_id"),
+			serviceID: row.Str("service_id"), at: row.Int("started_at"),
+			verdict: row.Str("verdict"), durationMs: int(row.Int("duration_ms")),
+			inMaintenance: row.Bool("in_maintenance"),
+		})
+	}
+	return out, nil
 }
 
 // queryByService runs one query per service and joins the rows. The indexes
@@ -196,108 +508,172 @@ func queryByService(tx *store.Tx, stmt func(service string) string) ([]store.Row
 	return out, nil
 }
 
-// foldMinutes folds every closed minute that has readings and no bucket.
-func (m *Monitor) foldMinutes(tx *store.Tx, before int64) ([]model.WriteOp, int, error) {
-	watermark, err := m.watermark(tx, "fold.minute")
-	if err != nil {
-		return nil, 0, err
-	}
-	if watermark == 0 {
-		first, err := tx.QueryOne("SELECT MIN(started_at) AS first FROM `samples`")
-		if err != nil {
-			return nil, 0, err
-		}
-		if first == nil || !first.Has("first") {
-			return nil, 0, nil
-		}
-		watermark = (first.Int("first") / WidthMinute) * WidthMinute
-	}
-	if watermark >= before {
-		return nil, 0, nil
-	}
+// -- minutes ---------------------------------------------------------------
 
-	rows, err := queryByService(tx, func(service string) string {
-		return "SELECT * FROM `samples` WHERE service_id = " + store.Lit(service) +
-			" AND started_at >= " + store.Lit(watermark) +
-			" AND started_at < " + store.Lit(before) + " AND manual = FALSE ORDER BY started_at"
-	})
-	if err != nil {
-		return nil, 0, err
-	}
-
-	folds := map[foldKey]*fold{}
-	for _, row := range rows {
-		k := foldKey{monitor: row.Str("monitor_id"), start: (row.Int("started_at") / WidthMinute) * WidthMinute}
-		f := folds[k]
-		if f == nil {
-			f = &fold{
-				monitorID: k.monitor, componentID: row.Str("component_id"),
-				serviceID: row.Str("service_id"), start: k.start, width: WidthMinute,
-			}
-			folds[k] = f
-		}
-		f.addSample(row.Str("verdict"), int(row.Int("duration_ms")), row.Bool("in_maintenance"))
-	}
-
-	ops := make([]model.WriteOp, 0, len(folds)+1)
-	for _, f := range sortedFolds(folds) {
-		ops = append(ops, f.op())
-	}
-	ops = append(ops, watermarkOp("fold.minute", before))
-	return ops, len(folds), nil
+// observation is what folding needs of a reading.
+type observation struct {
+	monitorID, componentID, serviceID string
+	at                                int64
+	verdict                           string
+	durationMs                        int
+	inMaintenance                     bool
 }
 
-// foldHours folds closed hours from the minute buckets.
-func (m *Monitor) foldHours(tx *store.Tx, before int64) ([]model.WriteOp, int, error) {
-	watermark, err := m.watermark(tx, "fold.hour")
-	if err != nil {
-		return nil, 0, err
+func observationOf(s model.Sample) observation {
+	return observation{
+		monitorID: s.MonitorID, componentID: s.ComponentID, serviceID: s.ServiceID,
+		at: s.StartedAt, verdict: s.Verdict, durationMs: s.DurationMs,
+		inMaintenance: s.InMaintenance,
 	}
-	if watermark == 0 {
-		first, err := tx.QueryOne("SELECT MIN(bucket_start) AS first FROM `buckets` WHERE width_seconds = " +
-			store.Lit(WidthMinute))
-		if err != nil {
-			return nil, 0, err
-		}
-		if first == nil || !first.Has("first") {
-			return nil, 0, nil
-		}
-		watermark = (first.Int("first") / WidthHour) * WidthHour
-	}
-	if watermark >= before {
-		return nil, 0, nil
-	}
+}
 
-	rows, err := queryByService(tx, func(service string) string {
-		return "SELECT * FROM `buckets` WHERE service_id = " + store.Lit(service) +
-			" AND width_seconds = " + store.Lit(WidthMinute) +
-			" AND bucket_start >= " + store.Lit(watermark) + " AND bucket_start < " + store.Lit(before) +
-			" ORDER BY bucket_start"
-	})
-	if err != nil {
-		return nil, 0, err
-	}
-
+// minuteBucketsOf folds readings into minutes, in time order. Minutes are
+// no longer committed one by one: they are computed when they are read, by
+// the same arithmetic that used to write them.
+func minuteBucketsOf(obs []observation) []model.Bucket {
+	sort.SliceStable(obs, func(i, j int) bool { return obs[i].at < obs[j].at })
 	folds := map[foldKey]*fold{}
-	for _, row := range rows {
-		k := foldKey{monitor: row.Str("monitor_id"), start: (row.Int("bucket_start") / WidthHour) * WidthHour}
+	for _, o := range obs {
+		k := foldKey{monitor: o.monitorID, start: (o.at / WidthMinute) * WidthMinute}
 		f := folds[k]
 		if f == nil {
 			f = &fold{
-				monitorID: k.monitor, componentID: row.Str("component_id"),
-				serviceID: row.Str("service_id"), start: k.start, width: WidthHour,
+				monitorID: o.monitorID, componentID: o.componentID,
+				serviceID: o.serviceID, start: k.start, width: WidthMinute,
 			}
 			folds[k] = f
 		}
-		f.addBucket(bucketFromRow(row))
+		f.addSample(o.verdict, o.durationMs, o.inMaintenance)
 	}
-
-	ops := make([]model.WriteOp, 0, len(folds)+1)
+	out := make([]model.Bucket, 0, len(folds))
 	for _, f := range sortedFolds(folds) {
-		ops = append(ops, f.op())
+		out = append(out, f.bucket())
 	}
-	ops = append(ops, watermarkOp("fold.hour", before))
-	return ops, len(folds), nil
+	return out
+}
+
+// mergeMinutes joins minutes from different sources. A minute that is a
+// ledger row is the row; the others are computed from the same readings
+// and agree with it.
+func mergeMinutes(sources ...[]model.Bucket) []model.Bucket {
+	seen := map[foldKey]bool{}
+	var out []model.Bucket
+	for _, src := range sources {
+		for _, b := range src {
+			k := foldKey{monitor: b.MonitorID, start: b.Start}
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			out = append(out, b)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Start != out[j].Start {
+			return out[i].Start < out[j].Start
+		}
+		return out[i].MonitorID < out[j].MonitorID
+	})
+	return out
+}
+
+// minuteBuckets reads a service's minutes over [from, to): the ledger rows
+// from before the log, the minutes of the log's readings, and, for hours
+// whose readings have passed their retention, the minutes the hour's
+// commitment kept.
+func (m *Monitor) minuteBuckets(tx *store.Tx, serviceID string, from, to int64) ([]model.Bucket, error) {
+	legacyEnd, err := m.readLegacyEnd(tx)
+	if err != nil {
+		return nil, err
+	}
+	var legacy []model.Bucket
+	var obs []observation
+	if from < legacyEnd {
+		if legacy, err = legacyMinuteBuckets(tx, serviceID, from, to); err != nil {
+			return nil, err
+		}
+		if obs, err = legacyObservations(tx, serviceID, from, min64(to, legacyEnd)); err != nil {
+			return nil, err
+		}
+	}
+	if err := scanReadings(tx, from, to, func(r rawReading) error {
+		if !r.sample.Manual && r.sample.ServiceID == serviceID {
+			obs = append(obs, observationOf(r.sample))
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	sources := [][]model.Bucket{legacy, minuteBucketsOf(obs)}
+
+	oldest, ok, err := nextReadingAt(tx, 0)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || from < oldest {
+		kept, err := keptMinutes(tx, serviceID, from, to)
+		if err != nil {
+			return nil, err
+		}
+		sources = append(sources, kept)
+	}
+	return mergeMinutes(sources...), nil
+}
+
+// keptMinutes reads the minutes hour commitments kept.
+func keptMinutes(tx *store.Tx, serviceID string, from, to int64) ([]model.Bucket, error) {
+	rows, err := tx.Query("SELECT monitor_id, component_id, service_id, minutes FROM `reading_hours` WHERE service_id = " +
+		store.Lit(serviceID) + " AND hour_start >= " + store.Lit((from/WidthHour)*WidthHour) +
+		" AND hour_start < " + store.Lit(to) + " ORDER BY hour_start")
+	if err != nil {
+		return nil, err
+	}
+	var out []model.Bucket
+	for _, row := range rows {
+		for _, b := range decodeMinutes(row.Bytes("minutes"), row.Str("monitor_id"), row.Str("component_id"), row.Str("service_id")) {
+			if b.Start >= from && b.Start < to {
+				out = append(out, b)
+			}
+		}
+	}
+	return out, nil
+}
+
+// encodeMinutes writes minutes compactly, one array a minute:
+// [start, up, degraded, down, errors, in maintenance, p50, p95, max, verdict].
+func encodeMinutes(minutes []model.Bucket) []byte {
+	rows := make([][]any, 0, len(minutes))
+	for _, b := range minutes {
+		rows = append(rows, []any{b.Start, b.Up, b.Degraded, b.Down, b.Errors, b.InMaintenance,
+			b.LatencyP50, b.LatencyP95, b.LatencyMax, b.Verdict})
+	}
+	return canon.MustMarshal(rows)
+}
+
+func decodeMinutes(raw []byte, monitorID, componentID, serviceID string) []model.Bucket {
+	var rows [][]json.RawMessage
+	if len(raw) == 0 || json.Unmarshal(raw, &rows) != nil {
+		return nil
+	}
+	out := make([]model.Bucket, 0, len(rows))
+	for _, r := range rows {
+		if len(r) != 10 {
+			continue
+		}
+		var n [9]int64
+		for i := range n {
+			_ = json.Unmarshal(r[i], &n[i])
+		}
+		var verdict string
+		_ = json.Unmarshal(r[9], &verdict)
+		out = append(out, model.Bucket{
+			MonitorID: monitorID, ComponentID: componentID, ServiceID: serviceID,
+			Start: n[0], Width: WidthMinute, Up: int(n[1]), Degraded: int(n[2]), Down: int(n[3]),
+			Errors: int(n[4]), InMaintenance: int(n[5]), LatencyP50: int(n[6]),
+			LatencyP95: int(n[7]), LatencyMax: int(n[8]), Verdict: verdict,
+		})
+	}
+	return out
 }
 
 // fold accumulates one interval.
@@ -395,19 +771,28 @@ func (f *fold) verdict() string {
 	return model.VerdictUp
 }
 
-func (f *fold) op() model.WriteOp {
+func (f *fold) bucket() model.Bucket {
 	p50, p95, max := percentiles(f.latencies)
+	return model.Bucket{
+		MonitorID: f.monitorID, ComponentID: f.componentID, ServiceID: f.serviceID,
+		Start: f.start, Width: f.width,
+		Up: f.up, Degraded: f.degraded, Down: f.down, Errors: f.errors, InMaintenance: f.maint,
+		LatencyP50: p50, LatencyP95: p95, LatencyMax: max, Verdict: f.verdict(),
+	}
+}
+
+func bucketOp(b model.Bucket) model.WriteOp {
 	return model.WriteOp{
 		Table: "buckets",
 		Key: map[string]any{
-			"monitor_id": f.monitorID, "width_seconds": f.width, "bucket_start": f.start,
+			"monitor_id": b.MonitorID, "width_seconds": b.Width, "bucket_start": b.Start,
 		},
 		Values: map[string]any{
-			"component_id": f.componentID, "service_id": f.serviceID,
-			"up_count": f.up, "degraded_count": f.degraded, "down_count": f.down,
-			"error_count": f.errors, "maint_count": f.maint,
-			"latency_p50": p50, "latency_p95": p95, "latency_max": max,
-			"verdict": f.verdict(),
+			"component_id": b.ComponentID, "service_id": b.ServiceID,
+			"up_count": b.Up, "degraded_count": b.Degraded, "down_count": b.Down,
+			"error_count": b.Errors, "maint_count": b.InMaintenance,
+			"latency_p50": b.LatencyP50, "latency_p95": b.LatencyP95, "latency_max": b.LatencyMax,
+			"verdict": b.Verdict,
 		},
 	}
 }

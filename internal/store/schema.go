@@ -231,6 +231,32 @@ var baseTables = []tableDDL{
 		},
 	},
 	{
+		// One row per check per hour: the commitment to that hour's raw
+		// readings, which live beside the ledger rather than in it. The
+		// root is an RFC 9162 Merkle root over the readings' canonical
+		// encodings, so any one of them is provable through this row.
+		// minutes holds the minute buckets of an hour that was not
+		// uniformly up, which is what a report rests on once the raw
+		// readings have passed their retention.
+		name: "reading_hours",
+		ddl: `CREATE TABLE ` + "`reading_hours`" + ` (
+			monitor_id VARCHAR(96) NOT NULL,
+			hour_start BIGINT NOT NULL,
+			component_id VARCHAR(96) NOT NULL,
+			service_id VARCHAR(96) NOT NULL,
+			reading_count BIGINT NOT NULL,
+			merkle_root CHAR(64) NOT NULL,
+			scheme VARCHAR(48) NOT NULL,
+			minutes BLOB NOT NULL,
+			created_at BIGINT NOT NULL,
+			txid CHAR(64) NOT NULL,
+			PRIMARY KEY (monitor_id, hour_start)
+		)`,
+		indexes: []string{
+			"CREATE INDEX `rh_service` ON `reading_hours` (service_id, hour_start)",
+		},
+	},
+	{
 		name: "incidents",
 		ddl: `CREATE TABLE ` + "`incidents`" + ` (
 			id VARCHAR(96) PRIMARY KEY,
@@ -589,6 +615,8 @@ var VerifiedColumns = map[string][]string{
 	"samples": {"id", "monitor_id", "monitor_version", "component_id", "service_id",
 		"vantage", "started_at", "duration_ms", "verdict", "failed_step",
 		"error_class", "detail", "steps", "captures", "manual", "in_maintenance", "pruned"},
+	"reading_hours": {"monitor_id", "hour_start", "component_id", "service_id",
+		"reading_count", "merkle_root", "scheme", "minutes", "created_at", "txid"},
 	"reports": {"id", "service_id", "period_from", "period_to", "label",
 		"availability_ppm", "user_availability_ppm", "coverage_ppm",
 		"downtime_seconds", "outages", "evidence_hash", "evidence", "document",

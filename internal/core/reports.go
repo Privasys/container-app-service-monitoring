@@ -307,18 +307,29 @@ func (m *Monitor) evidenceBuckets(tx *store.Tx, serviceID string, from, to int64
 	}
 	sort.Slice(starts, func(i, j int) bool { return starts[i] < starts[j] })
 
+	// Where an hour's minutes are read, they are all the minutes there
+	// are, and the hour bucket is left out: under the finest-wins rule it
+	// would otherwise speak for the minutes nobody watched, and a gap
+	// inside the hour would read as observed.
+	withMinutes := map[foldKey]bool{}
 	for _, h := range starts {
-		minutes, err := tx.Query("SELECT * FROM `buckets` WHERE service_id = " + store.Lit(serviceID) +
-			" AND width_seconds = " + store.Lit(WidthMinute) +
-			" AND bucket_start >= " + store.Lit(h) +
-			" AND bucket_start < " + store.Lit(h+WidthHour) + " ORDER BY bucket_start")
+		minutes, err := m.minuteBuckets(tx, serviceID, h, h+WidthHour)
 		if err != nil {
 			return nil, err
 		}
-		for _, row := range minutes {
-			out = append(out, bucketFromRow(row))
+		for _, b := range minutes {
+			withMinutes[foldKey{monitor: b.MonitorID, start: h}] = true
 		}
+		out = append(out, minutes...)
 	}
+	kept := out[:0]
+	for _, b := range out {
+		if b.Width == WidthHour && withMinutes[foldKey{monitor: b.MonitorID, start: b.Start}] {
+			continue
+		}
+		kept = append(kept, b)
+	}
+	out = kept
 
 	// Hours with unfolded minutes at the end of the period are covered
 	// by the minute pass above; anything still missing is a coverage gap
@@ -337,10 +348,13 @@ func (m *Monitor) evidenceBuckets(tx *store.Tx, serviceID string, from, to int64
 
 // outageProofs attaches inclusion proofs for the folded intervals
 // inside declared outages, bounded so a long outage does not produce an
-// unusable document.
+// unusable document. A minute recorded before v0.1.41 is a row of its own;
+// a later one is proven by its hour's commitment, which holds the minutes
+// of an hour that was not uniformly up and the root over its readings.
 func (m *Monitor) outageProofs(tx *store.Tx, r *model.Report) ([]model.EvidenceBundle, error) {
 	const maxProofs = 120
 	var out []model.EvidenceBundle
+	provenHours := map[foldKey]bool{}
 	for _, o := range r.Outages {
 		for _, b := range r.Evidence.Buckets {
 			if b.ComponentID != o.ComponentID || b.Width != WidthMinute {
@@ -349,8 +363,21 @@ func (m *Monitor) outageProofs(tx *store.Tx, r *model.Report) ([]model.EvidenceB
 			if b.Start < o.From || b.Start >= o.To || b.Verdict != model.VerdictDown {
 				continue
 			}
-			bundle, err := m.evidence(tx, "buckets", []any{b.MonitorID, b.Width, b.Start},
-				fmt.Sprintf("the readings folded for %s over the minute beginning %d", b.MonitorID, b.Start))
+			table, key := "buckets", []any{b.MonitorID, b.Width, b.Start}
+			statement := fmt.Sprintf("the readings folded for %s over the minute beginning %d", b.MonitorID, b.Start)
+			if n, err := tx.Count("SELECT COUNT(*) FROM `buckets` WHERE monitor_id = " + store.Lit(b.MonitorID) +
+				" AND width_seconds = " + store.Lit(b.Width) + " AND bucket_start = " + store.Lit(b.Start)); err != nil {
+				return nil, err
+			} else if n == 0 {
+				hour := foldKey{monitor: b.MonitorID, start: (b.Start / WidthHour) * WidthHour}
+				if provenHours[hour] {
+					continue
+				}
+				provenHours[hour] = true
+				table, key = "reading_hours", []any{hour.monitor, hour.start}
+				statement = fmt.Sprintf("the readings of %s over the hour beginning %d, and its minutes", hour.monitor, hour.start)
+			}
+			bundle, err := m.evidence(tx, table, key, statement)
 			if err != nil {
 				return nil, err
 			}

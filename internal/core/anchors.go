@@ -9,11 +9,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	ledger "github.com/Privasys/immutable-ledger/ledger"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/auth"
 	"github.com/Privasys/container-app-service-monitoring/internal/checkpoint"
+	"github.com/Privasys/container-app-service-monitoring/internal/merkle"
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
 	"github.com/Privasys/container-app-service-monitoring/internal/store"
 )
@@ -313,14 +315,128 @@ func columnsOf(table string, n int) []string {
 
 // BucketEvidence proves one folded interval: the minute a dispute is
 // about.
+//
+// Minutes are ledger rows up to v0.1.40 only. A later minute is proven by its
+// hour: the hour's commitment row holds the root over its readings, and the
+// minutes themselves when the hour was not uniformly up. So a minute with no
+// row of its own is answered with the evidence of that commitment.
 func (m *Monitor) BucketEvidence(p *auth.Principal, monitorID string, width, start int64) (*model.EvidenceBundle, error) {
-	return m.Evidence(p, "buckets", []any{monitorID, width, start},
-		fmt.Sprintf("the readings folded for %s over the %ds interval beginning %d", monitorID, width, start))
+	if !p.Can(auth.PermProofs) {
+		return nil, fmt.Errorf("%s may not fetch proofs", p.Acting)
+	}
+	var out *model.EvidenceBundle
+	err := m.st.Do(func(tx *store.Tx) error {
+		table, key := "buckets", []any{monitorID, width, start}
+		statement := fmt.Sprintf("the readings folded for %s over the %ds interval beginning %d", monitorID, width, start)
+		if width == WidthMinute {
+			n, err := tx.Count("SELECT COUNT(*) FROM `buckets` WHERE monitor_id = " + store.Lit(monitorID) +
+				" AND width_seconds = " + store.Lit(width) + " AND bucket_start = " + store.Lit(start))
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				hour := (start / WidthHour) * WidthHour
+				table, key = "reading_hours", []any{monitorID, hour}
+				statement = fmt.Sprintf("the readings of %s over the hour beginning %d, which hold the minute beginning %d",
+					monitorID, hour, start)
+			}
+		}
+		var err error
+		out, err = m.evidence(tx, table, key, statement)
+		return err
+	})
+	return out, err
 }
 
-// SampleEvidence proves one reading.
+// SampleEvidence proves one reading that is a ledger row: every reading
+// recorded up to v0.1.40. ReadingEvidence proves any reading.
 func (m *Monitor) SampleEvidence(p *auth.Principal, id string) (*model.EvidenceBundle, error) {
 	return m.Evidence(p, "samples", []any{id}, "the reading "+id)
+}
+
+// ReadingEvidence proves one reading, wherever it is kept.
+//
+// A reading in the raw log is proven through its hour: its canonical
+// encoding, its position among the hour's readings of the same check, the
+// path to the hour's root, and the evidence bundle of the row that commits
+// to that root. A reading that is a ledger row is proven as the row.
+func (m *Monitor) ReadingEvidence(p *auth.Principal, id string) (*model.ReadingEvidence, error) {
+	if !p.Can(auth.PermProofs) {
+		return nil, fmt.Errorf("%s may not fetch proofs", p.Acting)
+	}
+	out := &model.ReadingEvidence{Instance: m.opts.Name, ReadingID: id}
+	err := m.st.Do(func(tx *store.Tx) error {
+		r, err := readingByID(tx, id)
+		if err != nil {
+			return err
+		}
+		if r == nil {
+			row, err := tx.QueryOne("SELECT * FROM `samples` WHERE id = " + store.Lit(id))
+			if err != nil {
+				return err
+			}
+			if row == nil {
+				return fmt.Errorf("no reading %s is held; it may have passed its retention", id)
+			}
+			s := sampleFromRow(row)
+			out.Reading = &s
+			out.LedgerRow, err = m.evidence(tx, "samples", []any{id}, "the reading "+id)
+			return err
+		}
+		s := r.sample
+		out.Reading = &s
+		if r.late {
+			return fmt.Errorf("the reading %s was recorded after its hour was committed, so it is kept and not committed", id)
+		}
+		hour := (s.StartedAt / WidthHour) * WidthHour
+		row, err := tx.QueryOne("SELECT reading_count, merkle_root FROM `reading_hours` WHERE monitor_id = " +
+			store.Lit(s.MonitorID) + " AND hour_start = " + store.Lit(hour))
+		if err != nil {
+			return err
+		}
+		if row == nil {
+			return fmt.Errorf("the hour of the reading %s is committed once it closes, after %s; ask again then",
+				id, time.Unix(hour+WidthHour, 0).UTC().Format(time.RFC3339))
+		}
+		raws, err := readingsBetween(tx, hour, hour+WidthHour)
+		if err != nil {
+			return err
+		}
+		var leaves []merkle.Hash
+		index := -1
+		for _, other := range raws {
+			if other.sample.MonitorID != s.MonitorID {
+				continue
+			}
+			if other.sample.ID == id {
+				index = len(leaves)
+			}
+			leaves = append(leaves, merkle.LeafHash(other.data))
+		}
+		root := merkle.Root(leaves)
+		if index < 0 || int64(len(leaves)) != row.Int("reading_count") || hex.EncodeToString(root[:]) != row.Str("merkle_root") {
+			return fmt.Errorf("the readings held for the hour of %s no longer match its commitment", id)
+		}
+		path, err := merkle.Path(leaves, index)
+		if err != nil {
+			return err
+		}
+		out.Leaf = base64.StdEncoding.EncodeToString(r.data)
+		out.Scheme = model.ReadingScheme
+		out.MonitorID, out.HourStart = s.MonitorID, hour
+		out.Index, out.Count = uint64(index), uint64(len(leaves))
+		out.MerkleRoot = hex.EncodeToString(root[:])
+		for _, h := range path {
+			out.Path = append(out.Path, hex.EncodeToString(h[:]))
+		}
+		out.Hour, err = m.evidence(tx, "reading_hours", []any{s.MonitorID, hour},
+			fmt.Sprintf("the readings of %s over the hour beginning %d", s.MonitorID, hour))
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // Lineage returns the current chain head with the proof that binds it

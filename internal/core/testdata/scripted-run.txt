@@ -1,0 +1,94 @@
+page none "All systems operational"
+component API operational since 1772422980 uptime 926190
+  day 2026-03-01 major_outage uptime 916667 down 7200s
+  day 2026-03-02 major_outage uptime 983333 down 240s
+incident "API is not responding" resolved major opened 1772422800 resolved 1772422980 components [API] updates 2 auto true
+incident "API is not responding" resolved major opened 1772328720 resolved 1772329140 components [API] updates 2 auto true
+buckets 3600: 28
+  MON 1772323200 up 60 degraded 0 down 0 errors 0 maint 0 p50 215 p95 407 max 428 up
+  MON 1772326800 up 34 degraded 19 down 6 errors 1 maint 0 p50 241 p95 405 max 426 down
+  MON 1772330400 up 54 degraded 1 down 4 errors 0 maint 7 p50 225 p95 403 max 424 down
+  MON 1772334000 up 60 degraded 0 down 0 errors 0 maint 0 p50 230 p95 408 max 429 up
+  MON 1772337600 up 60 degraded 0 down 0 errors 0 maint 0 p50 228 p95 406 max 427 up
+  MON 1772341200 up 60 degraded 0 down 0 errors 0 maint 0 p50 217 p95 404 max 425 up
+  MON 1772344800 up 60 degraded 0 down 0 errors 0 maint 0 p50 231 p95 400 max 423 up
+  MON 1772348400 up 60 degraded 0 down 0 errors 0 maint 0 p50 213 p95 407 max 428 up
+  MON 1772352000 up 60 degraded 0 down 0 errors 0 maint 0 p50 241 p95 410 max 426 up
+  MON 1772355600 up 60 degraded 0 down 0 errors 0 maint 0 p50 209 p95 401 max 424 up
+  MON 1772359200 up 60 degraded 0 down 0 errors 0 maint 0 p50 244 p95 413 max 429 up
+  MON 1772362800 up 60 degraded 0 down 0 errors 0 maint 0 p50 219 p95 404 max 427 up
+  MON 1772366400 up 60 degraded 0 down 0 errors 0 maint 0 p50 231 p95 409 max 425 up
+  MON 1772370000 up 60 degraded 0 down 0 errors 0 maint 0 p50 222 p95 400 max 423 up
+  MON 1772373600 up 60 degraded 0 down 0 errors 0 maint 0 p50 227 p95 412 max 428 up
+  MON 1772377200 up 60 degraded 0 down 0 errors 0 maint 0 p50 232 p95 403 max 426 up
+  MON 1772380800 up 60 degraded 0 down 0 errors 0 maint 0 p50 216 p95 408 max 424 up
+  MON 1772384400 up 60 degraded 0 down 0 errors 0 maint 0 p50 242 p95 406 max 429 up
+  MON 1772388000 up 60 degraded 0 down 0 errors 0 maint 0 p50 212 p95 411 max 427 up
+  MON 1772391600 up 60 degraded 0 down 0 errors 0 maint 0 p50 238 p95 402 max 423 up
+  MON 1772395200 up 60 degraded 0 down 0 errors 0 maint 0 p50 215 p95 407 max 428 up
+  MON 1772398800 up 60 degraded 0 down 0 errors 0 maint 0 p50 234 p95 405 max 426 up
+  MON 1772402400 up 60 degraded 0 down 0 errors 0 maint 0 p50 218 p95 403 max 424 up
+  MON 1772406000 up 60 degraded 0 down 0 errors 0 maint 0 p50 230 p95 408 max 429 up
+  MON 1772409600 up 60 degraded 0 down 0 errors 0 maint 0 p50 228 p95 406 max 427 up
+  MON 1772413200 up 60 degraded 0 down 0 errors 0 maint 0 p50 217 p95 404 max 425 up
+  MON 1772416800 up 60 degraded 0 down 0 errors 0 maint 0 p50 231 p95 400 max 423 up
+  MON 1772420400 up 56 degraded 0 down 3 errors 0 maint 0 p50 220 p95 407 max 428 down
+buckets 60: 1678
+  MON 1772328600 up 0 degraded 0 down 0 errors 1 maint 0 p50 0 p95 0 max 0 error
+  MON 1772328660 up 0 degraded 0 down 1 errors 0 maint 0 p50 234 p95 234 max 234 down
+  MON 1772328720 up 0 degraded 0 down 1 errors 0 maint 0 p50 271 p95 271 max 271 down
+  MON 1772328780 up 0 degraded 0 down 1 errors 0 maint 0 p50 308 p95 308 max 308 down
+  MON 1772328840 up 0 degraded 0 down 1 errors 0 maint 0 p50 345 p95 345 max 345 down
+  MON 1772328900 up 0 degraded 0 down 1 errors 0 maint 0 p50 382 p95 382 max 382 down
+  MON 1772329020 up 0 degraded 0 down 1 errors 0 maint 0 p50 56 p95 56 max 56 down
+  MON 1772329260 up 0 degraded 1 down 0 errors 0 maint 0 p50 204 p95 204 max 204 degraded
+  MON 1772329320 up 0 degraded 1 down 0 errors 0 maint 0 p50 241 p95 241 max 241 degraded
+  MON 1772329380 up 0 degraded 1 down 0 errors 0 maint 0 p50 278 p95 278 max 278 degraded
+  MON 1772329440 up 0 degraded 1 down 0 errors 0 maint 0 p50 315 p95 315 max 315 degraded
+  MON 1772329500 up 0 degraded 1 down 0 errors 0 maint 0 p50 352 p95 352 max 352 degraded
+  MON 1772329560 up 0 degraded 1 down 0 errors 0 maint 0 p50 389 p95 389 max 389 degraded
+  MON 1772329620 up 0 degraded 1 down 0 errors 0 maint 0 p50 426 p95 426 max 426 degraded
+  MON 1772329680 up 0 degraded 1 down 0 errors 0 maint 0 p50 63 p95 63 max 63 degraded
+  MON 1772329740 up 0 degraded 1 down 0 errors 0 maint 0 p50 100 p95 100 max 100 degraded
+  MON 1772329800 up 0 degraded 1 down 0 errors 0 maint 0 p50 137 p95 137 max 137 degraded
+  MON 1772329860 up 0 degraded 1 down 0 errors 0 maint 0 p50 174 p95 174 max 174 degraded
+  MON 1772329920 up 0 degraded 1 down 0 errors 0 maint 0 p50 211 p95 211 max 211 degraded
+  MON 1772329980 up 0 degraded 1 down 0 errors 0 maint 0 p50 248 p95 248 max 248 degraded
+  MON 1772330040 up 0 degraded 1 down 0 errors 0 maint 0 p50 285 p95 285 max 285 degraded
+  MON 1772330100 up 0 degraded 1 down 0 errors 0 maint 0 p50 322 p95 322 max 322 degraded
+  MON 1772330160 up 0 degraded 1 down 0 errors 0 maint 0 p50 359 p95 359 max 359 degraded
+  MON 1772330220 up 0 degraded 1 down 0 errors 0 maint 0 p50 396 p95 396 max 396 degraded
+  MON 1772330280 up 0 degraded 1 down 0 errors 0 maint 0 p50 33 p95 33 max 33 degraded
+  MON 1772330340 up 0 degraded 1 down 0 errors 0 maint 0 p50 70 p95 70 max 70 degraded
+  MON 1772330400 up 0 degraded 1 down 0 errors 0 maint 0 p50 107 p95 107 max 107 degraded
+  MON 1772332320 up 0 degraded 0 down 1 errors 0 maint 1 p50 91 p95 91 max 91 down
+  MON 1772332380 up 0 degraded 0 down 1 errors 0 maint 1 p50 128 p95 128 max 128 down
+  MON 1772332440 up 0 degraded 0 down 1 errors 0 maint 1 p50 165 p95 165 max 165 down
+  MON 1772332500 up 0 degraded 0 down 1 errors 0 maint 1 p50 202 p95 202 max 202 down
+  MON 1772332560 up 1 degraded 0 down 0 errors 0 maint 1 p50 239 p95 239 max 239 up
+  MON 1772332620 up 1 degraded 0 down 0 errors 0 maint 1 p50 276 p95 276 max 276 up
+  MON 1772332680 up 1 degraded 0 down 0 errors 0 maint 1 p50 313 p95 313 max 313 up
+  MON 1772422740 up 0 degraded 0 down 1 errors 0 maint 0 p50 250 p95 250 max 250 down
+  MON 1772422800 up 0 degraded 0 down 1 errors 0 maint 0 p50 287 p95 287 max 287 down
+  MON 1772422860 up 0 degraded 0 down 1 errors 0 maint 0 p50 324 p95 324 max 324 down
+state API component up raw  since 1772422980 consecutive 0 flaps 2/1772422800 incident false updated 1772422980
+state MON monitor up raw up since 1772422980 consecutive 17 flaps 0/0 incident false updated 1772423880
+notified component.down API API:down:1772328720 1772328720
+notified component.up API API:up:1772329140 1772329140
+notified component.down API API:down:1772422800 1772422800
+notified component.up API API:up:1772422980 1772422980
+alert component.down API API:down:1772328720 1772328720
+alert component.up API API:up:1772329140 1772329140
+alert component.down API API:down:1772422800 1772422800
+alert component.up API API:up:1772422980 1772422980
+reading 1772423880 up 153ms manual false
+reading 1772423820 up 116ms manual false
+reading 1772423760 up 79ms manual false
+reading 1772423700 up 42ms manual false
+reading 1772423640 up 405ms manual false
+report availability 916667 user 916667 coverage 983333 down 600s outages 3 longest 300
+  outage API 1772328660-1772328960 300s
+  outage API 1772329020-1772329080 60s
+  outage API 1772332320-1772332560 240s
+  gap 1772328600-1772328660 60s
+  gap 1772332260-1772332320 60s

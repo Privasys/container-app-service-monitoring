@@ -97,3 +97,40 @@ type RootAt struct {
 	Version uint64 `json:"version"`
 	Root    string `json:"root"`
 }
+
+// ReadingEvidence proves one raw reading.
+//
+// A reading is not a ledger row of its own. It is a leaf of its hour's
+// tree: the canonical JSON of the reading, hashed as an RFC 9162 leaf, with
+// the path of sibling hashes up to the root. The root and the number of
+// leaves are a row of the ledger (`reading_hours`), and Hour is that row's
+// evidence bundle: its inclusion proof, the monitor's signature and the
+// checkpoint that anchors the state it was read at. So a reading is proven in
+// two steps, both of which an auditor runs offline: the path folds the leaf to
+// the root, and the bundle shows the root is in the anchored state.
+//
+// A reading recorded before v0.1.41 is a ledger row, and LedgerRow is that
+// row's bundle instead.
+type ReadingEvidence struct {
+	Instance  string  `json:"instance"`
+	ReadingID string  `json:"reading_id"`
+	Reading   *Sample `json:"reading,omitempty"`
+	// Leaf is the canonical encoding the tree commits to, base64.
+	Leaf       string   `json:"leaf,omitempty"`
+	Scheme     string   `json:"scheme,omitempty"`
+	MonitorID  string   `json:"monitor_id,omitempty"`
+	HourStart  int64    `json:"hour_start,omitempty"`
+	Index      uint64   `json:"index"`
+	Count      uint64   `json:"count"`
+	Path       []string `json:"path,omitempty"`
+	MerkleRoot string   `json:"merkle_root,omitempty"`
+	// Hour is the evidence bundle of the hour's commitment row.
+	Hour *EvidenceBundle `json:"hour,omitempty"`
+	// LedgerRow is the evidence bundle of a reading that is a row.
+	LedgerRow *EvidenceBundle `json:"ledger_row,omitempty"`
+}
+
+// ReadingScheme names how an hour commits to its readings: an RFC 9162
+// tree over SHA-256 whose leaves are the canonical JSON of each reading, in
+// the order the readings were taken (then by id).
+const ReadingScheme = "rfc9162-sha256/canonical-json/v1"

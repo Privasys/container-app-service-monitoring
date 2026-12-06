@@ -71,9 +71,16 @@ const (
 // detect updates the monitor and component states from a tick's
 // readings and returns the alerts the changes call for, together with
 // the write operations that record them.
-func (m *Monitor) detect(tx *store.Tx, samples []model.Sample, now int64) ([]Alert, []model.WriteOp, error) {
+//
+// A monitor's run of identical readings moves with every reading and is
+// returned as working state for the raw log. Only a change of what the
+// state says (the verdict, since when, the incident, the flapping count)
+// is a ledger write, so a reading that changes nothing costs the ledger
+// nothing.
+func (m *Monitor) detect(tx *store.Tx, samples []model.Sample, now int64) ([]Alert, []model.WriteOp, map[string]workingState, error) {
 	var ops []model.WriteOp
 	var alerts []Alert
+	working := map[string]workingState{}
 
 	// Group by monitor, keeping the last reading of each: a tick
 	// normally carries one reading per monitor, and if a manual run
@@ -88,7 +95,7 @@ func (m *Monitor) detect(tx *store.Tx, samples []model.Sample, now int64) ([]Ale
 		}
 	}
 	if len(latest) == 0 {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 
 	monitorIDs := make([]string, 0, len(latest))
@@ -104,14 +111,18 @@ func (m *Monitor) detect(tx *store.Tx, samples []model.Sample, now int64) ([]Ale
 		s := latest[id]
 		mon, err := readMonitor(tx, id)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if mon == nil {
 			continue
 		}
-		st, err := readState(tx, id)
+		recorded, err := readLedgerState(tx, id)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
+		}
+		st, err := withWorking(tx, recorded, id)
+		if err != nil {
+			return nil, nil, nil, err
 		}
 		if st == nil {
 			st = &model.State{Subject: id, Kind: model.StateMonitor, Verdict: model.VerdictUp, Since: now}
@@ -119,7 +130,10 @@ func (m *Monitor) detect(tx *store.Tx, samples []model.Sample, now int64) ([]Ale
 		before := st.Verdict
 		advanceMonitor(st, mon, s.Verdict, now)
 		states[id] = st
-		ops = append(ops, stateOp(st))
+		working[id] = workingState{Raw: st.Raw, Consecutive: st.Consecutive, UpdatedAt: st.UpdatedAt}
+		if recorded == nil || transitioned(recorded, st) {
+			ops = append(ops, stateOp(st))
+		}
 		if st.Verdict != before {
 			touchedComponents[s.ComponentID] = true
 		}
@@ -145,12 +159,20 @@ func (m *Monitor) detect(tx *store.Tx, samples []model.Sample, now int64) ([]Ale
 	for _, componentID := range componentIDs {
 		componentAlerts, componentOps, err := m.rollUpComponent(tx, componentID, states, latest, now)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		ops = append(ops, componentOps...)
 		alerts = append(alerts, componentAlerts...)
 	}
-	return alerts, ops, nil
+	return alerts, ops, working, nil
+}
+
+// transitioned reports whether a state says something the recorded one does
+// not. The run of readings behind it is not part of what it says.
+func transitioned(recorded, st *model.State) bool {
+	return recorded.Kind != st.Kind || recorded.Verdict != st.Verdict || recorded.Since != st.Since ||
+		recorded.IncidentID != st.IncidentID || recorded.Flaps != st.Flaps ||
+		recorded.FlapsSince != st.FlapsSince
 }
 
 // advanceMonitor applies one reading to a monitor's state.
@@ -489,17 +511,57 @@ func (m *Monitor) raise(tx *store.Tx, serviceID, event, subject, dedup string,
 
 // -- states ----------------------------------------------------------------
 
+// readState reads a subject's state as detection sees it: what the ledger
+// recorded at the last transition, with the counters the raw log has kept
+// since.
 func readState(tx *store.Tx, subject string) (*model.State, error) {
+	recorded, err := readLedgerState(tx, subject)
+	if err != nil {
+		return nil, err
+	}
+	return withWorking(tx, recorded, subject)
+}
+
+func readLedgerState(tx *store.Tx, subject string) (*model.State, error) {
 	row, err := tx.QueryOne("SELECT * FROM `states` WHERE subject = " + store.Lit(subject))
 	if err != nil || row == nil {
 		return nil, err
 	}
+	return stateFromRow(row), nil
+}
+
+func stateFromRow(row store.Row) *model.State {
 	return &model.State{
 		Subject: row.Str("subject"), Kind: row.Str("kind"), Verdict: row.Str("verdict"),
 		Raw: row.Str("raw"), Since: row.Int("since"), Consecutive: int(row.Int("consecutive")),
 		Flaps: int(row.Int("flaps")), FlapsSince: row.Int("flaps_since"),
 		IncidentID: row.Str("incident_id"), UpdatedAt: row.Int("updated_at"),
-	}, nil
+	}
+}
+
+// withWorking lays the raw log's counters over a recorded state. Counters
+// with no recorded state behind them belong to a first reading whose
+// transition was lost to a crash; they are kept, and the next reading
+// records the state.
+func withWorking(tx *store.Tx, recorded *model.State, subject string) (*model.State, error) {
+	w, err := readWorking(tx, subject)
+	if err != nil {
+		return nil, err
+	}
+	if recorded == nil {
+		if w == nil {
+			return nil, nil
+		}
+		return &model.State{
+			Subject: subject, Kind: model.StateMonitor, Verdict: model.VerdictUp,
+			Raw: w.Raw, Consecutive: w.Consecutive, UpdatedAt: w.UpdatedAt, Since: w.UpdatedAt,
+		}, nil
+	}
+	st := *recorded
+	if w != nil && w.UpdatedAt >= st.UpdatedAt {
+		st.Raw, st.Consecutive, st.UpdatedAt = w.Raw, w.Consecutive, w.UpdatedAt
+	}
+	return &st, nil
 }
 
 func stateOp(st *model.State) model.WriteOp {
@@ -522,13 +584,16 @@ func (m *Monitor) States() (map[string]model.State, error) {
 		if err != nil {
 			return err
 		}
+		working, err := allWorking(tx)
+		if err != nil {
+			return err
+		}
 		for _, row := range rows {
-			out[row.Str("subject")] = model.State{
-				Subject: row.Str("subject"), Kind: row.Str("kind"), Verdict: row.Str("verdict"),
-				Raw: row.Str("raw"), Since: row.Int("since"), Consecutive: int(row.Int("consecutive")),
-				Flaps: int(row.Int("flaps")), FlapsSince: row.Int("flaps_since"),
-				IncidentID: row.Str("incident_id"), UpdatedAt: row.Int("updated_at"),
+			st := stateFromRow(row)
+			if w, ok := working[st.Subject]; ok && w.UpdatedAt >= st.UpdatedAt {
+				st.Raw, st.Consecutive, st.UpdatedAt = w.Raw, w.Consecutive, w.UpdatedAt
 			}
+			out[st.Subject] = *st
 		}
 		return nil
 	})

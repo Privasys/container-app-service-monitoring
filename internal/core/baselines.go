@@ -80,13 +80,11 @@ func (m *Monitor) ApproveBaseline(p *auth.Principal, monitorID, step, message st
 func (m *Monitor) lastCapture(monitorID, step string) (*model.Capture, error) {
 	var out *model.Capture
 	err := m.st.Do(func(tx *store.Tx) error {
-		rows, err := tx.Query("SELECT * FROM `samples` WHERE monitor_id = " + store.Lit(monitorID) +
-			" AND pruned = FALSE ORDER BY started_at DESC LIMIT 20")
+		samples, err := m.recentReadings(tx, monitorID, 0, 0, 20)
 		if err != nil {
 			return err
 		}
-		for _, row := range rows {
-			sample := sampleFromRow(row)
+		for _, sample := range samples {
 			for i := range sample.Captures {
 				if sample.Captures[i].Step == step {
 					out = &sample.Captures[i]
@@ -110,17 +108,11 @@ func (m *Monitor) Captures(p *auth.Principal, monitorID string, limit int) ([]Ca
 	}
 	var out []CaptureRecord
 	err := m.st.Do(func(tx *store.Tx) error {
-		where := "pruned = FALSE"
-		if monitorID != "" {
-			where += " AND monitor_id = " + store.Lit(monitorID)
-		}
-		rows, err := tx.Query("SELECT * FROM `samples` WHERE " + where +
-			" ORDER BY started_at DESC LIMIT " + store.Lit(int64(limit)))
+		samples, err := m.recentReadings(tx, monitorID, 0, 0, limit)
 		if err != nil {
 			return err
 		}
-		for _, row := range rows {
-			sample := sampleFromRow(row)
+		for _, sample := range samples {
 			for _, c := range sample.Captures {
 				out = append(out, CaptureRecord{
 					Sample: sample.ID, MonitorID: sample.MonitorID,

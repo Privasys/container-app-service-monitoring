@@ -786,6 +786,12 @@ func (s *Server) sampleProof(req *request) (any, error) {
 	return req.mon.SampleEvidence(req.p, req.r.PathValue("id"))
 }
 
+// readingProof proves one reading, whether it sits in the raw log, proven
+// through its hour's commitment, or is a ledger row from before v0.1.41.
+func (s *Server) readingProof(req *request) (any, error) {
+	return req.mon.ReadingEvidence(req.p, req.r.PathValue("id"))
+}
+
 func (s *Server) prune(req *request) (any, error) {
 	var body struct {
 		Before int64 `json:"before"`
