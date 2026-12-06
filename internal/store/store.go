@@ -71,7 +71,7 @@ func Open(dir string, ck [32]byte) (*Store, error) {
 		// log lines are read by operators rather than by storage
 		// engineers, so the engine's chatter is discarded and only its
 		// failures reach the caller as errors.
-		Pebble: &pebble.Options{Logger: quietLogger{}},
+		Pebble: &pebble.Options{Logger: quietLogger{}, FileCache: sharedFileCache()},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("store: open backend: %w", err)
@@ -598,4 +598,24 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "…"
+}
+
+// fileCacheSize is how many table files all the stores in the process
+// keep open between them. Without a shared cache each store keeps up to
+// about 74 of its own, so the total grew with the number of apps until
+// the process ran out of descriptors (2026-12-05): a monitor hosting
+// many apps must not need more than this, whatever their number.
+const fileCacheSize = 256
+
+var (
+	fileCacheOnce sync.Once
+	fileCache     *pebble.FileCache
+)
+
+// sharedFileCache returns the one table-file cache every store uses. It
+// holds a reference for the life of the process, so it is never freed
+// while a store still uses it.
+func sharedFileCache() *pebble.FileCache {
+	fileCacheOnce.Do(func() { fileCache = pebble.NewFileCache(4, fileCacheSize) })
+	return fileCache
 }
