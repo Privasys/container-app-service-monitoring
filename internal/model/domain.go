@@ -699,6 +699,9 @@ const (
 	EventShutdown  = "shutdown"
 	EventConfigure = "configure"
 	EventGap       = "coverage_gap"
+	// EventReclaim records that ledger history behind an anchored
+	// checkpoint was removed from storage.
+	EventReclaim = "storage_reclaimed"
 )
 
 // State is the current position of a monitor or component, kept across

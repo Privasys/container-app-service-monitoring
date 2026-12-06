@@ -98,7 +98,9 @@ func (s *Scheduler) Run(ctx context.Context) {
 		case <-anchor.C:
 			if _, err := s.mon.IssueCheckpoint(core.ReasonScheduled); err != nil {
 				s.log.Error("could not anchor the state", "error", err)
+				continue
 			}
+			s.reclaim()
 		case <-retain.C:
 			s.prune()
 		case now := <-ticker.C:
@@ -274,6 +276,21 @@ func (s *Scheduler) prune() {
 	p := systemPrincipal(s.mon)
 	if _, err := s.mon.PruneSamples(p, 0); err != nil {
 		s.log.Error("could not apply the retention policy", "error", err)
+	}
+}
+
+// reclaim lets go of the ledger history behind the newest checkpoint that
+// has been anchored outside. It runs after each scheduled checkpoint.
+func (s *Scheduler) reclaim() {
+	out, err := s.mon.ReclaimAnchored(systemPrincipal(s.mon))
+	if err != nil {
+		s.log.Error("could not reclaim the history behind the anchor", "error", err)
+		return
+	}
+	if out != nil && out.Records > 0 {
+		s.log.Info("reclaimed the history behind an anchored checkpoint",
+			"records", out.Records, "before_version", out.BeforeVersion,
+			"anchor_issued_at", out.AnchorIssuedAt)
 	}
 }
 

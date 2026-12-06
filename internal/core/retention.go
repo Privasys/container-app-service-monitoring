@@ -5,6 +5,7 @@ package core
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/auth"
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
@@ -232,4 +233,77 @@ func (m *Monitor) ReclaimStorage(p *auth.Principal, beforeVersion uint64) (int64
 		return nil
 	})
 	return removed, err
+}
+
+// ReclaimResult reports what reclaiming behind an anchor removed.
+type ReclaimResult struct {
+	// BeforeVersion is the version of the anchor; history before it is
+	// gone, and the state at it and after it is whole.
+	BeforeVersion uint64 `json:"before_version"`
+	// AnchorIssuedAt is when that checkpoint was issued.
+	AnchorIssuedAt int64 `json:"anchor_issued_at"`
+	// Records counts the storage records removed: superseded tree nodes,
+	// superseded values and the roots of the versions before the anchor.
+	Records int64 `json:"records"`
+}
+
+// ReclaimAnchored reclaims the ledger history behind the newest checkpoint
+// that has been anchored outside.
+//
+// A checkpoint is signed and published the moment it is issued: on the
+// public checkpoint chain, in every evidence bundle and every report. It
+// counts as anchored outside once it has been published for a whole
+// checkpoint interval, so the next scheduled checkpoint has already
+// followed it and anyone who keeps the chain has had a full interval to
+// fetch it and the roots behind it. History is never reclaimed behind a
+// checkpoint younger than that, so the lineage from the last anchor anyone
+// could hold to the current state always folds.
+//
+// What goes is what the anchor stands in for: the tree nodes and values
+// that versions before it superseded, and the roots of those versions.
+// Proofs at those versions, and the lineage fold from an earlier anchor,
+// are no longer served; the current state, every proof at or after the
+// anchor and the checkpoint chain itself are untouched. Each reclaim that
+// removes anything is recorded in the ledger as a runtime event.
+func (m *Monitor) ReclaimAnchored(p *auth.Principal) (*ReclaimResult, error) {
+	if !p.Can(auth.PermRetention) {
+		return nil, fmt.Errorf("%s may not reclaim storage", p.Acting)
+	}
+	horizon := m.Now() - int64(m.opts.CheckpointInterval/time.Second)
+	var anchor *model.SignedCheckpoint
+	if err := m.st.Do(func(tx *store.Tx) error {
+		list, err := readCheckpoints(tx, 0, true)
+		if err != nil {
+			return err
+		}
+		for _, cp := range list {
+			if cp.Checkpoint.IssuedAt <= horizon {
+				anchor = cp
+				return nil
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if anchor == nil || anchor.Checkpoint.Version == 0 {
+		return nil, nil
+	}
+	removed, err := m.ReclaimStorage(p, anchor.Checkpoint.Version)
+	if err != nil {
+		return nil, err
+	}
+	out := &ReclaimResult{
+		BeforeVersion: anchor.Checkpoint.Version, AnchorIssuedAt: anchor.Checkpoint.IssuedAt, Records: removed,
+	}
+	if removed == 0 {
+		return out, nil
+	}
+	detail := fmt.Sprintf("Reclaimed %d records of ledger history behind version %d, anchored by the checkpoint issued at %s (root %s)",
+		removed, anchor.Checkpoint.Version, time.Unix(anchor.Checkpoint.IssuedAt, 0).UTC().Format(time.RFC3339),
+		anchor.Checkpoint.Root)
+	if err := m.RecordRuntimeEvent(model.EventReclaim, detail); err != nil {
+		return out, err
+	}
+	return out, nil
 }
