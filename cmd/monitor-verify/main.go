@@ -219,7 +219,7 @@ func bundleChecks(b *model.EvidenceBundle, pub ed25519.PublicKey) []check {
 // -- reading ---------------------------------------------------------------
 
 // verifyReading checks one reading's evidence. A reading in the raw log is a
-// leaf of its hour's tree: the path folds it to a root, and that root is a
+// leaf of its window's tree: the path folds it to a root, and that root is a
 // row of the ledger whose bundle is checked like any other. A reading from
 // before v0.1.41 is a row itself.
 func verifyReading(path string, pub ed25519.PublicKey) ([]check, error) {
@@ -243,15 +243,15 @@ func verifyReading(path string, pub ed25519.PublicKey) ([]check, error) {
 		checks = append(checks, fault("reading path", err.Error()))
 	} else {
 		checks = append(checks, pass("reading path",
-			fmt.Sprintf("leaf %d of %d folds to the hour's root %s", ev.Index, ev.Count, short(ev.MerkleRoot))))
+			fmt.Sprintf("leaf %d of %d folds to the window's root %s", ev.Index, ev.Count, short(ev.MerkleRoot))))
 	}
 	if err := checkpoint.VerifyReadingCommitment(&ev); err != nil {
 		return append(checks, fault("commitment", err.Error())), nil
 	}
 	checks = append(checks, pass("commitment",
-		fmt.Sprintf("the ledger row for %s over the hour beginning %d holds that root and that count",
-			ev.MonitorID, ev.HourStart)))
-	return append(checks, bundleChecks(ev.Hour, pub)...), nil
+		fmt.Sprintf("the ledger row for %s over the %ds window beginning %d holds that root and that count",
+			ev.MonitorID, ev.WindowWidth, ev.WindowStart)))
+	return append(checks, bundleChecks(ev.Window, pub)...), nil
 }
 
 func presence(present bool) string {

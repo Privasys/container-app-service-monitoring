@@ -173,11 +173,11 @@ func TestTheVerifierChecksAReadingOffline(t *testing.T) {
 		},
 		"no check named": func(e *model.ReadingEvidence) { e.MonitorID = "" },
 		"both kinds of proof in one file": func(e *model.ReadingEvidence) {
-			e.Leaf, e.Scheme, e.HourStart = hourProof.Leaf, hourProof.Scheme, hourProof.HourStart
+			e.Leaf, e.Scheme, e.WindowStart = hourProof.Leaf, hourProof.Scheme, hourProof.WindowStart
 			e.Index, e.Count, e.Path = hourProof.Index, hourProof.Count, hourProof.Path
-			e.MerkleRoot, e.Hour = hourProof.MerkleRoot, hourProof.Hour
+			e.MerkleRoot, e.Window = hourProof.MerkleRoot, hourProof.Window
 		},
-		"a row with an hour bundle beside it": func(e *model.ReadingEvidence) { e.Hour = hourProof.Hour },
+		"a row with an hour bundle beside it": func(e *model.ReadingEvidence) { e.Window = hourProof.Window },
 	} {
 		e := fresh()
 		tamper(e)

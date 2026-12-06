@@ -80,7 +80,7 @@ type EvidenceBundle struct {
 	Checkpoint *SignedCheckpoint `json:"checkpoint,omitempty"`
 	// Bucket is the folded interval the bundle proves when it is held
 	// inside the row rather than being the row: a minute kept in its
-	// hour's commitment (`reading_hours`), or a minute a report cites and
+	// window's commitment (`reading_windows`), or a minute a report cites and
 	// committed in its evidence (`reports`). A verifier finds it in the row
 	// and requires it to be equal there. Absent for a bundle whose row is
 	// the interval itself, which is every bundle before v0.1.41.
@@ -135,10 +135,10 @@ type ContinuitySegment struct {
 
 // ReadingEvidence proves one raw reading.
 //
-// A reading is not a ledger row of its own. It is a leaf of its hour's
+// A reading is not a ledger row of its own. It is a leaf of its window's
 // tree: the canonical JSON of the reading, hashed as an RFC 9162 leaf, with
 // the path of sibling hashes up to the root. The root and the number of
-// leaves are a row of the ledger (`reading_hours`), and Hour is that row's
+// leaves are a row of the ledger (`reading_windows`), and Window is that row's
 // evidence bundle: its inclusion proof, the monitor's signature and the
 // checkpoint that anchors the state it was read at. So a reading is proven in
 // two steps, both of which an auditor runs offline: the path folds the leaf to
@@ -151,21 +151,22 @@ type ReadingEvidence struct {
 	ReadingID string  `json:"reading_id"`
 	Reading   *Sample `json:"reading,omitempty"`
 	// Leaf is the canonical encoding the tree commits to, base64.
-	Leaf       string   `json:"leaf,omitempty"`
-	Scheme     string   `json:"scheme,omitempty"`
-	MonitorID  string   `json:"monitor_id,omitempty"`
-	HourStart  int64    `json:"hour_start,omitempty"`
-	Index      uint64   `json:"index"`
-	Count      uint64   `json:"count"`
-	Path       []string `json:"path,omitempty"`
-	MerkleRoot string   `json:"merkle_root,omitempty"`
-	// Hour is the evidence bundle of the hour's commitment row.
-	Hour *EvidenceBundle `json:"hour,omitempty"`
+	Leaf        string   `json:"leaf,omitempty"`
+	Scheme      string   `json:"scheme,omitempty"`
+	MonitorID   string   `json:"monitor_id,omitempty"`
+	WindowStart int64    `json:"window_start,omitempty"`
+	WindowWidth int64    `json:"window_width,omitempty"`
+	Index       uint64   `json:"index"`
+	Count       uint64   `json:"count"`
+	Path        []string `json:"path,omitempty"`
+	MerkleRoot  string   `json:"merkle_root,omitempty"`
+	// Window is the evidence bundle of the window's commitment row.
+	Window *EvidenceBundle `json:"window,omitempty"`
 	// LedgerRow is the evidence bundle of a reading that is a row.
 	LedgerRow *EvidenceBundle `json:"ledger_row,omitempty"`
 }
 
-// ReadingScheme names how an hour commits to its readings: an RFC 9162
+// ReadingScheme names how a window commits to its readings: an RFC 9162
 // tree over SHA-256 whose leaves are the canonical JSON of each reading, in
 // the order the readings were taken (then by id).
 const ReadingScheme = "rfc9162-sha256/canonical-json/v1"

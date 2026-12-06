@@ -22,7 +22,7 @@ import (
 // One reading's proof, verified from nothing but its bytes and a public key.
 //
 // The path is arithmetic: the leaf hashes to the claimed root or it does
-// not. What ties that root to the monitor's record is the hour's commitment
+// not. What ties that root to the monitor's record is the window's commitment
 // row, which is verified like any other row: its inclusion proof, the
 // monitor's signature over the bundle, and the checkpoint that anchors the
 // state.
@@ -47,8 +47,9 @@ func VerifyReadingPath(ev *model.ReadingEvidence) error {
 	if s.ID != ev.ReadingID || s.MonitorID != ev.MonitorID {
 		return errors.New("reading: the leaf is a different reading from the one claimed")
 	}
-	if s.StartedAt < ev.HourStart || s.StartedAt >= ev.HourStart+3600 || ev.HourStart%3600 != 0 {
-		return errors.New("reading: the reading was not taken in the hour claimed")
+	if ev.WindowWidth < 60 || ev.WindowWidth > 3600 || 3600%ev.WindowWidth != 0 || ev.WindowStart%60 != 0 ||
+		s.StartedAt < ev.WindowStart || s.StartedAt >= ev.WindowStart+ev.WindowWidth {
+		return errors.New("reading: the reading was not taken in the window claimed")
 	}
 	if ev.Reading != nil {
 		shown, err := canon.Marshal(*ev.Reading)
@@ -75,20 +76,23 @@ func VerifyReadingPath(ev *model.ReadingEvidence) error {
 }
 
 // VerifyReadingCommitment checks that the root and the count are the ones
-// the hour's commitment row holds.
+// the window's commitment row holds.
 func VerifyReadingCommitment(ev *model.ReadingEvidence) error {
-	b := ev.Hour
+	b := ev.Window
 	if b == nil {
-		return errors.New("reading: the evidence carries no commitment for the hour")
+		return errors.New("reading: the evidence carries no commitment for the window")
 	}
-	if b.Table != "reading_hours" || !b.Present || b.Row == nil {
+	if b.Table != "reading_windows" || !b.Present || b.Row == nil {
 		return errors.New("reading: the bundle is not a present commitment row")
 	}
 	if rowString(b.Row["monitor_id"]) != ev.MonitorID {
 		return errors.New("reading: the commitment is for another check")
 	}
-	if n, ok := rowInt(b.Row["hour_start"]); !ok || n != ev.HourStart {
-		return errors.New("reading: the commitment is for another hour")
+	if n, ok := rowInt(b.Row["window_start"]); !ok || n != ev.WindowStart {
+		return errors.New("reading: the commitment is for another window")
+	}
+	if n, ok := rowInt(b.Row["width_seconds"]); !ok || n != ev.WindowWidth {
+		return errors.New("reading: the commitment is for a window of another width")
 	}
 	if rowString(b.Row["merkle_root"]) != ev.MerkleRoot {
 		return errors.New("reading: the commitment holds a different root")
@@ -105,7 +109,7 @@ func VerifyReadingCommitment(ev *model.ReadingEvidence) error {
 // VerifyReadingRow checks the evidence of a reading recorded up to v0.1.40,
 // which is proven as its `samples` row: the row is that reading, of the
 // check claimed, and the reading shown, when there is one, is exactly what
-// the row holds. Evidence that carries a row and the fields of an hour's
+// the row holds. Evidence that carries a row and the fields of a window's
 // commitment as well is refused, so a file cannot pair a genuine row with
 // a reading proven some other way. The row's bundle is checked separately.
 func VerifyReadingRow(ev *model.ReadingEvidence) error {
@@ -113,9 +117,9 @@ func VerifyReadingRow(ev *model.ReadingEvidence) error {
 	if b == nil {
 		return errors.New("reading: the evidence carries no row")
 	}
-	if ev.Leaf != "" || ev.Scheme != "" || ev.HourStart != 0 || ev.Index != 0 || ev.Count != 0 ||
-		len(ev.Path) != 0 || ev.MerkleRoot != "" || ev.Hour != nil {
-		return errors.New("reading: the evidence carries both a row and an hour's commitment; a reading is proven one way only")
+	if ev.Leaf != "" || ev.Scheme != "" || ev.WindowStart != 0 || ev.WindowWidth != 0 || ev.Index != 0 || ev.Count != 0 ||
+		len(ev.Path) != 0 || ev.MerkleRoot != "" || ev.Window != nil {
+		return errors.New("reading: the evidence carries both a row and a window's commitment; a reading is proven one way only")
 	}
 	if b.Table != "samples" || !b.Present || b.Row == nil {
 		return errors.New("reading: the bundle is not a present reading row")
@@ -150,7 +154,7 @@ func VerifyReadingRow(ev *model.ReadingEvidence) error {
 // VerifyReading runs every check a reading's evidence admits, including the
 // bundle behind it and its anchor.
 func VerifyReading(pub ed25519.PublicKey, ev *model.ReadingEvidence) error {
-	bundle := ev.Hour
+	bundle := ev.Window
 	if ev.LedgerRow != nil {
 		bundle = ev.LedgerRow
 		if err := VerifyReadingRow(ev); err != nil {

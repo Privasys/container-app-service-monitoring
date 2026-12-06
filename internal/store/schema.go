@@ -231,17 +231,19 @@ var baseTables = []tableDDL{
 		},
 	},
 	{
-		// One row per check per hour: the commitment to that hour's raw
-		// readings, which live beside the ledger rather than in it. The
-		// root is an RFC 9162 Merkle root over the readings' canonical
-		// encodings, so any one of them is provable through this row.
-		// minutes holds the minute buckets of an hour that was not
-		// uniformly up, which is what a report rests on once the raw
-		// readings have passed their retention.
-		name: "reading_hours",
-		ddl: `CREATE TABLE ` + "`reading_hours`" + ` (
+		// One row per check per window (five minutes by default): the
+		// commitment to that window's raw readings, which live beside the
+		// ledger rather than in it. The root is an RFC 9162 Merkle root over
+		// the readings' canonical encodings, so any one of them is provable
+		// through this row. minutes holds the window's minute buckets, so
+		// every minute the status page draws or a report cites is provable
+		// once its window is committed, and stays so after the readings
+		// have passed their retention.
+		name: "reading_windows",
+		ddl: `CREATE TABLE ` + "`reading_windows`" + ` (
 			monitor_id VARCHAR(96) NOT NULL,
-			hour_start BIGINT NOT NULL,
+			window_start BIGINT NOT NULL,
+			width_seconds BIGINT NOT NULL,
 			component_id VARCHAR(96) NOT NULL,
 			service_id VARCHAR(96) NOT NULL,
 			reading_count BIGINT NOT NULL,
@@ -250,10 +252,10 @@ var baseTables = []tableDDL{
 			minutes BLOB NOT NULL,
 			created_at BIGINT NOT NULL,
 			txid CHAR(64) NOT NULL,
-			PRIMARY KEY (monitor_id, hour_start)
+			PRIMARY KEY (monitor_id, window_start)
 		)`,
 		indexes: []string{
-			"CREATE INDEX `rh_service` ON `reading_hours` (service_id, hour_start)",
+			"CREATE INDEX `rw_service` ON `reading_windows` (service_id, window_start)",
 		},
 	},
 	{
@@ -615,7 +617,7 @@ var VerifiedColumns = map[string][]string{
 	"samples": {"id", "monitor_id", "monitor_version", "component_id", "service_id",
 		"vantage", "started_at", "duration_ms", "verdict", "failed_step",
 		"error_class", "detail", "steps", "captures", "manual", "in_maintenance", "pruned"},
-	"reading_hours": {"monitor_id", "hour_start", "component_id", "service_id",
+	"reading_windows": {"monitor_id", "window_start", "width_seconds", "component_id", "service_id",
 		"reading_count", "merkle_root", "scheme", "minutes", "created_at", "txid"},
 	"reports": {"id", "service_id", "period_from", "period_to", "label",
 		"availability_ppm", "user_availability_ppm", "coverage_ppm",

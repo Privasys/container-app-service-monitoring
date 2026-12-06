@@ -95,12 +95,12 @@ type workingState struct {
 
 // appendReadings writes readings and the counters they moved in one batch.
 //
-// A reading whose hour was already committed (a journey whose timeout runs
-// past the fold's lag) is kept, under its own tag: adding it to the hour
+// A reading whose window was already committed (a journey whose timeout runs
+// past the fold's lag) is kept, under its own tag: adding it to the window
 // would change a tree whose root is already in the ledger, and every other
-// reading of that hour would stop being provable.
+// reading of that window would stop being provable.
 func (m *Monitor) appendReadings(tx *store.Tx, samples []model.Sample, working map[string]workingState) error {
-	committed, err := m.watermark(tx, "fold.hour")
+	committed, err := m.watermark(tx, "fold.window")
 	if err != nil {
 		return err
 	}

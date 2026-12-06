@@ -5,7 +5,7 @@ package core_test
 
 import (
 	"encoding/json"
-	"strings"
+	"errors"
 	"testing"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/checkpoint"
@@ -54,10 +54,9 @@ func (anchorError) Error() string { return "the bundle carries no checkpoint" }
 var errNoAnchor = anchorError{}
 
 // Every interval a report cites can be proven, whichever row holds it: a
-// minute row from before v0.1.41, the minutes an hour's commitment keeps,
-// and the report's own evidence for an hour still open or the edge of an
-// hour that was uniformly up. This is the smoke test's step, run on every
-// kind of minute at once.
+// minute row from before v0.1.41, the minutes a committed window keeps, and
+// the report's own evidence for a window still open. This is the smoke
+// test's step, run on every kind of minute at once.
 func TestEveryIntervalAReportCitesIsProvable(t *testing.T) {
 	h := newHarness(t)
 	p := h.reader()
@@ -82,34 +81,42 @@ func TestEveryIntervalAReportCitesIsProvable(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Hour 1 down for five minutes, hour 2 all up, hour 3 open and down.
+	// Hour 1 down for five minutes, hour 2 all up, and hour 3 down for four
+	// minutes in its last window, which is still open: the scheduler folds
+	// ninety seconds behind.
 	for i := range 2*60 + 30 {
 		verdict := model.VerdictUp
-		if (i >= 10 && i < 15) || (i >= 2*60+20 && i < 2*60+25) {
+		if (i >= 10 && i < 15) || (i >= 2*60+26 && i < 2*60+30) {
 			verdict = model.VerdictDown
 		}
 		h.tickMinute(verdict, 40+i%9, false, false)
 	}
-	h.fold()
 	hour := func(n int64) int64 { return start + n*core.WidthHour }
 
-	// Not cited by any report yet: nothing proves these, and the answers say
-	// so rather than handing over an absence proof.
-	for _, ask := range []struct {
-		width, start int64
-		says         string
-	}{
-		{core.WidthMinute, hour(2) + 600, "uniformly up"},
-		{core.WidthMinute, hour(3) + 600, "committed once it closes"},
-		{core.WidthHour, hour(3), "is committed"},
+	// In the open window, before any report cites it, nothing commits a
+	// minute or the hour: the answer says when, never an absence proof.
+	for _, ask := range []struct{ width, start int64 }{
+		{core.WidthMinute, hour(3) + 27*60},
+		{core.WidthHour, hour(3)},
 	} {
 		b, err := h.mon.BucketEvidence(p, h.monitor.ID, ask.width, ask.start)
-		if err == nil || !strings.Contains(err.Error(), ask.says) {
-			t.Fatalf("the %ds interval at %d gave %+v, %v; want an error that says %q", ask.width, ask.start, b, err, ask.says)
+		var pending *core.NotCommittedError
+		if !errors.As(err, &pending) {
+			t.Fatalf("the %ds interval at %d gave %+v, %v; want not committed yet", ask.width, ask.start, b, err)
+		}
+		if pending.At < hour(3)+30*60 || pending.At > hour(4)+120 {
+			t.Fatalf("the %ds interval at %d is said to commit at %d", ask.width, ask.start, pending.At)
+		}
+	}
+	// A committed window proves every minute it holds, up or down.
+	for _, at := range []int64{hour(2) + 600, hour(3) + 600} {
+		b, err := h.mon.BucketEvidence(p, h.monitor.ID, core.WidthMinute, at)
+		if err != nil || b.Table != "reading_windows" || verifyAll(pub, travelledBundle(t, b)) != nil {
+			t.Fatalf("the committed minute at %d gave %+v, %v", at, b, err)
 		}
 	}
 
-	wantDown := []int64{600, 300}
+	wantDown := []int64{600, 240}
 	reports := []core.ReportRequest{
 		{ServiceID: h.service.ID, From: start, To: hour(2), IncludeProofs: true},
 		{ServiceID: h.service.ID, From: hour(2) + 600, To: h.now, IncludeProofs: true},
@@ -160,14 +167,14 @@ func TestEveryIntervalAReportCitesIsProvable(t *testing.T) {
 			t.Fatalf("%d outage minutes proven, want %d", attached, wantDown[n]/60)
 		}
 	}
-	for _, table := range []string{"buckets", "reading_hours", "reports"} {
+	for _, table := range []string{"buckets", "reading_windows", "reports"} {
 		if tables[table] == 0 {
 			t.Fatalf("no cited interval was proven by a %s row: %v", table, tables)
 		}
 	}
 
 	// Each kind of minute proof refuses an edit to what it proves.
-	for _, at := range []int64{hour(0) + 21*60, hour(1) + 11*60, hour(2) + 30*60, hour(3) + 21*60} {
+	for _, at := range []int64{hour(0) + 21*60, hour(1) + 11*60, hour(2) + 30*60, hour(3) + 27*60} {
 		bundle, err := h.mon.BucketEvidence(p, h.monitor.ID, core.WidthMinute, at)
 		if err != nil {
 			t.Fatal(err)

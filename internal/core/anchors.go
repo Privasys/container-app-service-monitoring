@@ -327,17 +327,15 @@ func columnsOf(table string, n int) []string {
 // Since then an hour is still a row, and a minute is proven by the row that
 // holds it, which the bundle names in its Bucket field:
 //
-//   - the hour's commitment (`reading_hours`), which keeps the minutes of an
-//     hour that was not uniformly up;
-//   - otherwise the newest report that cites the minute, whose row commits
-//     to the exact evidence its arithmetic used. This is what proves the
-//     minutes of an hour still open, and the boundary minutes of a uniformly
-//     up hour, both of which a report cites.
+//   - the commitment of its window (`reading_windows`), which keeps every
+//     minute of the window, once the window is committed;
+//   - before that, the newest report that cites the minute, whose row
+//     commits to the exact evidence its arithmetic used.
 //
-// A minute held by neither is not committed anywhere, and the answer is an
-// error that says what is, never an absence proof: an absence proof for an
-// interval a report relied on would read as a proof that the report rests
-// on nothing.
+// A minute held by neither is not committed anywhere yet, and the answer is
+// a NotCommittedError that says when it will be, never an absence proof: an
+// absence proof for an interval a report relied on would read as a proof
+// that the report rests on nothing.
 func (m *Monitor) BucketEvidence(p *auth.Principal, monitorID string, width, start int64) (*model.EvidenceBundle, error) {
 	if !p.Can(auth.PermProofs) {
 		return nil, fmt.Errorf("%s may not fetch proofs", p.Acting)
@@ -349,6 +347,62 @@ func (m *Monitor) BucketEvidence(p *auth.Principal, monitorID string, width, sta
 		return err
 	})
 	return out, err
+}
+
+// NotCommittedError is the answer for a figure that is not committed yet.
+// At is when the scheduler is due to commit it.
+type NotCommittedError struct {
+	What string
+	At   int64
+}
+
+func (e *NotCommittedError) Error() string {
+	return fmt.Sprintf("%s is not committed yet; it is committed with its window, by %s",
+		e.What, time.Unix(e.At, 0).UTC().Format(time.RFC3339))
+}
+
+// commitsBy is when a figure taken at t is committed: once its window has
+// closed, the lag has passed and the scheduler's next fold has run.
+func (m *Monitor) commitsBy(t int64) int64 {
+	width := m.windowWidth()
+	return windowEnd((t/width)*width, width) + int64(m.opts.CommitLag/time.Second) + 15
+}
+
+// CommittedUntil is the end of the last committed window: every reading and
+// minute before it is provable through its window.
+func (m *Monitor) CommittedUntil() (int64, error) {
+	var out int64
+	err := m.st.Do(func(tx *store.Tx) error {
+		var err error
+		out, err = m.watermark(tx, "fold.window")
+		return err
+	})
+	return out, err
+}
+
+// CommitsBy is when a figure taken at t is due to be committed.
+func (m *Monitor) CommitsBy(t int64) int64 { return m.commitsBy(t) }
+
+// windowRow finds the committed window of a check that holds a time.
+func (m *Monitor) windowRow(tx *store.Tx, monitorID string, t int64) (store.Row, error) {
+	width := m.windowWidth()
+	row, err := tx.QueryOne("SELECT * FROM `reading_windows` WHERE monitor_id = " + store.Lit(monitorID) +
+		" AND window_start = " + store.Lit((t/width)*width))
+	if err != nil || row != nil {
+		return row, err
+	}
+	// The width may have changed since; find the window that began last
+	// before t.
+	row, err = tx.QueryOne("SELECT * FROM `reading_windows` WHERE monitor_id = " + store.Lit(monitorID) +
+		" AND window_start <= " + store.Lit(t) + " AND window_start > " + store.Lit(t-WidthHour) +
+		" ORDER BY window_start DESC LIMIT 1")
+	if err != nil || row == nil {
+		return nil, err
+	}
+	if t >= row.Int("window_start")+row.Int("width_seconds") {
+		return nil, nil
+	}
+	return row, nil
 }
 
 // bucketEvidence finds the committed row that holds an interval. A report
@@ -364,22 +418,23 @@ func (m *Monitor) bucketEvidence(tx *store.Tx, monitorID string, width, start in
 			fmt.Sprintf("the readings folded for %s over the %ds interval beginning %d", monitorID, width, start))
 	}
 	if width != WidthMinute {
-		return nil, fmt.Errorf("no %ds interval of %s beginning %d is committed", width, monitorID, start)
+		return nil, &NotCommittedError{
+			What: fmt.Sprintf("the %ds interval of %s beginning %d", width, monitorID, start),
+			At:   m.commitsBy(start + width - 1),
+		}
 	}
 
-	hour := (start / WidthHour) * WidthHour
-	committed, err := tx.QueryOne("SELECT monitor_id, component_id, service_id, minutes FROM `reading_hours` WHERE monitor_id = " +
-		store.Lit(monitorID) + " AND hour_start = " + store.Lit(hour))
+	row, err := m.windowRow(tx, monitorID, start)
 	if err != nil {
 		return nil, err
 	}
-	if committed != nil {
-		for _, b := range decodeMinutes(committed.Bytes("minutes"), monitorID,
-			committed.Str("component_id"), committed.Str("service_id")) {
+	if row != nil {
+		ws := row.Int("window_start")
+		for _, b := range decodeMinutes(row.Bytes("minutes"), monitorID, row.Str("component_id"), row.Str("service_id")) {
 			if b.Start == start {
-				return m.evidenceOf(tx, "reading_hours", []any{monitorID, hour},
-					fmt.Sprintf("the readings of %s over the hour beginning %d, which keep the minute beginning %d",
-						monitorID, hour, start), &b)
+				return m.evidenceOf(tx, "reading_windows", []any{monitorID, ws},
+					fmt.Sprintf("the readings of %s over the %ds window beginning %d, which keep the minute beginning %d",
+						monitorID, row.Int("width_seconds"), ws, start), &b)
 			}
 		}
 	}
@@ -392,15 +447,17 @@ func (m *Monitor) bucketEvidence(tx *store.Tx, monitorID string, width, start in
 		return m.evidenceOf(tx, "reports", []any{id},
 			fmt.Sprintf("the report %s, whose evidence cites the minute of %s beginning %d", id, monitorID, start), cited)
 	}
-
-	if committed != nil {
-		return nil, fmt.Errorf("the minute of %s beginning %d is not committed by itself: its hour was uniformly up, "+
-			"so the hour bucket (width %d) is its evidence, and each of its readings can be proven at /api/v1/proofs/readings/{id}",
-			monitorID, start, WidthHour)
+	committed, err := m.watermark(tx, "fold.window")
+	if err != nil {
+		return nil, err
 	}
-	return nil, fmt.Errorf("no minute of %s beginning %d is committed: its hour is committed once it closes, after %s, "+
-		"and until then only a report that cites it commits it", monitorID, start,
-		time.Unix(hour+WidthHour, 0).UTC().Format(time.RFC3339))
+	if row != nil || start+WidthMinute <= committed {
+		return nil, fmt.Errorf("%s took no readings in the minute beginning %d, and its window is committed", monitorID, start)
+	}
+	return nil, &NotCommittedError{
+		What: fmt.Sprintf("the minute of %s beginning %d", monitorID, start),
+		At:   m.commitsBy(start),
+	}
 }
 
 // citingReport finds the newest report whose evidence holds a minute, or the
@@ -477,19 +534,17 @@ func (m *Monitor) ReadingEvidence(p *auth.Principal, id string) (*model.ReadingE
 		s := r.sample
 		out.Reading = &s
 		if r.late {
-			return fmt.Errorf("the reading %s was recorded after its hour was committed, so it is kept and not committed", id)
+			return fmt.Errorf("the reading %s was recorded after its window was committed, so it is kept and not committed", id)
 		}
-		hour := (s.StartedAt / WidthHour) * WidthHour
-		row, err := tx.QueryOne("SELECT reading_count, merkle_root FROM `reading_hours` WHERE monitor_id = " +
-			store.Lit(s.MonitorID) + " AND hour_start = " + store.Lit(hour))
+		row, err := m.windowRow(tx, s.MonitorID, s.StartedAt)
 		if err != nil {
 			return err
 		}
 		if row == nil {
-			return fmt.Errorf("the hour of the reading %s is committed once it closes, after %s; ask again then",
-				id, time.Unix(hour+WidthHour, 0).UTC().Format(time.RFC3339))
+			return &NotCommittedError{What: "the reading " + id, At: m.commitsBy(s.StartedAt)}
 		}
-		raws, err := readingsBetween(tx, hour, hour+WidthHour)
+		start, width := row.Int("window_start"), row.Int("width_seconds")
+		raws, err := readingsBetween(tx, start, start+width)
 		if err != nil {
 			return err
 		}
@@ -506,7 +561,7 @@ func (m *Monitor) ReadingEvidence(p *auth.Principal, id string) (*model.ReadingE
 		}
 		root := merkle.Root(leaves)
 		if index < 0 || int64(len(leaves)) != row.Int("reading_count") || hex.EncodeToString(root[:]) != row.Str("merkle_root") {
-			return fmt.Errorf("the readings held for the hour of %s no longer match its commitment", id)
+			return fmt.Errorf("the readings held for the window of %s no longer match its commitment", id)
 		}
 		path, err := merkle.Path(leaves, index)
 		if err != nil {
@@ -514,14 +569,14 @@ func (m *Monitor) ReadingEvidence(p *auth.Principal, id string) (*model.ReadingE
 		}
 		out.Leaf = base64.StdEncoding.EncodeToString(r.data)
 		out.Scheme = model.ReadingScheme
-		out.MonitorID, out.HourStart = s.MonitorID, hour
+		out.MonitorID, out.WindowStart, out.WindowWidth = s.MonitorID, start, width
 		out.Index, out.Count = uint64(index), uint64(len(leaves))
 		out.MerkleRoot = hex.EncodeToString(root[:])
 		for _, h := range path {
 			out.Path = append(out.Path, hex.EncodeToString(h[:]))
 		}
-		out.Hour, err = m.evidence(tx, "reading_hours", []any{s.MonitorID, hour},
-			fmt.Sprintf("the readings of %s over the hour beginning %d", s.MonitorID, hour))
+		out.Window, err = m.evidence(tx, "reading_windows", []any{s.MonitorID, start},
+			fmt.Sprintf("the readings of %s over the %ds window beginning %d", s.MonitorID, width, start))
 		return err
 	})
 	if err != nil {
@@ -597,3 +652,10 @@ func (m *Monitor) RootsBetween(p *auth.Principal, from, to uint64) ([]model.Root
 	})
 	return out, err
 }
+
+// WindowSeconds is the readings commitment window.
+func (m *Monitor) WindowSeconds() int64 { return m.windowWidth() }
+
+// CommitLagSeconds is how long after its window closes a figure is due to be
+// committed: the lag, and the scheduler's fold tick.
+func (m *Monitor) CommitLagSeconds() int64 { return m.commitsBy(0) - m.windowWidth() }

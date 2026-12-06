@@ -31,7 +31,11 @@ type harness struct {
 	owner   *auth.Principal
 }
 
-func newHarness(t *testing.T) *harness {
+func newHarness(t *testing.T) *harness { return newHarnessWindow(t, 0) }
+
+// newHarnessWindow is a harness whose readings are committed in windows of
+// the given width; zero is the default.
+func newHarnessWindow(t *testing.T, window time.Duration) *harness {
 	t.Helper()
 	dir := t.TempDir()
 
@@ -61,7 +65,8 @@ func newHarness(t *testing.T) *harness {
 	egress.Open()
 	h.mon = core.New(st, material, vault, egress, core.Options{
 		Name: "test", Vantage: "test", Tenant: "tenant", CommitmentSource: source,
-		Now: func() time.Time { return time.Unix(h.now, 0) },
+		Now:           func() time.Time { return time.Unix(h.now, 0) },
+		ReadingWindow: window,
 	})
 
 	h.owner = auth.System("tenant")

@@ -30,9 +30,9 @@ func rows(t *testing.T, row map[string]any) []map[string]any {
 	return []map[string]any{row, travelled}
 }
 
-func hourRow() map[string]any {
+func windowRow() map[string]any {
 	return map[string]any{
-		"monitor_id": "mon_a", "hour_start": int64(7200), "component_id": "cmp_a", "service_id": "svc_a",
+		"monitor_id": "mon_a", "window_start": int64(7740), "width_seconds": int64(300), "component_id": "cmp_a", "service_id": "svc_a",
 		"minutes": []byte(`[[7740,1,0,0,0,0,30,30,30,"up"],[7800,0,0,1,0,0,31,31,31,"down"]]`),
 	}
 }
@@ -47,7 +47,7 @@ func reportRow(t *testing.T) map[string]any {
 }
 
 func TestTheRowHoldsTheIntervalTheBundleNames(t *testing.T) {
-	for table, row := range map[string]map[string]any{"reading_hours": hourRow(), "reports": reportRow(t)} {
+	for table, row := range map[string]map[string]any{"reading_windows": windowRow(), "reports": reportRow(t)} {
 		for _, r := range rows(t, row) {
 			want := minute
 			b := &model.EvidenceBundle{Table: table, Present: true, Row: r, Bucket: &want}
@@ -67,13 +67,14 @@ func TestAnEditedIntervalIsRefused(t *testing.T) {
 		"verdict":     func(b *model.EvidenceBundle) { b.Bucket.Verdict = "up" },
 		"latency":     func(b *model.EvidenceBundle) { b.Bucket.LatencyMax++ },
 		"start":       func(b *model.EvidenceBundle) { b.Bucket.Start += 60 },
+		"window":      func(b *model.EvidenceBundle) { b.Bucket.Start += 600 },
 		"width":       func(b *model.EvidenceBundle) { b.Bucket.Width = 3600 },
 		"check":       func(b *model.EvidenceBundle) { b.Bucket.MonitorID = "mon_b" },
 		"present":     func(b *model.EvidenceBundle) { b.Present = false },
 		"row":         func(b *model.EvidenceBundle) { b.Row = nil },
 		"wrong table": func(b *model.EvidenceBundle) { b.Table = "incidents" },
 	}
-	for table, row := range map[string]map[string]any{"reading_hours": hourRow(), "reports": reportRow(t)} {
+	for table, row := range map[string]map[string]any{"reading_windows": windowRow(), "reports": reportRow(t)} {
 		for name, edit := range edits {
 			want := minute
 			b := &model.EvidenceBundle{Table: table, Present: true, Row: rows(t, row)[1], Bucket: &want}

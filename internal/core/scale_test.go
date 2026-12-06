@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	pebblebackend "github.com/Privasys/immutable-ledger/backend/pebble"
 
@@ -74,26 +75,37 @@ func (h *harness) tickMinute(verdict string, durationMs int, manual, inMaintenan
 }
 
 // One check on the default sixty second interval: how many ledger versions,
-// and how many bytes of storage writes, an hour of it costs.
+// and how many bytes of storage writes, an hour of it costs. A window is one
+// version, and the hour bucket goes in with the hour's last window, so the
+// default five minute window costs twelve versions an hour.
 func TestOneCheckCostsFewVersionsAnHour(t *testing.T) {
-	h := newHarness(t)
-	// Settle: the first readings create the states, and the first hours
-	// fold.
-	for range 180 {
-		h.tickMinute(model.VerdictUp, 40, false, false)
-	}
-	const hours = 6
-	v0, b0 := h.version(), h.walBytes()
-	for range hours * 60 {
-		h.tickMinute(model.VerdictUp, 40, false, false)
-	}
-	v1, b1 := h.version(), h.walBytes()
-	perHour := float64(v1-v0) / hours
-	bytesPerHour := float64(b1-b0) / hours
-	t.Logf("one 60 s check: %.1f ledger versions an hour, %.0f bytes written an hour (%.1f KiB), %.0f bytes a reading",
-		perHour, bytesPerHour, bytesPerHour/1024, bytesPerHour/60)
-	if os.Getenv("SCALE_BASELINE") == "" && perHour > 3 {
-		t.Fatalf("one check costs %.1f ledger versions an hour, want at most 3", perHour)
+	for _, c := range []struct {
+		window time.Duration
+		most   float64
+	}{
+		{5 * time.Minute, 13},
+		{time.Minute, 61},
+		{time.Hour, 2},
+	} {
+		h := newHarnessWindow(t, c.window)
+		// Settle: the first readings create the states, and the first
+		// windows and hours are committed.
+		for range 180 {
+			h.tickMinute(model.VerdictUp, 40, false, false)
+		}
+		const hours = 6
+		v0, b0 := h.version(), h.walBytes()
+		for range hours * 60 {
+			h.tickMinute(model.VerdictUp, 40, false, false)
+		}
+		v1, b1 := h.version(), h.walBytes()
+		perHour := float64(v1-v0) / hours
+		bytesPerHour := float64(b1-b0) / hours
+		t.Logf("one 60 s check, %v window: %.1f ledger versions an hour, %.0f bytes written an hour (%.1f KiB), %.0f bytes a reading",
+			c.window, perHour, bytesPerHour, bytesPerHour/1024, bytesPerHour/60)
+		if os.Getenv("SCALE_BASELINE") == "" && perHour > c.most {
+			t.Fatalf("one check with a %v window costs %.1f ledger versions an hour, want at most %.0f", c.window, perHour, c.most)
+		}
 	}
 }
 
@@ -282,4 +294,38 @@ func (h *harness) describe(start int64, events []string) string {
 		line("  gap %d-%d %ds", g.From, g.To, g.Seconds)
 	}
 	return b.String()
+}
+
+// The continuity segment between two scheduled checkpoints, six hours
+// apart, of one check on the default window: one root for each version
+// between them.
+func TestTheContinuityBetweenCheckpointsIsSmall(t *testing.T) {
+	h := newHarness(t)
+	for range 60 {
+		h.tickMinute(model.VerdictUp, 40, false, false)
+	}
+	first, err := h.mon.IssueCheckpoint(core.ReasonScheduled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 6 * 60 {
+		h.tickMinute(model.VerdictUp, 40, false, false)
+	}
+	second, err := h.mon.IssueCheckpoint(core.ReasonScheduled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, err := h.mon.Continuity(h.reader(), first.Checkpoint.Version, second.Checkpoint.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := 0
+	for _, s := range proof.Segments {
+		roots += len(s.Roots)
+	}
+	t.Logf("six hours between checkpoints: %d versions, a segment of %d roots, %d bytes kept",
+		second.Checkpoint.Version-first.Checkpoint.Version, roots, 8+32*roots)
+	if roots > 80 {
+		t.Fatalf("six hours of one check need %d roots of continuity, want about 72", roots)
+	}
 }

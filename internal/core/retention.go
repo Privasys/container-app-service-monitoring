@@ -77,11 +77,11 @@ func (m *Monitor) PruneSamples(p *auth.Principal, before int64) (*PruneResult, e
 // mark.
 func (m *Monitor) pruneReadings(p *auth.Principal, before int64, out *PruneResult) error {
 	return m.st.Do(func(tx *store.Tx) error {
-		committed, err := m.watermark(tx, "fold.hour")
+		committed, err := m.watermark(tx, "fold.window")
 		if err != nil {
 			return err
 		}
-		cut := min64((before/WidthHour)*WidthHour, committed)
+		cut := floorHour(min64(before, committed))
 		if cut <= 0 {
 			return nil
 		}

@@ -37,7 +37,7 @@ func travelled(t *testing.T, ev *model.ReadingEvidence) *model.ReadingEvidence {
 
 // A reading is proven through its hour, offline, and nothing about it can be
 // changed without the proof failing.
-func TestAReadingIsProvenThroughItsHour(t *testing.T) {
+func TestAReadingIsProvenThroughItsWindow(t *testing.T) {
 	h := newHarness(t)
 	start := h.now
 	for i := range 60 {
@@ -64,8 +64,8 @@ func TestAReadingIsProvenThroughItsHour(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ev.Count != 60 || ev.Hour == nil || ev.LedgerRow != nil {
-			t.Fatalf("the evidence of %s is not through its hour: %+v", r.ID, ev)
+		if ev.Count != 5 || ev.WindowWidth != 300 || ev.Window == nil || ev.LedgerRow != nil {
+			t.Fatalf("the evidence of %s is not through its window: %+v", r.ID, ev)
 		}
 		if err := checkpoint.VerifyReading(pub, travelled(t, ev)); err != nil {
 			t.Fatalf("the reading %s does not verify: %v", r.ID, err)
@@ -88,10 +88,11 @@ func TestAReadingIsProvenThroughItsHour(t *testing.T) {
 		"the count":    func(e *model.ReadingEvidence) { e.Count++ },
 		"the root":     func(e *model.ReadingEvidence) { e.MerkleRoot = strings.Repeat("1", 64) },
 		"the committed root": func(e *model.ReadingEvidence) {
-			e.Hour.Row["merkle_root"] = strings.Repeat("2", 64)
+			e.Window.Row["merkle_root"] = strings.Repeat("2", 64)
 			e.MerkleRoot = strings.Repeat("2", 64)
 		},
-		"the hour": func(e *model.ReadingEvidence) { e.HourStart += core.WidthHour },
+		"the window": func(e *model.ReadingEvidence) { e.WindowStart += 300 },
+		"the width":  func(e *model.ReadingEvidence) { e.WindowWidth = 600 },
 	}
 	for name, edit := range tampered {
 		e := travelled(t, ev)
@@ -101,19 +102,19 @@ func TestAReadingIsProvenThroughItsHour(t *testing.T) {
 		}
 	}
 
-	// The hour in progress is not committed yet, and the answer says so.
+	// The window in progress is not committed yet, and the answer says when.
 	current, err := h.mon.Samples(p, h.monitor.ID, start+core.WidthHour, 0, 1)
 	if err != nil || len(current) != 1 {
 		t.Fatalf("no reading in the open hour: %v", err)
 	}
-	if _, err := h.mon.ReadingEvidence(p, current[0].ID); err == nil || !strings.Contains(err.Error(), "once it closes") {
-		t.Fatalf("a reading of the open hour gave %v, want a refusal that says when", err)
+	if _, err := h.mon.ReadingEvidence(p, current[0].ID); err == nil || !strings.Contains(err.Error(), "not committed yet") {
+		t.Fatalf("a reading of the open window gave %v, want a refusal that says when", err)
 	}
 }
 
 // Readings older than the retention window go in whole hours, under a
 // signed mark, and what the arithmetic needs stays: the hours, and the
-// minutes of an hour that was not uniformly up.
+// minute of every committed window.
 func TestTheRawLogKeepsNinetyDaysInWholeHours(t *testing.T) {
 	h := newHarness(t)
 	start := h.now
@@ -172,9 +173,9 @@ func TestTheRawLogKeepsNinetyDaysInWholeHours(t *testing.T) {
 	if len(minutes) != 60 || down != 5 {
 		t.Fatalf("the hour that was down keeps %d minutes, %d down; want 60 and 5", len(minutes), down)
 	}
-	gone, err := h.mon.Buckets(h.service.ID, core.WidthMinute, start, start+core.WidthHour)
-	if err != nil || len(gone) != 0 {
-		t.Fatalf("an hour that was all up keeps %d minutes: %v", len(gone), err)
+	kept, err := h.mon.Buckets(h.service.ID, core.WidthMinute, start, start+core.WidthHour)
+	if err != nil || len(kept) != 60 {
+		t.Fatalf("an hour that was all up keeps %d minutes, want 60: %v", len(kept), err)
 	}
 
 	log, err := h.mon.Log(h.reader(), model.KindRetentionPrune, 5)
@@ -271,14 +272,14 @@ func TestOldReadingsStayVisibleAfterTheUpgrade(t *testing.T) {
 	// The reading shown, the check named and the kind of proof are all bound
 	// to the row.
 	hourProof, err := h.mon.ReadingEvidence(p, readings[0].ID)
-	if err != nil || hourProof.Hour == nil {
+	if err != nil || hourProof.Window == nil {
 		t.Fatalf("a later reading is not proven through its hour: %v", err)
 	}
 	for name, tamper := range map[string]func(*model.ReadingEvidence){
 		"an edited reading": func(e *model.ReadingEvidence) { e.Reading.DurationMs++ },
 		"another check":     func(e *model.ReadingEvidence) { e.MonitorID = "mon_another" },
 		"both proofs": func(e *model.ReadingEvidence) {
-			e.Leaf, e.Path, e.MerkleRoot, e.Hour = hourProof.Leaf, hourProof.Path, hourProof.MerkleRoot, hourProof.Hour
+			e.Leaf, e.Path, e.MerkleRoot, e.Window = hourProof.Leaf, hourProof.Path, hourProof.MerkleRoot, hourProof.Window
 		},
 	} {
 		e := travelled(t, old)
@@ -310,15 +311,17 @@ func TestOldReadingsStayVisibleAfterTheUpgrade(t *testing.T) {
 	if err != nil || bundle.Table != "buckets" || !bundle.Present {
 		t.Fatalf("an old minute is not proven as its row: %+v %v", bundle, err)
 	}
-	// Hour 2 is the report's last hour: it mixes old and new readings, was
-	// all up, and the report proves the minutes it cites there.
-	bundle, err = h.mon.BucketEvidence(p, h.monitor.ID, core.WidthMinute, start+160*60)
-	if err != nil || bundle.Table != "reports" || !bundle.Present || bundle.Bucket == nil {
-		t.Fatalf("a new minute a report cites is not proven by the report: %+v %v", bundle, err)
-	}
-	// Hour 3 was all up and no report cites it: the hour is its evidence.
-	if _, err := h.mon.BucketEvidence(p, h.monitor.ID, core.WidthMinute, start+200*60); err == nil ||
-		!strings.Contains(err.Error(), "uniformly up") {
-		t.Fatalf("a minute nothing holds gave %v, want an error naming the hour", err)
+	// A minute from before the log that was folded into a row is that row;
+	// the last ones v0.1.40 recorded but never folded are committed by the
+	// window they fall in, as is every minute after the log began.
+	for _, at := range []int64{start + 148*60, start + 160*60, start + 200*60} {
+		bundle, err = h.mon.BucketEvidence(p, h.monitor.ID, core.WidthMinute, at)
+		if err != nil || bundle.Table != "reading_windows" || !bundle.Present || bundle.Bucket == nil ||
+			bundle.Bucket.Start != at {
+			t.Fatalf("the minute at %d is not proven by its window: %+v %v", at, bundle, err)
+		}
+		if err := checkpoint.VerifyBundleBucket(travelledBundle(t, bundle)); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

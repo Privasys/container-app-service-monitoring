@@ -18,9 +18,9 @@ import (
 // A folded interval, proven by the row that holds it.
 //
 // Since v0.1.41 a minute is not a ledger row of its own. A minute a report
-// relies on is still committed, in one of two rows: the hour's commitment
-// (`reading_hours`), which keeps the minutes of an hour that was not
-// uniformly up, or the report's own row, which commits to the exact evidence
+// relies on is still committed, in one of two rows: its window's commitment
+// (`reading_windows`), which keeps every minute of the window once the
+// window is committed, or the report's own row, which commits to the exact evidence
 // the report's arithmetic used. The bundle proves that row, and names the
 // minute in its Bucket field; this check finds the minute in the row and
 // requires every field to be equal. The bundle's signature covers the field,
@@ -52,13 +52,15 @@ func VerifyBundleBucket(b *model.EvidenceBundle) error {
 	switch b.Table {
 	case "buckets":
 		held = []model.Bucket{bucketFromRow(b.Row)}
-	case "reading_hours":
+	case "reading_windows":
 		if want.Width != 60 {
-			return errors.New("interval: an hour's commitment holds minutes only")
+			return errors.New("interval: a window's commitment holds minutes only")
 		}
-		hour, ok := rowInt(b.Row["hour_start"])
-		if !ok || rowString(b.Row["monitor_id"]) != want.MonitorID || want.Start/3600*3600 != hour {
-			return errors.New("interval: the commitment is for another check or another hour")
+		start, ok := rowInt(b.Row["window_start"])
+		width, okw := rowInt(b.Row["width_seconds"])
+		if !ok || !okw || rowString(b.Row["monitor_id"]) != want.MonitorID ||
+			want.Start < start || want.Start >= start+width {
+			return errors.New("interval: the commitment is for another check or another window")
 		}
 		raw, err := rowBytes(b.Row["minutes"])
 		if err != nil {

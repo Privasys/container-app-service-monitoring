@@ -66,7 +66,7 @@ func New(mon *core.Monitor, log *slog.Logger) *Scheduler {
 	return &Scheduler{
 		mon: mon, engine: mon.Engine(), log: log,
 		Workers: 16, Tick: time.Second, ReloadInterval: 30 * time.Second,
-		RollupLag: 90 * time.Second, CheckpointInterval: 6 * time.Hour,
+		RollupLag: core.DefaultCommitLag, CheckpointInterval: 6 * time.Hour,
 		RetentionInterval: 6 * time.Hour,
 		lastRun:           map[string]int64{},
 	}
@@ -80,7 +80,8 @@ func (s *Scheduler) Run(ctx context.Context) {
 	defer ticker.Stop()
 	reload := time.NewTicker(s.ReloadInterval)
 	defer reload.Stop()
-	fold := time.NewTicker(30 * time.Second)
+	// A window is committed within this tick of its lag running out.
+	fold := time.NewTicker(15 * time.Second)
 	defer fold.Stop()
 	anchor := time.NewTicker(s.CheckpointInterval)
 	defer anchor.Stop()

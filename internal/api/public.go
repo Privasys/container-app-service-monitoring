@@ -5,6 +5,7 @@ package api
 
 import (
 	"encoding/xml"
+	"errors"
 	"net/http"
 	"time"
 
@@ -137,6 +138,13 @@ func (s *Server) publicUptime(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not read the readings", err.Error())
 		return
 	}
+	// What is committed: a figure in a window that ends by committed_until
+	// can be checked now; the open window is committed by commits_by.
+	committed, err := s.pmon(r).CommittedUntil()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not read the readings", err.Error())
+		return
+	}
 	root, version := "", uint64(0)
 	if lineage, err := s.pmon(r).Lineage(auth.System(s.pmon(r).Config().Tenant)); err == nil && lineage != nil {
 		root, version = lineage.Root, lineage.Version
@@ -144,6 +152,8 @@ func (s *Server) publicUptime(w http.ResponseWriter, r *http.Request) {
 	writePublicJSON(w, http.StatusOK, map[string]any{
 		"service": svc.Slug, "width": width, "from": from, "to": to,
 		"buckets": buckets, "root": root, "version": version,
+		"committed_until": committed,
+		"window_seconds":  s.pmon(r).WindowSeconds(), "commit_lag_seconds": s.pmon(r).CommitLagSeconds(),
 	})
 }
 
@@ -183,6 +193,15 @@ func (s *Server) publicBucketEvidence(w http.ResponseWriter, r *http.Request) {
 	p.Grant(auth.PermProofs, auth.PermCheckpoints)
 	bundle, err := s.pmon(r).BucketEvidence(p, monitorID, width, start)
 	if err != nil {
+		// A figure in a window not committed yet is not an error of the
+		// reader's: it says when the figure becomes checkable.
+		var pending *core.NotCommittedError
+		if errors.As(err, &pending) {
+			writePublicJSON(w, http.StatusConflict, map[string]any{
+				"error": "not committed yet", "detail": err.Error(), "committed_by": pending.At,
+			})
+			return
+		}
 		writeError(w, http.StatusNotFound, "no such interval", err.Error())
 		return
 	}

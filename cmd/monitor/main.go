@@ -140,6 +140,7 @@ func run(log *slog.Logger) error {
 		Name: cfg.Name, Vantage: cfg.Vantage, ImageDigest: cfg.ImageDigest,
 		DataDir:            cfg.DataDir,
 		CheckpointInterval: cfg.CheckpointInterval, CommitmentSource: source,
+		ReadingWindow: cfg.ReadingWindow, CommitLag: cfg.RollupLag,
 	})
 
 	manager := platform.NewManager(cfg.ManagerURL, cfg.ContainerName, cfg.ContainerToken)
@@ -207,6 +208,7 @@ func run(log *slog.Logger) error {
 		Base: core.Options{
 			Name: cfg.Name, Vantage: cfg.Vantage, ImageDigest: cfg.ImageDigest,
 			CheckpointInterval: cfg.CheckpointInterval, CommitmentSource: keys.SourceDerived,
+			ReadingWindow: cfg.ReadingWindow, CommitLag: cfg.RollupLag,
 		},
 		PackDir: cfg.PackDir, OpenEgress: openEgress,
 		Configure: func(t *tenancy.Tenant) {

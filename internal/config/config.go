@@ -12,6 +12,7 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -81,6 +82,10 @@ type Config struct {
 
 	// CheckpointInterval is how often a quiet monitor anchors its state.
 	CheckpointInterval time.Duration
+	// ReadingWindow is how much of the readings one ledger transaction
+	// commits: every window, per app, the aggregate and the Merkle root over
+	// the window's readings. It must divide an hour into whole minutes.
+	ReadingWindow time.Duration
 	// RollupLag is how far behind the present the folder works, so it
 	// only ever folds intervals that are closed.
 	RollupLag time.Duration
@@ -108,13 +113,18 @@ func Load() (*Config, error) {
 		Pack:               os.Getenv("MONITOR_PACK"),
 		PackDir:            env("MONITOR_PACK_DIR", ""),
 		CheckpointInterval: duration("MONITOR_CHECKPOINT_INTERVAL", 6*time.Hour),
-		RollupLag:          duration("MONITOR_ROLLUP_LAG", 90*time.Second),
+		ReadingWindow:      duration("MONITOR_READING_WINDOW", 5*time.Minute),
+		RollupLag:          duration("MONITOR_ROLLUP_LAG", 45*time.Second),
 	}
 	port, err := strconv.Atoi(os.Getenv("PORT"))
 	if err != nil || port <= 0 || port > 65535 {
 		return nil, errors.New("config: PORT must be set to the port the platform assigned")
 	}
 	c.Port = port
+
+	if err := ValidReadingWindow(c.ReadingWindow); err != nil {
+		return nil, err
+	}
 
 	if c.Vantage == "" {
 		c.Vantage = c.Name
@@ -177,4 +187,14 @@ func duration(key string, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	return d
+}
+
+// ValidReadingWindow checks a readings commitment window: whole minutes, at
+// least one, and dividing an hour, so windows tile every hour exactly and
+// the hour bucket closes with the last window of its hour.
+func ValidReadingWindow(d time.Duration) error {
+	if d < time.Minute || d%time.Minute != 0 || time.Hour%d != 0 {
+		return fmt.Errorf("config: MONITOR_READING_WINDOW is %v; it must be whole minutes, at least one, and divide an hour (1m, 2m, 3m, 4m, 5m, 6m, 10m, 12m, 15m, 20m, 30m or 1h)", d)
+	}
+	return nil
 }

@@ -45,6 +45,13 @@ type Options struct {
 	DataDir string
 	// CheckpointInterval is how often a quiet monitor anchors itself.
 	CheckpointInterval time.Duration
+	// ReadingWindow is how much of the readings one ledger transaction
+	// commits. It divides an hour into whole minutes; five minutes when
+	// unset.
+	ReadingWindow time.Duration
+	// CommitLag is how long after a window closes the scheduler commits it,
+	// so a page can say when a figure becomes checkable.
+	CommitLag time.Duration
 	// CommitmentSource records whether the ledger key was delivered or
 	// derived, for the health document.
 	CommitmentSource string
@@ -136,6 +143,8 @@ type PlatformClock struct {
 // Defaults for a configuration that did not say.
 const (
 	DefaultRawRetentionDays    = 90
+	DefaultReadingWindow       = 5 * time.Minute
+	DefaultCommitLag           = 45 * time.Second
 	DefaultMaintenanceLeadTime = int64(24 * 60 * 60)
 	DefaultCoverageFloorPPM    = int64(990_000)
 )
@@ -144,6 +153,12 @@ const (
 func New(st *store.Store, mat *keys.Material, vault *secrets.Vault, egress *journey.Allowlist, opts Options) *Monitor {
 	if opts.Now == nil {
 		opts.Now = time.Now
+	}
+	if opts.ReadingWindow < time.Minute || opts.ReadingWindow%time.Minute != 0 || time.Hour%opts.ReadingWindow != 0 {
+		opts.ReadingWindow = DefaultReadingWindow
+	}
+	if opts.CommitLag <= 0 {
+		opts.CommitLag = DefaultCommitLag
 	}
 	if opts.CheckpointInterval <= 0 {
 		opts.CheckpointInterval = 6 * time.Hour
@@ -216,7 +231,7 @@ var pkColumns = map[string][]string{
 	"alerts":              {"id"},
 	"alert_deliveries":    {"id"},
 	"reports":             {"id"},
-	"reading_hours":       {"monitor_id", "hour_start"},
+	"reading_windows":     {"monitor_id", "window_start"},
 	"runtime_events":      {"id"},
 	"states":              {"subject"},
 	"prune_marks":         {"txid", "idx"},
