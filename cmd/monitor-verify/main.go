@@ -192,6 +192,16 @@ func bundleChecks(b *model.EvidenceBundle, pub ed25519.PublicKey) []check {
 		checks = append(checks, pass("signature", "signed by key "+short(bundle.KeyID)))
 	}
 
+	if bundle.Bucket != nil {
+		if err := checkpoint.VerifyBundleBucket(&bundle); err != nil {
+			checks = append(checks, fault("interval", err.Error()))
+		} else {
+			checks = append(checks, pass("interval",
+				fmt.Sprintf("the %s row holds the %ds interval of %s beginning %d with these figures",
+					bundle.Table, bundle.Bucket.Width, bundle.Bucket.MonitorID, bundle.Bucket.Start)))
+		}
+	}
+
 	if bundle.Checkpoint == nil {
 		return append(checks, fault("anchor", "the bundle carries no checkpoint"))
 	}
@@ -486,6 +496,12 @@ func verifyReport(path string, pub ed25519.PublicKey) ([]check, error) {
 		}
 	}
 
+	// The proofs of the intervals inside the outages: each verifies, and
+	// each proves an interval the report's evidence holds.
+	if checks2 := intervalProofs(&report, pub); len(checks2) > 0 {
+		checks = append(checks, checks2...)
+	}
+
 	// The arithmetic, recomputed.
 	out, err := recompute(&report)
 	if err != nil {
@@ -533,7 +549,7 @@ func verifyReportRow(report *model.Report, pub ed25519.PublicKey) ([]check, map[
 	var row map[string]any
 	for i := range report.Evidence.Proofs {
 		bundle := report.Evidence.Proofs[i]
-		if bundle.Table != "reports" {
+		if bundle.Table != "reports" || bundle.Bucket != nil {
 			continue
 		}
 		if err := checkpoint.VerifyBundleProof(&bundle); err != nil {
@@ -675,4 +691,34 @@ func short(s string) string {
 
 func decodeBase64(s string) ([]byte, error) {
 	return base64.StdEncoding.DecodeString(s)
+}
+
+// intervalProofs checks the proofs a report attaches for the intervals
+// inside its outages.
+func intervalProofs(report *model.Report, pub ed25519.PublicKey) []check {
+	cited := map[model.Bucket]bool{}
+	for _, b := range report.Evidence.Buckets {
+		cited[b] = true
+	}
+	n := 0
+	for i := range report.Evidence.Proofs {
+		bundle := report.Evidence.Proofs[i]
+		if bundle.Table == "reports" && bundle.Bucket == nil {
+			continue
+		}
+		n++
+		interval := checkpoint.BucketOf(&bundle)
+		for _, c := range bundleChecks(&bundle, pub) {
+			if !c.ok {
+				return []check{fault("interval proofs", fmt.Sprintf("proof %d: %s: %s", i, c.name, c.detail))}
+			}
+		}
+		if interval == nil || !cited[*interval] {
+			return []check{fault("interval proofs", fmt.Sprintf("proof %d proves an interval the evidence does not hold", i))}
+		}
+	}
+	if n == 0 {
+		return nil
+	}
+	return []check{pass("interval proofs", fmt.Sprintf("%d intervals inside the outages are proven by the rows that hold them", n))}
 }

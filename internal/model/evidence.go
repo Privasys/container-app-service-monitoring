@@ -78,9 +78,16 @@ type EvidenceBundle struct {
 	Version    uint64            `json:"version"`
 	IssuedAt   int64             `json:"issued_at"`
 	Checkpoint *SignedCheckpoint `json:"checkpoint,omitempty"`
-	KeyID      string            `json:"key_id"`
-	Algorithm  string            `json:"alg"`
-	Signature  string            `json:"signature"`
+	// Bucket is the folded interval the bundle proves when it is held
+	// inside the row rather than being the row: a minute kept in its
+	// hour's commitment (`reading_hours`), or a minute a report cites and
+	// committed in its evidence (`reports`). A verifier finds it in the row
+	// and requires it to be equal there. Absent for a bundle whose row is
+	// the interval itself, which is every bundle before v0.1.41.
+	Bucket    *Bucket `json:"bucket,omitempty"`
+	KeyID     string  `json:"key_id"`
+	Algorithm string  `json:"alg"`
+	Signature string  `json:"signature"`
 }
 
 // Lineage is the audit artefact that needs no key at all: two anchors

@@ -651,29 +651,7 @@ func encodeMinutes(minutes []model.Bucket) []byte {
 }
 
 func decodeMinutes(raw []byte, monitorID, componentID, serviceID string) []model.Bucket {
-	var rows [][]json.RawMessage
-	if len(raw) == 0 || json.Unmarshal(raw, &rows) != nil {
-		return nil
-	}
-	out := make([]model.Bucket, 0, len(rows))
-	for _, r := range rows {
-		if len(r) != 10 {
-			continue
-		}
-		var n [9]int64
-		for i := range n {
-			_ = json.Unmarshal(r[i], &n[i])
-		}
-		var verdict string
-		_ = json.Unmarshal(r[9], &verdict)
-		out = append(out, model.Bucket{
-			MonitorID: monitorID, ComponentID: componentID, ServiceID: serviceID,
-			Start: n[0], Width: WidthMinute, Up: int(n[1]), Degraded: int(n[2]), Down: int(n[3]),
-			Errors: int(n[4]), InMaintenance: int(n[5]), LatencyP50: int(n[6]),
-			LatencyP95: int(n[7]), LatencyMax: int(n[8]), Verdict: verdict,
-		})
-	}
-	return out
+	return model.DecodeMinutes(raw, monitorID, componentID, serviceID)
 }
 
 // fold accumulates one interval.

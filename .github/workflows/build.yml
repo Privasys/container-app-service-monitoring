@@ -286,14 +286,30 @@ jobs:
           W=$(jq -r '.evidence.buckets[] | select(.width == 60) | .width' /tmp/report.json | head -1)
           S=$(jq -r '.evidence.buckets[] | select(.width == 60) | .start' /tmp/report.json | head -1)
           curl -fsS -H "$AUTH" "http://127.0.0.1:$PORT/api/v1/proofs/buckets/$MON/$W/$S" > /tmp/bundle.json
+          # The minute the report cites is proven present, by the row that
+          # holds it: its own row before v0.1.41, since then its hour's
+          # commitment or the report's own evidence.
+          jq -e '.present == true' /tmp/bundle.json > /dev/null
+          jq -e --argjson s "$S" '(.bucket == null and .row.bucket_start == $s) or .bucket.start == $s' \
+            /tmp/bundle.json > /dev/null
           docker cp /tmp/bundle.json monitor-smoke:/tmp/bundle.json
           docker exec monitor-smoke monitor-verify bundle /tmp/bundle.json --key /tmp/key.json
-          sed 's/"present":true/"present":false/' /tmp/bundle.json > /tmp/bundle-edited.json
-          docker cp /tmp/bundle-edited.json monitor-smoke:/tmp/bundle-edited.json
-          if docker exec monitor-smoke monitor-verify bundle /tmp/bundle-edited.json \
-               --key /tmp/key.json --quiet; then
-            echo "::error::An edited evidence bundle verified."; exit 1
-          fi
+          # Edits to what the bundle proves: the minute's figures, its start,
+          # and the present flag. Each one has to be refused.
+          jq -c . /tmp/bundle.json > /tmp/bundle-plain.json
+          jq -c 'if .bucket then .bucket.up += 1 else .row.up_count += 1 end' /tmp/bundle.json > /tmp/bundle-counts.json
+          jq -c 'if .bucket then .bucket.start += 60 else .row.bucket_start += 60 end' /tmp/bundle.json > /tmp/bundle-start.json
+          jq -c '.present = false' /tmp/bundle.json > /tmp/bundle-absent.json
+          for edited in counts start absent; do
+            if cmp -s /tmp/bundle-plain.json "/tmp/bundle-$edited.json"; then
+              echo "::error::The $edited edit changed nothing."; exit 1
+            fi
+            docker cp "/tmp/bundle-$edited.json" "monitor-smoke:/tmp/bundle-$edited.json"
+            if docker exec monitor-smoke monitor-verify bundle "/tmp/bundle-$edited.json" \
+                 --key /tmp/key.json --quiet; then
+              echo "::error::An evidence bundle with its $edited edited verified."; exit 1
+            fi
+          done
 
           echo "--- the checkpoint chain and the lineage fold ---"
           curl -fsS -H "$AUTH" "http://127.0.0.1:$PORT/api/v1/checkpoints?limit=100" > /tmp/chain.json

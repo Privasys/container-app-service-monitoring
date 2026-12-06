@@ -261,6 +261,12 @@ func (m *Monitor) Evidence(p *auth.Principal, table string, pk []any, statement 
 }
 
 func (m *Monitor) evidence(tx *store.Tx, table string, pk []any, statement string) (*model.EvidenceBundle, error) {
+	return m.evidenceOf(tx, table, pk, statement, nil)
+}
+
+// evidenceOf is evidence for a row that holds the interval named, which the
+// bundle carries and its signature covers.
+func (m *Monitor) evidenceOf(tx *store.Tx, table string, pk []any, statement string, interval *model.Bucket) (*model.EvidenceBundle, error) {
 	// Anchor first. Issuing a checkpoint moves no version, so after this
 	// the state the row is read at is exactly the state the checkpoint
 	// attests, and the bundle verifies end to end without asking the
@@ -296,6 +302,7 @@ func (m *Monitor) evidence(tx *store.Tx, table string, pk []any, statement strin
 		}
 	}
 	bundle.Checkpoint = anchor
+	bundle.Bucket = interval
 	if err := checkpoint.SignBundle(m.mat.Signer, m.mat.KeyID, bundle); err != nil {
 		return nil, err
 	}
@@ -316,36 +323,119 @@ func columnsOf(table string, n int) []string {
 // BucketEvidence proves one folded interval: the minute a dispute is
 // about.
 //
-// Minutes are ledger rows up to v0.1.40 only. A later minute is proven by its
-// hour: the hour's commitment row holds the root over its readings, and the
-// minutes themselves when the hour was not uniformly up. So a minute with no
-// row of its own is answered with the evidence of that commitment.
+// Up to v0.1.40 every minute and hour is a ledger row, proven as before.
+// Since then an hour is still a row, and a minute is proven by the row that
+// holds it, which the bundle names in its Bucket field:
+//
+//   - the hour's commitment (`reading_hours`), which keeps the minutes of an
+//     hour that was not uniformly up;
+//   - otherwise the newest report that cites the minute, whose row commits
+//     to the exact evidence its arithmetic used. This is what proves the
+//     minutes of an hour still open, and the boundary minutes of a uniformly
+//     up hour, both of which a report cites.
+//
+// A minute held by neither is not committed anywhere, and the answer is an
+// error that says what is, never an absence proof: an absence proof for an
+// interval a report relied on would read as a proof that the report rests
+// on nothing.
 func (m *Monitor) BucketEvidence(p *auth.Principal, monitorID string, width, start int64) (*model.EvidenceBundle, error) {
 	if !p.Can(auth.PermProofs) {
 		return nil, fmt.Errorf("%s may not fetch proofs", p.Acting)
 	}
 	var out *model.EvidenceBundle
 	err := m.st.Do(func(tx *store.Tx) error {
-		table, key := "buckets", []any{monitorID, width, start}
-		statement := fmt.Sprintf("the readings folded for %s over the %ds interval beginning %d", monitorID, width, start)
-		if width == WidthMinute {
-			n, err := tx.Count("SELECT COUNT(*) FROM `buckets` WHERE monitor_id = " + store.Lit(monitorID) +
-				" AND width_seconds = " + store.Lit(width) + " AND bucket_start = " + store.Lit(start))
-			if err != nil {
-				return err
-			}
-			if n == 0 {
-				hour := (start / WidthHour) * WidthHour
-				table, key = "reading_hours", []any{monitorID, hour}
-				statement = fmt.Sprintf("the readings of %s over the hour beginning %d, which hold the minute beginning %d",
-					monitorID, hour, start)
-			}
-		}
 		var err error
-		out, err = m.evidence(tx, table, key, statement)
+		out, err = m.bucketEvidence(tx, monitorID, width, start, "")
 		return err
 	})
 	return out, err
+}
+
+// bucketEvidence finds the committed row that holds an interval. A report
+// being issued names itself, so its own minutes are proven by its own row.
+func (m *Monitor) bucketEvidence(tx *store.Tx, monitorID string, width, start int64, reportID string) (*model.EvidenceBundle, error) {
+	n, err := tx.Count("SELECT COUNT(*) FROM `buckets` WHERE monitor_id = " + store.Lit(monitorID) +
+		" AND width_seconds = " + store.Lit(width) + " AND bucket_start = " + store.Lit(start))
+	if err != nil {
+		return nil, err
+	}
+	if n > 0 {
+		return m.evidence(tx, "buckets", []any{monitorID, width, start},
+			fmt.Sprintf("the readings folded for %s over the %ds interval beginning %d", monitorID, width, start))
+	}
+	if width != WidthMinute {
+		return nil, fmt.Errorf("no %ds interval of %s beginning %d is committed", width, monitorID, start)
+	}
+
+	hour := (start / WidthHour) * WidthHour
+	committed, err := tx.QueryOne("SELECT monitor_id, component_id, service_id, minutes FROM `reading_hours` WHERE monitor_id = " +
+		store.Lit(monitorID) + " AND hour_start = " + store.Lit(hour))
+	if err != nil {
+		return nil, err
+	}
+	if committed != nil {
+		for _, b := range decodeMinutes(committed.Bytes("minutes"), monitorID,
+			committed.Str("component_id"), committed.Str("service_id")) {
+			if b.Start == start {
+				return m.evidenceOf(tx, "reading_hours", []any{monitorID, hour},
+					fmt.Sprintf("the readings of %s over the hour beginning %d, which keep the minute beginning %d",
+						monitorID, hour, start), &b)
+			}
+		}
+	}
+
+	id, cited, err := citingReport(tx, monitorID, start, reportID)
+	if err != nil {
+		return nil, err
+	}
+	if cited != nil {
+		return m.evidenceOf(tx, "reports", []any{id},
+			fmt.Sprintf("the report %s, whose evidence cites the minute of %s beginning %d", id, monitorID, start), cited)
+	}
+
+	if committed != nil {
+		return nil, fmt.Errorf("the minute of %s beginning %d is not committed by itself: its hour was uniformly up, "+
+			"so the hour bucket (width %d) is its evidence, and each of its readings can be proven at /api/v1/proofs/readings/{id}",
+			monitorID, start, WidthHour)
+	}
+	return nil, fmt.Errorf("no minute of %s beginning %d is committed: its hour is committed once it closes, after %s, "+
+		"and until then only a report that cites it commits it", monitorID, start,
+		time.Unix(hour+WidthHour, 0).UTC().Format(time.RFC3339))
+}
+
+// citingReport finds the newest report whose evidence holds a minute, or the
+// named report.
+func citingReport(tx *store.Tx, monitorID string, start int64, reportID string) (string, *model.Bucket, error) {
+	where := ""
+	if reportID != "" {
+		where = "id = " + store.Lit(reportID)
+	} else {
+		mon, err := readMonitor(tx, monitorID)
+		if err != nil || mon == nil {
+			return "", nil, err
+		}
+		// A report reads whole hours, so it can cite a minute just outside its
+		// period, in the hour the period starts or ends in.
+		hour := (start / WidthHour) * WidthHour
+		where = "service_id = " + store.Lit(mon.ServiceID) + " AND period_from < " + store.Lit(hour+WidthHour) +
+			" AND period_to > " + store.Lit(hour)
+	}
+	rows, err := tx.Query("SELECT id, evidence FROM `reports` WHERE " + where + " ORDER BY generated_at DESC LIMIT 50")
+	if err != nil {
+		return "", nil, err
+	}
+	for _, row := range rows {
+		var held []model.Bucket
+		if err := json.Unmarshal(row.Bytes("evidence"), &held); err != nil {
+			continue
+		}
+		for _, b := range held {
+			if b.MonitorID == monitorID && b.Width == WidthMinute && b.Start == start {
+				return row.Str("id"), &b, nil
+			}
+		}
+	}
+	return "", nil, nil
 }
 
 // SampleEvidence proves one reading that is a ledger row: every reading

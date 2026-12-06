@@ -310,8 +310,15 @@ func TestOldReadingsStayVisibleAfterTheUpgrade(t *testing.T) {
 	if err != nil || bundle.Table != "buckets" || !bundle.Present {
 		t.Fatalf("an old minute is not proven as its row: %+v %v", bundle, err)
 	}
-	bundle, err = h.mon.BucketEvidence(p, h.monitor.ID, core.WidthMinute, start+200*60)
-	if err != nil || bundle.Table != "reading_hours" || !bundle.Present {
-		t.Fatalf("a new minute is not proven through its hour: %+v %v", bundle, err)
+	// Hour 2 is the report's last hour: it mixes old and new readings, was
+	// all up, and the report proves the minutes it cites there.
+	bundle, err = h.mon.BucketEvidence(p, h.monitor.ID, core.WidthMinute, start+160*60)
+	if err != nil || bundle.Table != "reports" || !bundle.Present || bundle.Bucket == nil {
+		t.Fatalf("a new minute a report cites is not proven by the report: %+v %v", bundle, err)
+	}
+	// Hour 3 was all up and no report cites it: the hour is its evidence.
+	if _, err := h.mon.BucketEvidence(p, h.monitor.ID, core.WidthMinute, start+200*60); err == nil ||
+		!strings.Contains(err.Error(), "uniformly up") {
+		t.Fatalf("a minute nothing holds gave %v, want an error naming the hour", err)
 	}
 }

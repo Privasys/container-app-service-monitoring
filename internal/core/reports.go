@@ -5,9 +5,7 @@ package core
 
 import (
 	"crypto/ed25519"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -16,6 +14,7 @@ import (
 	"github.com/Privasys/container-app-service-monitoring/internal/auth"
 	"github.com/Privasys/container-app-service-monitoring/internal/availability"
 	"github.com/Privasys/container-app-service-monitoring/internal/canon"
+	"github.com/Privasys/container-app-service-monitoring/internal/checkpoint"
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
 	"github.com/Privasys/container-app-service-monitoring/internal/store"
 )
@@ -348,13 +347,12 @@ func (m *Monitor) evidenceBuckets(tx *store.Tx, serviceID string, from, to int64
 
 // outageProofs attaches inclusion proofs for the folded intervals
 // inside declared outages, bounded so a long outage does not produce an
-// unusable document. A minute recorded before v0.1.41 is a row of its own;
-// a later one is proven by its hour's commitment, which holds the minutes
-// of an hour that was not uniformly up and the root over its readings.
+// unusable document. Each is proven by the row that holds it: its own row
+// before v0.1.41, and since then its hour's commitment, or this report's own
+// row, which commits to the evidence it cites.
 func (m *Monitor) outageProofs(tx *store.Tx, r *model.Report) ([]model.EvidenceBundle, error) {
 	const maxProofs = 120
 	var out []model.EvidenceBundle
-	provenHours := map[foldKey]bool{}
 	for _, o := range r.Outages {
 		for _, b := range r.Evidence.Buckets {
 			if b.ComponentID != o.ComponentID || b.Width != WidthMinute {
@@ -363,21 +361,7 @@ func (m *Monitor) outageProofs(tx *store.Tx, r *model.Report) ([]model.EvidenceB
 			if b.Start < o.From || b.Start >= o.To || b.Verdict != model.VerdictDown {
 				continue
 			}
-			table, key := "buckets", []any{b.MonitorID, b.Width, b.Start}
-			statement := fmt.Sprintf("the readings folded for %s over the minute beginning %d", b.MonitorID, b.Start)
-			if n, err := tx.Count("SELECT COUNT(*) FROM `buckets` WHERE monitor_id = " + store.Lit(b.MonitorID) +
-				" AND width_seconds = " + store.Lit(b.Width) + " AND bucket_start = " + store.Lit(b.Start)); err != nil {
-				return nil, err
-			} else if n == 0 {
-				hour := foldKey{monitor: b.MonitorID, start: (b.Start / WidthHour) * WidthHour}
-				if provenHours[hour] {
-					continue
-				}
-				provenHours[hour] = true
-				table, key = "reading_hours", []any{hour.monitor, hour.start}
-				statement = fmt.Sprintf("the readings of %s over the hour beginning %d, and its minutes", hour.monitor, hour.start)
-			}
-			bundle, err := m.evidence(tx, table, key, statement)
+			bundle, err := m.bucketEvidence(tx, b.MonitorID, b.Width, b.Start, r.ID)
 			if err != nil {
 				return nil, err
 			}
@@ -522,12 +506,7 @@ func reportCore(r *model.Report) model.Report {
 // hashBuckets is the commitment to the exact readings the arithmetic
 // used.
 func hashBuckets(buckets []model.Bucket) string {
-	body, err := canon.Marshal(buckets)
-	if err != nil {
-		return ""
-	}
-	sum := sha256.Sum256(append([]byte("privasys-monitor/report-evidence/v1"), body...))
-	return hex.EncodeToString(sum[:])
+	return checkpoint.EvidenceHash(buckets)
 }
 
 // SignReport signs a report in place. The signature covers the whole
