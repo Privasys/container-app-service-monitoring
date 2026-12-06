@@ -44,6 +44,7 @@ import (
 	"github.com/Privasys/container-app-service-monitoring/internal/clock/timesource"
 	"github.com/Privasys/container-app-service-monitoring/internal/config"
 	"github.com/Privasys/container-app-service-monitoring/internal/core"
+	"github.com/Privasys/container-app-service-monitoring/internal/fdcount"
 	"github.com/Privasys/container-app-service-monitoring/internal/fleet"
 	"github.com/Privasys/container-app-service-monitoring/internal/journey"
 	"github.com/Privasys/container-app-service-monitoring/internal/keys"
@@ -326,10 +327,16 @@ func run(log *slog.Logger) error {
 			})
 	}
 
+	go countDescriptors(ctx, log)
+
 	srv := &http.Server{
 		Addr:              net.JoinHostPort("", fmt.Sprint(cfg.Port)),
 		Handler:           server.Handler(),
 		ReadHeaderTimeout: 15 * time.Second,
+		// A client that keeps a connection open and sends nothing, or sends
+		// its request slowly, must not hold a descriptor for ever.
+		IdleTimeout: 2 * time.Minute,
+		ReadTimeout: time.Minute,
 	}
 	// stopped closes once everything that writes to the record has
 	// stopped. The record is closed (deferred above) only after it: the
@@ -807,4 +814,28 @@ func readManifest(log *slog.Logger) []byte {
 	}
 	log.Warn("no app manifest was found; the tool surface will not be advertised")
 	return nil
+}
+
+// countDescriptors logs the open descriptors every ten minutes, by kind
+// and by where each socket leads, so a leak shows hours before the process
+// runs out. Past 70% of the limit it is a warning.
+func countDescriptors(ctx context.Context, log *slog.Logger) {
+	tick := time.NewTicker(10 * time.Minute)
+	defer tick.Stop()
+	for {
+		c, err := fdcount.Take()
+		if err == nil {
+			level := slog.LevelInfo
+			if c.Limit > 0 && c.Total*10 >= c.Limit*7 {
+				level = slog.LevelWarn
+			}
+			log.Log(ctx, level, "open descriptors", "total", c.Total, "limit", c.Limit,
+				"sockets", c.Sockets, "files", c.Files, "other", c.Other, "top", c.Top(8))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
 }
