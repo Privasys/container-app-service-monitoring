@@ -238,7 +238,13 @@ func (h *Host) Remove(appID string) error {
 	if t != nil {
 		t.close()
 	}
-	// The record first: it is in the shared database, not the directory.
+	// The old per-app database goes first. Were it still there after the
+	// record below is removed, the next open would find no marker and copy
+	// it back in as the app's history.
+	if err := os.RemoveAll(filepath.Join(h.tenantDir(id), "record")); err != nil {
+		return fmt.Errorf("tenancy: remove the old record of %s: %w", id, err)
+	}
+	// Then the record: it is in the shared database, not the directory.
 	// If its removal fails the directory stays, so the app is still known
 	// here and the removal can be asked again.
 	if h.opts.Records != nil {
