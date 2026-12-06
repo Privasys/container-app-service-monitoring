@@ -395,6 +395,13 @@ func OpenStore(dir string) (*Store, error) {
 	if s.st.Prefs == nil {
 		s.st.Prefs = map[string]Preference{}
 	}
+	// A page that has sent no form yet is saved without its forms, so it
+	// comes back with none: give it an empty set to record into.
+	for _, p := range s.st.Pages {
+		if p.Forms == nil {
+			p.Forms = map[string]Sent{}
+		}
+	}
 	return s, nil
 }
 

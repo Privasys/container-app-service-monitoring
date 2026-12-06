@@ -447,3 +447,44 @@ func TestAFullRecordKeepsWhatPeopleDid(t *testing.T) {
 		t.Fatalf("kept %d entries: first %+v, second %+v, last %+v", len(p.History), p.History[0], p.History[1], p.History[len(p.History)-1])
 	}
 }
+
+// A page saved before any form went out comes back from disk without its
+// forms. Sending one after a restart must record it, not crash: the crash
+// came after the send, so every restart paged the same people again.
+func TestAPageReadBackWithNoFormsCanStillSend(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, Plan{Rotation: []string{"ada"}, PeriodDays: 7, StartAt: monday9.Unix(), AckMinutes: 5})
+	h.wallet.fail = map[string]bool{"ada": true, "bo": true, "lead": true}
+	h.d.Open(ctx, "inc1", "cmp", "App", "the connection was refused")
+	if len(h.wallet.forms) != 0 {
+		t.Fatalf("nobody has a push target, but forms went: %v", h.wallet.forms)
+	}
+	// Put it back where production had it: open, waiting on its first level.
+	h.d.Store.mu.Lock()
+	h.d.Store.st.Pages[0].State, h.d.Store.st.Pages[0].Level = PageOpen, LevelOnCall
+	if err := h.d.Store.saveLocked(); err != nil {
+		t.Fatal(err)
+	}
+	h.d.Store.mu.Unlock()
+
+	st, err := OpenStore(filepath.Dir(h.d.Store.path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SetPreference(Preference{Sub: "lead", Wallet: true, When: WhenAlways}, h.now); err != nil {
+		t.Fatal(err)
+	}
+	h.d.Store = st
+	h.wallet.fail = nil
+	h.d.sendLevel(ctx, st.st.Pages[0].ID)
+	sent := 0
+	for _, f := range h.wallet.forms {
+		sent += len(f)
+	}
+	if n := len(h.wallet.forms["lead"]); n != 1 {
+		t.Fatalf("lead should have one form: %d", n)
+	}
+	if forms := st.st.Pages[0].Forms; len(forms) != sent {
+		t.Fatalf("%d forms went, %d recorded", sent, len(forms))
+	}
+}

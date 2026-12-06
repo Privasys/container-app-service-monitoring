@@ -314,6 +314,9 @@ func (d *Dispatcher) deliver(ctx context.Context, p *Page, m Member, pref Prefer
 			if err == nil {
 				sum := sha256.Sum256([]byte(form))
 				d.record(p.ID, func(pg *Page) {
+					if pg.Forms == nil {
+						pg.Forms = map[string]Sent{}
+					}
 					pg.Forms[formID] = Sent{Sub: m.Sub, Level: level, Digest: hex.EncodeToString(sum[:])}
 				})
 				d.note(p.ID, "wallet_sent", m.Sub, "")
