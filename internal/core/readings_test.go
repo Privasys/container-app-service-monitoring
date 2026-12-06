@@ -265,8 +265,27 @@ func TestOldReadingsStayVisibleAfterTheUpgrade(t *testing.T) {
 		}
 	}
 	old, err := h.mon.ReadingEvidence(p, readings[239].ID)
-	if err != nil || old.LedgerRow == nil {
+	if err != nil || old.LedgerRow == nil || old.MonitorID != h.monitor.ID {
 		t.Fatalf("a reading from before the upgrade is not proven as its row: %v", err)
+	}
+	// The reading shown, the check named and the kind of proof are all bound
+	// to the row.
+	hourProof, err := h.mon.ReadingEvidence(p, readings[0].ID)
+	if err != nil || hourProof.Hour == nil {
+		t.Fatalf("a later reading is not proven through its hour: %v", err)
+	}
+	for name, tamper := range map[string]func(*model.ReadingEvidence){
+		"an edited reading": func(e *model.ReadingEvidence) { e.Reading.DurationMs++ },
+		"another check":     func(e *model.ReadingEvidence) { e.MonitorID = "mon_another" },
+		"both proofs": func(e *model.ReadingEvidence) {
+			e.Leaf, e.Path, e.MerkleRoot, e.Hour = hourProof.Leaf, hourProof.Path, hourProof.MerkleRoot, hourProof.Hour
+		},
+	} {
+		e := travelled(t, old)
+		tamper(e)
+		if err := checkpoint.VerifyReading(h.mon.PublicKey(), e); err == nil {
+			t.Fatalf("%s with a genuine row verifies", name)
+		}
 	}
 
 	page, err := h.mon.Status(h.service.ID, h.now)

@@ -380,6 +380,7 @@ func (m *Monitor) ReadingEvidence(p *auth.Principal, id string) (*model.ReadingE
 			}
 			s := sampleFromRow(row)
 			out.Reading = &s
+			out.MonitorID = s.MonitorID
 			out.LedgerRow, err = m.evidence(tx, "samples", []any{id}, "the reading "+id)
 			return err
 		}

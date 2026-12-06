@@ -213,11 +213,14 @@ func verifyReading(path string, pub ed25519.PublicKey) ([]check, error) {
 		return nil, err
 	}
 	if ev.LedgerRow != nil {
-		if ev.LedgerRow.Table != "samples" || fmt.Sprint(ev.LedgerRow.Row["id"]) != ev.ReadingID {
-			return []check{fault("reading", "the row is not the reading claimed")}, nil
+		if err := checkpoint.VerifyReadingRow(&ev); err != nil {
+			return []check{fault("reading", err.Error())}, nil
 		}
-		return append([]check{pass("reading", ev.ReadingID+" is a ledger row of its own")},
-			bundleChecks(ev.LedgerRow, pub)...), nil
+		detail := ev.ReadingID + " of " + ev.MonitorID + " is a ledger row of its own"
+		if ev.Reading != nil {
+			detail += ", and the reading shown is exactly that row"
+		}
+		return append([]check{pass("reading", detail)}, bundleChecks(ev.LedgerRow, pub)...), nil
 	}
 
 	var checks []check

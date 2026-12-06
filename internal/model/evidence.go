@@ -3,6 +3,8 @@
 
 package model
 
+import "encoding/json"
+
 // Checkpoint is the monitor's external anchor: a signed statement that
 // at this version the authenticated state had this root and this
 // lineage head.
@@ -134,3 +136,36 @@ type ReadingEvidence struct {
 // tree over SHA-256 whose leaves are the canonical JSON of each reading, in
 // the order the readings were taken (then by id).
 const ReadingScheme = "rfc9162-sha256/canonical-json/v1"
+
+// RowReader reads the typed columns of one row. The store's rows satisfy it
+// as read from SQL; a verifier implements it over a row that has travelled
+// in an evidence bundle.
+type RowReader interface {
+	Str(col string) string
+	Int(col string) int64
+	Uint(col string) uint64
+	Bool(col string) bool
+	Bytes(col string) []byte
+}
+
+// SampleFromRow derives the reading a `samples` row holds. It is the one
+// derivation: the monitor uses it to show a reading recorded up to v0.1.40,
+// and a verifier uses it to check that the reading shown is the row proven.
+func SampleFromRow(row RowReader) Sample {
+	s := Sample{
+		ID: row.Str("id"), MonitorID: row.Str("monitor_id"),
+		MonitorVersion: row.Uint("monitor_version"), ComponentID: row.Str("component_id"),
+		ServiceID: row.Str("service_id"), Vantage: row.Str("vantage"),
+		StartedAt: row.Int("started_at"), DurationMs: int(row.Int("duration_ms")),
+		Verdict: row.Str("verdict"), FailedStep: row.Str("failed_step"),
+		ErrorClass: row.Str("error_class"), Detail: row.Str("detail"),
+		Manual: row.Bool("manual"), InMaintenance: row.Bool("in_maintenance"),
+	}
+	if raw := row.Bytes("steps"); len(raw) > 0 {
+		_ = json.Unmarshal(raw, &s.Steps)
+	}
+	if raw := row.Bytes("captures"); len(raw) > 0 {
+		_ = json.Unmarshal(raw, &s.Captures)
+	}
+	return s
+}

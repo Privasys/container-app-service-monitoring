@@ -440,24 +440,9 @@ func incidentsBetween(tx *store.Tx, serviceID string, from, to int64) ([]model.I
 	return out, nil
 }
 
-func sampleFromRow(row store.Row) model.Sample {
-	s := model.Sample{
-		ID: row.Str("id"), MonitorID: row.Str("monitor_id"),
-		MonitorVersion: row.Uint("monitor_version"), ComponentID: row.Str("component_id"),
-		ServiceID: row.Str("service_id"), Vantage: row.Str("vantage"),
-		StartedAt: row.Int("started_at"), DurationMs: int(row.Int("duration_ms")),
-		Verdict: row.Str("verdict"), FailedStep: row.Str("failed_step"),
-		ErrorClass: row.Str("error_class"), Detail: row.Str("detail"),
-		Manual: row.Bool("manual"), InMaintenance: row.Bool("in_maintenance"),
-	}
-	if raw := row.Bytes("steps"); len(raw) > 0 {
-		_ = jsonUnmarshal(raw, &s.Steps)
-	}
-	if raw := row.Bytes("captures"); len(raw) > 0 {
-		_ = jsonUnmarshal(raw, &s.Captures)
-	}
-	return s
-}
+// sampleFromRow derives a reading recorded up to v0.1.40 from its row, the
+// same way a verifier does (model.SampleFromRow).
+func sampleFromRow(row store.Row) model.Sample { return model.SampleFromRow(row) }
 
 // Component reads one component.
 func (m *Monitor) Component(id string) (*model.Component, error) {

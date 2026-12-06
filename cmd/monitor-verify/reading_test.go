@@ -102,6 +102,7 @@ func TestTheVerifierChecksAReadingOffline(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	minChecks := 5
 	failures := func() []string {
 		checks, err := verifyReading(file, mon.PublicKey())
 		if err != nil {
@@ -113,7 +114,7 @@ func TestTheVerifierChecksAReadingOffline(t *testing.T) {
 				out = append(out, c.name+": "+c.detail)
 			}
 		}
-		if len(checks) < 5 {
+		if len(checks) < minChecks {
 			out = append(out, "too few checks ran")
 		}
 		return out
@@ -123,9 +124,66 @@ func TestTheVerifierChecksAReadingOffline(t *testing.T) {
 	if f := failures(); len(f) != 0 {
 		t.Fatalf("genuine evidence fails: %v", f)
 	}
+	hourProof := *ev
 	ev.Reading.Verdict = model.VerdictDown
 	write(ev)
 	if f := failures(); len(f) == 0 || !strings.Contains(strings.Join(f, " "), "reading path") {
 		t.Fatalf("an edited reading is not caught: %v", f)
+	}
+
+	// A reading recorded up to v0.1.40 is a `samples` row, written here the
+	// way v0.1.40 wrote it.
+	steps, _ := json.Marshal([]model.StepResult{{Name: "call", Kind: model.StepHTTP, DurationMs: 41, OK: false, Status: 503}})
+	legacyID := "smp_0123456789abcdef"
+	if err := st.Do(func(tx *store.Tx) error {
+		return tx.Exec(store.Insert("samples", map[string]any{
+			"id": legacyID, "monitor_id": check.ID, "monitor_version": check.Version,
+			"component_id": component.ID, "service_id": svc.ID, "vantage": "test",
+			"started_at": now - 7200, "duration_ms": 41, "verdict": model.VerdictDown,
+			"failed_step": "call", "error_class": "http", "detail": "503 from the API",
+			"steps": steps, "captures": []byte("null"), "manual": false, "in_maintenance": false, "pruned": false,
+		}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := mon.ReadingEvidence(p, legacyID)
+	if err != nil || legacy.LedgerRow == nil || legacy.Reading == nil {
+		t.Fatalf("the old reading is not proven as its row: %v", err)
+	}
+	fresh := func() *model.ReadingEvidence {
+		raw, _ := json.Marshal(legacy)
+		var out model.ReadingEvidence
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		return &out
+	}
+	// A row is proven in four checks: the reading, then its bundle's three.
+	minChecks = 4
+	write(fresh())
+	if f := failures(); len(f) != 0 {
+		t.Fatalf("a genuine old reading fails: %v", f)
+	}
+	for name, tamper := range map[string]func(*model.ReadingEvidence){
+		"an edited reading with a genuine row": func(e *model.ReadingEvidence) { e.Reading.Verdict = model.VerdictUp },
+		"an edited step with a genuine row":    func(e *model.ReadingEvidence) { e.Reading.Steps[0].Status = 200 },
+		"a reading of another check": func(e *model.ReadingEvidence) {
+			e.MonitorID = "mon_another"
+			e.Reading.MonitorID = "mon_another"
+		},
+		"no check named": func(e *model.ReadingEvidence) { e.MonitorID = "" },
+		"both kinds of proof in one file": func(e *model.ReadingEvidence) {
+			e.Leaf, e.Scheme, e.HourStart = hourProof.Leaf, hourProof.Scheme, hourProof.HourStart
+			e.Index, e.Count, e.Path = hourProof.Index, hourProof.Count, hourProof.Path
+			e.MerkleRoot, e.Hour = hourProof.MerkleRoot, hourProof.Hour
+		},
+		"a row with an hour bundle beside it": func(e *model.ReadingEvidence) { e.Hour = hourProof.Hour },
+	} {
+		e := fresh()
+		tamper(e)
+		write(e)
+		if f := failures(); len(f) == 0 || !strings.Contains(strings.Join(f, " "), "reading: ") {
+			t.Fatalf("%s is not caught: %v", name, f)
+		}
 	}
 }
