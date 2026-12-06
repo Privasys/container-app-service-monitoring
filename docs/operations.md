@@ -176,6 +176,19 @@ measurement, so `container_storage=true` is required: without it the
 signing key changes on every deploy and no previously issued evidence
 verifies against the new one.
 
+What is on the volume:
+
+| Path | What |
+| --- | --- |
+| `keys/` | the sealed key material |
+| `secrets/` | the instance's credential vault |
+| `records/` | the one database every record lives in, the instance's and each app's, each in a space of its own |
+| `tenants/<app-id>/` | an app's credential vault, desk and on-call state |
+| `accounts/` | each account's rota and desk defaults |
+| `mail/` | the mail credential |
+
+Up to v0.1.40 each record had a database of its own, at `record/ledger` and `tenants/<app-id>/record/ledger`. The first start of a later version moves each of them into `records/` when the record is first opened, the instance's before anything else and the apps' as the host starts. For each record it copies every key in batches of at most 4 MiB, checks that the copy holds the same keys and values and opens at the same root and version, writes a marker in the database, and only then renames the old directory to `ledger.migrated-<time>`. The old directory is never deleted by the monitor: remove it by hand once the new version has run well. A copy interrupted by a stop is wiped and done again on the next start. A marker with the old directory still in place (a stop between the marker and the rename) is checked again and then renamed; if the old database no longer matches what was moved, that record refuses to open, the log says why, and neither copy is changed. Moving a 30 MiB record took about half a second on a development machine, so eight such records add a few seconds to that first start, before the server listens.
+
 Readings are pruned on the retention window by a signed transaction;
 reclaiming the storage behind them is a separate, deliberate step that
 refuses to run for a version no checkpoint covers.
