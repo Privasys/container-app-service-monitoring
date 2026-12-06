@@ -51,6 +51,56 @@ test('a reader can check a figure in their own browser', async ({ page }) => {
 
   const proof = panel.locator('.check', { hasText: 'Merkle proof' });
   await expect(proof).toHaveClass(/pass/);
+  // The figure proven is in the row the proof is about, and is the one the
+  // page drew: the check monitor-verify calls "interval".
+  const interval = panel.locator('.check', { hasText: 'Interval' });
+  await expect(interval).toHaveClass(/pass/);
+});
+
+// The figure itself edited in flight: the proof and its row are untouched,
+// so only the interval check and the signature can notice, and both must.
+test('an edited figure is refused in the page', async ({ page }) => {
+  await page.route('**/api/v1/public/evidence/bucket**', async (route) => {
+    const response = await route.fetch();
+    const bundle = await response.json();
+    if (bundle.bucket) bundle.bucket.up += 1;
+    else bundle.row.up_count += 1;
+    await route.fulfill({ json: bundle });
+  });
+
+  await page.goto('/status');
+  await clickTodaysBar(page);
+
+  const panel = page.locator('.component').first().locator('.verify');
+  const interval = panel.locator('.check', { hasText: 'Interval' });
+  await expect(interval).toHaveClass(/fail/);
+  const signature = panel.locator('.check', { hasText: 'Monitor signature' });
+  await expect(signature).not.toHaveClass(/pass/);
+});
+
+// A figure in the window still open is not committed, and the page says
+// when it will be instead of offering a check that cannot succeed.
+test('a figure not committed yet says when it will be checkable', async ({ page }) => {
+  await page.route('**/api/v1/public/uptime/**', async (route) => {
+    const response = await route.fetch();
+    const uptime = await response.json();
+    uptime.committed_until = 0;
+    if (uptime.width === 3600) uptime.buckets = [];
+    await route.fulfill({ json: uptime });
+  });
+  let asked = false;
+  await page.route('**/api/v1/public/evidence/bucket**', async (route) => {
+    asked = true;
+    await route.continue();
+  });
+
+  await page.goto('/status');
+  await clickTodaysBar(page);
+
+  const panel = page.locator('.component').first().locator('.verify');
+  await expect(panel).toContainText('not committed yet');
+  await expect(panel).toContainText('checkable from');
+  expect(asked).toBe(false);
 });
 
 // The same page, with one byte changed between the monitor and the

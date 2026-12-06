@@ -223,9 +223,13 @@ function renderComponents() {
 
 // verifyDay fetches the proof behind one bar and checks it here.
 //
-// A bar is drawn from folded readings; the ledger holds those readings
-// as rows, and any row can be returned with an inclusion proof. So a
-// reader who does not believe the bar can ask for the arithmetic.
+// A bar is drawn from folded readings. Hours are ledger rows; a minute is
+// held by the commitment of its window (five minutes by default), which
+// the monitor writes shortly after the window closes. Any committed figure
+// can be returned with its proof, so a reader who does not believe the bar
+// can ask for the arithmetic. A figure in the window still open is not
+// committed yet, and the page says when it will be rather than offering a
+// check that cannot succeed.
 async function verifyDay(component, day, host) {
   let panel = host.querySelector('.verify');
   if (!panel) {
@@ -238,14 +242,15 @@ async function verifyDay(component, day, host) {
   try {
     const from = day.start;
     const to = day.start + 86400;
-    // Hours where the day is closed, minutes where it is not: the hour
-    // in progress has not been folded to an hour yet, and the bar for
-    // today is drawn from its minutes.
+    // Hours where the day has them, minutes where it does not yet: the
+    // hour in progress has no hour bucket, and the bar for today is drawn
+    // from its minutes.
     let buckets = [];
+    let uptime = null;
     for (const width of ['3600', '60']) {
       const params = new URLSearchParams({ from, to, width });
       if (slug) params.set('service', slug);
-      const uptime = await api(`${publicBase}/uptime/${encodeURIComponent(page.slug)}?${params}`);
+      uptime = await api(`${publicBase}/uptime/${encodeURIComponent(page.slug)}?${params}`);
       buckets = (uptime.buckets || []).filter((b) => b.component_id === component.id);
       if (buckets.length > 0) break;
     }
@@ -260,10 +265,28 @@ async function verifyDay(component, day, host) {
     const recomputed = observed.length === 0 ? -1
       : Math.round(((observed.length - down.length) / observed.length) * 1000000);
 
-    const target = buckets[0];
-    const bundle = await api(`${publicBase}/evidence/bucket?monitor=${encodeURIComponent(target.monitor_id)}` +
-      `&width=${target.width}&start=${target.start}`);
-    const checks = await window.MonitorVerify.verifyBundle(bundle, publicKey);
+    // Only a committed figure is offered for checking.
+    const committedUntil = uptime.committed_until || 0;
+    const committed = buckets.filter((b) => b.width === 3600 || b.start + b.width <= committedUntil);
+    if (committed.length === 0) {
+      const at = checkableAt(buckets[0], uptime);
+      panel.textContent = `${day.date}: ${observed.length} folded intervals so far, all in the window still open, ` +
+        `so they are not committed yet. They are checkable from ${formatClock(at)}.`;
+      return;
+    }
+
+    const target = committed[0];
+    const response = await fetch(`${publicBase}/evidence/bucket?monitor=${encodeURIComponent(target.monitor_id)}` +
+      `&width=${target.width}&start=${target.start}`, { headers: { accept: 'application/json' } });
+    if (response.status === 409) {
+      const pending = await response.json();
+      panel.textContent = `${day.date}: this figure is not committed yet. It is checkable from ` +
+        `${formatClock(pending.committed_by)}.`;
+      return;
+    }
+    if (!response.ok) throw new Error(`the evidence answered ${response.status}`);
+    const bundle = await response.json();
+    const checks = await window.MonitorVerify.verifyBundle(bundle, publicKey, target);
 
     panel.innerHTML = '';
     const intro = document.createElement('p');
@@ -284,6 +307,18 @@ async function verifyDay(component, day, host) {
   } catch (err) {
     panel.textContent = `The proof could not be checked: ${err.message}`;
   }
+}
+
+// checkableAt is when a figure's window is due to be committed: the end of
+// its window, then the commit lag.
+function checkableAt(bucket, uptime) {
+  const width = uptime.window_seconds || 300;
+  const lag = uptime.commit_lag_seconds || 60;
+  return (Math.floor(bucket.start / width) + 1) * width + lag;
+}
+
+function formatClock(unix) {
+  return new Date(unix * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
 function renderAttestation() {

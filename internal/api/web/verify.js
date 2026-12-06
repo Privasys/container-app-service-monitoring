@@ -157,9 +157,84 @@ async function verifySignature(publicKeyB64, signatureB64, document) {
   return { ok, unavailable: false, why: ok ? '' : 'the signature does not match the bundle' };
 }
 
+// The fields of a folded interval, as the monitor encodes one.
+const intervalFields = ['monitor_id', 'component_id', 'service_id', 'start', 'width', 'up', 'degraded',
+  'down', 'errors', 'in_maintenance', 'latency_p50', 'latency_p95', 'latency_max', 'verdict'];
+
+function sameInterval(a, b) {
+  return intervalFields.every((k) => a[k] === b[k]);
+}
+
+function intervalOfRow(row) {
+  return {
+    monitor_id: row.monitor_id, component_id: row.component_id, service_id: row.service_id,
+    start: row.bucket_start, width: row.width_seconds, up: row.up_count, degraded: row.degraded_count,
+    down: row.down_count, errors: row.error_count, in_maintenance: row.maint_count,
+    latency_p50: row.latency_p50, latency_p95: row.latency_p95, latency_max: row.latency_max,
+    verdict: row.verdict,
+  };
+}
+
+const textDecoder = new TextDecoder();
+
+function jsonOfBlob(b64) {
+  return JSON.parse(textDecoder.decode(base64ToBytes(b64 || '')) || 'null');
+}
+
+// verifyInterval is the check monitor-verify calls "interval". Since
+// v0.1.41 a minute is not a row of its own: the bundle proves the row that
+// holds it (its window's commitment, or a report that cites it) and names
+// the minute in its bucket field. The minute has to be in that row with
+// every figure equal. A bundle whose row is the interval names none, and
+// the row itself is the interval. Either way, the interval proven has to
+// be the figure the page drew.
+async function verifyInterval(bundle, figure) {
+  const row = bundle.row;
+  if (!bundle.present || !row) {
+    return { ok: false, why: 'the row that should hold the interval is not present' };
+  }
+  let claimed = bundle.bucket || null;
+  let held = [];
+  if (bundle.table === 'buckets') {
+    held = [intervalOfRow(row)];
+    claimed = claimed || held[0];
+  } else if (bundle.table === 'reading_windows') {
+    if (!claimed || claimed.width !== 60 || row.monitor_id !== claimed.monitor_id ||
+        claimed.start < row.window_start || claimed.start >= row.window_start + row.width_seconds) {
+      return { ok: false, why: 'the window commitment is for another check or another window' };
+    }
+    held = (jsonOfBlob(row.minutes) || []).map((m) => ({
+      monitor_id: row.monitor_id, component_id: row.component_id, service_id: row.service_id,
+      start: m[0], width: 60, up: m[1], degraded: m[2], down: m[3], errors: m[4], in_maintenance: m[5],
+      latency_p50: m[6], latency_p95: m[7], latency_max: m[8], verdict: m[9],
+    }));
+  } else if (bundle.table === 'reports') {
+    held = jsonOfBlob(row.evidence) || [];
+    const sum = await sha256(concat(encoder.encode('privasys-monitor/report-evidence/v1'),
+      encoder.encode(canonical(held))));
+    if (bytesToHex(sum) !== row.evidence_hash) {
+      return { ok: false, why: "the report's evidence does not hash to what the report committed to" };
+    }
+  } else {
+    return { ok: false, why: `a ${bundle.table} row does not hold folded intervals` };
+  }
+  if (!claimed) return { ok: false, why: 'the bundle names no interval' };
+  const found = held.find((h) => h.monitor_id === claimed.monitor_id && h.width === claimed.width &&
+    h.start === claimed.start);
+  if (!found) return { ok: false, why: `the row does not hold the ${claimed.width}s interval beginning ${claimed.start}` };
+  if (!sameInterval(found, claimed)) {
+    return { ok: false, why: `the row holds the ${claimed.width}s interval beginning ${claimed.start} with different figures` };
+  }
+  if (figure && !sameInterval(claimed, figure)) {
+    return { ok: false, why: 'the interval proven is not the figure the page drew' };
+  }
+  return { ok: true, why: `the ${bundle.table} row holds the ${claimed.width}s interval beginning ${claimed.start}` +
+    (figure ? ', and it is the figure the page drew' : '') };
+}
+
 // verifyBundle runs the whole chain and returns one result per check,
 // so a partial failure says which part failed.
-async function verifyBundle(bundle, publicKeyB64) {
+async function verifyBundle(bundle, publicKeyB64, figure) {
   const checks = [];
 
   try {
@@ -186,6 +261,13 @@ async function verifyBundle(bundle, publicKeyB64) {
     why: sig.ok ? `signed by key ${bundle.key_id.slice(0, 16)}…` : sig.why,
   });
 
+  try {
+    const interval = await verifyInterval(bundle, figure);
+    checks.push({ name: 'Interval', state: interval.ok ? 'pass' : 'fail', why: interval.why });
+  } catch (err) {
+    checks.push({ name: 'Interval', state: 'fail', why: err.message });
+  }
+
   const anchor = bundle.checkpoint;
   if (!anchor) {
     checks.push({ name: 'Checkpoint anchor', state: 'unknown',
@@ -208,4 +290,4 @@ async function verifyBundle(bundle, publicKeyB64) {
   return checks;
 }
 
-window.MonitorVerify = { verifyBundle, verifyProof, canonical, bytesToHex };
+window.MonitorVerify = { verifyBundle, verifyInterval, verifyProof, canonical, bytesToHex };

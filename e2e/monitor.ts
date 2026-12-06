@@ -74,6 +74,9 @@ export async function start(): Promise<Harness> {
       MONITOR_SELF_CONFIGURE: '1',
       MONITOR_PACK: 'example-saas',
       MONITOR_ROLLUP_LAG: '5s',
+      // A window a minute long, so a figure is committed, and checkable on
+      // the page, within about a minute and a half of being read.
+      MONITOR_READING_WINDOW: '60s',
     },
     stdio: 'ignore',
   }));
@@ -112,29 +115,35 @@ export async function api(path: string, body?: unknown): Promise<any> {
   return text ? JSON.parse(text) : {};
 }
 
-// waitForReadings blocks until the monitor has taken readings AND folded
-// them into intervals.
+// waitForReadings blocks until the monitor has taken readings AND committed
+// them: folded into minutes and held by a committed window.
 //
-// The folded interval is what the page draws and what a proof is about,
-// so waiting only for readings would race the folder and leave the bar
-// for today drawn as unknown.
+// A committed figure is what the page offers to check and what a proof is
+// about, so waiting only for readings would race the commit and leave the
+// bar for today with nothing checkable yet.
 export async function waitForReadings(minimum = 2, seconds = 180) {
   const services = await api('/api/v1/services');
-  const serviceID = services.services[0].id;
+  const service = services.services[0];
   // The status page's tests open the first component's bar, so that is the
-  // one whose readings have to be folded: another component's are not enough.
-  const { components } = await api(`/api/v1/services/${serviceID}/components`);
+  // one whose readings have to be committed: another component's are not
+  // enough.
+  const { components } = await api(`/api/v1/services/${service.id}/components`);
   const firstComponent = components[0].id;
   for (let i = 0; i < seconds; i++) {
     const { samples } = await api('/api/v1/samples?limit=20');
     if ((samples || []).length >= minimum) {
-      const { buckets } = await api(
-        `/api/v1/buckets?service_id=${serviceID}&width=60&from=0&to=9999999999`);
-      if ((buckets || []).some((b: { component_id: string }) => b.component_id === firstComponent)) return samples;
+      const response = await fetch(
+        `${BASE_URL}/api/v1/public/uptime/${encodeURIComponent(service.slug)}?width=60&from=1&to=${Math.floor(Date.now() / 1000) + 3600}`);
+      if (response.ok) {
+        const uptime = await response.json();
+        const committed = (uptime.buckets || []).some((b: { component_id: string; start: number; width: number }) =>
+          b.component_id === firstComponent && b.start + b.width <= uptime.committed_until);
+        if (committed) return samples;
+      }
     }
     await new Promise((r) => setTimeout(r, 1000));
   }
-  throw new Error('the monitor took no readings, or never folded them');
+  throw new Error('the monitor took no readings, or never committed them');
 }
 
 export async function breakTarget(seconds: number) {
