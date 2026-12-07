@@ -21,14 +21,14 @@ What makes it the monitor's key is not where it came from. Its SHA-256 is publis
 
 ```bash
 # The monitor's attested certificate, read in an RA-TLS handshake of your own:
-monitor-verify bundle bundle.json --key key.json --attest status.privasys.org   --attestation-server https://as.example --attestation-token "$AS_TOKEN"
+monitor-verify bundle bundle.json --key key.json --attest monitoring.apps.privasys.org --app-id "$MONITOR_APP" --control-plane https://api.developer.privasys.org --attestation-server https://as.example --attestation-token "$AS_TOKEN"
 # The anchor the control plane holds for the monitor:
 monitor-verify bundle bundle.json --key key.json --anchor "https://api.developer.privasys.org/api/v1/monitor/$MONITOR_APP/anchor"
 # A fingerprint you obtained yourself:
 monitor-verify bundle bundle.json --key key.json --key-sha256 "$FINGERPRINT"
 ```
 
-Without one of those it refuses to run; `--unconfirmed-key` runs the other checks and reports the key itself as not confirmed. The status page does the same in the reader's browser: it asks the control plane of its own host for the monitor app's attestation (`/api/v1/apps/{app}/attest`, in which the control plane reads the certificate itself) and for the anchor, and checks no signature with a key neither confirms.
+Without one of those it refuses to run; `--unconfirmed-key` runs the other checks and reports the key itself as not confirmed. Any app can put any value in its own part of its certificate, so a fingerprint there means nothing alone: `--attest` also requires the certificate to carry the monitor's app id (OID `1.3.6.1.4.1.65230.4.1`) and its build (OID `1.3.6.1.4.1.65230.4.2`, given with `--image-digest` or read from the control plane's resolve with `--control-plane`), which the runtime sets and a container cannot, and it refuses to run, with "quote not verified", without an attestation server to verify the quote. `--anchor` is https only. The status page does the same in the reader's browser, and the monitor does not tell it which app to check: the page takes the app from its own hostname (`<name>.apps.privasys.org`), asks that control plane's resolve which app serves it, and requires the hostname resolved to be the page's own. It then reads that app's certificate as the control plane attested it (`/api/v1/apps/{app}/attest`), and requires its app id, its current build and the key's fingerprint. An anchor that names another key is a failure. It checks no signature with a key it could not confirm, and says why.
 
 ## One row: `bundle`
 
@@ -62,7 +62,7 @@ The bits are never thinned as the rows age: a merge concatenates them, so a roun
 
 A round is committed once it has ended and the commit lag has passed (`MONITOR_ROLLUP_LAG`, 45 seconds by default), on the committer's next tick, every 15 seconds. A figure in a round not committed yet is answered with when it will be, never with an absence proof: the authenticated endpoint with an error naming the time, the public one with HTTP 409 and `committed_by`. The public uptime document carries `committed_until` (the end of the last committed round), `window_seconds` (300) and `commit_lag_seconds`, so the status page only offers checks for committed figures.
 
-A stretch of a converted period carries `source`: the monitor's computation from an earlier version's data, not readings this version committed. The old record's final checkpoint is kept in `predecessors` (the old root and version, signed when it was converted, naming the last checkpoint the old record signed), so evidence you hold from the old record, and the conversion itself, can be checked against it. The status page says so for that period.
+A stretch of a converted period carries `source`: the monitor's computation from an earlier version's data, not readings this version committed. The old record's last signed checkpoint is kept in `predecessors` exactly as it was signed, after the monitor checked it verifies and that the old ledger's history extends it, with the old root and version and a checkpoint made at the conversion, labelled so, over what the old record wrote after it. Evidence you hold from the old record, and the conversion itself, can be checked against them. The status page says so for that period.
 
 A report keeps the stretches its arithmetic used in its own row, so they stay provable after the trace has aged past them. A report issued with `include_proofs` attaches the bundles of the stretches inside its outages, and `monitor-verify report` checks each one and that it proves a stretch the report's evidence holds.
 
@@ -169,7 +169,7 @@ document verifies.
 
 ## What a checkpoint says
 
-A checkpoint signs the version, the root and the history head of the ledger, which bind its whole state: since v0.2.0 the instance's and every app's rows at once. Its short summary says nothing about any app: the number of the last transaction across the ledger, the last round committed, the vantage, and where the commitment key came from. Older checkpoints, which counted an app's monitors, incidents and reports, still verify.
+A checkpoint signs the version, the root and the history head of the ledger, which bind its whole state: since v0.2.0 the instance's and every app's rows at once. Evidence carries the latest checkpoint when it covers the state read or is less than a round old, and only otherwise makes the monitor sign one, so asking for evidence signs at most one checkpoint a round. A bundle read at a later version than its checkpoint says so, and you compare it with a checkpoint you hold. The public evidence endpoint proves the checks of public services only. Its short summary says nothing about any app: the number of the last transaction across the ledger, the last round committed, the vantage, and where the commitment key came from. Older checkpoints, which counted an app's monitors, incidents and reports, still verify.
 
 A checkpoint is issued every six hours and when the monitor stops. Each is published to the control plane's anchor (see [architecture](architecture.md#the-anchor)), so that a monitor restored from an older copy of its storage refuses to run rather than sign a second history.
 

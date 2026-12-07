@@ -236,6 +236,8 @@ host than the step targets, or the step's host is not on the outbound
 allowlist. The detail says which. These cost coverage and are never
 charged to the watched service.
 
+**A check fails with class `policy`: "an app's attested check checks that app only", or "goes to the app's own address".** An attested step names another app, or a host other than the one the control plane gives the app. An app's attested checks check that app, at its own address, only.
+
 **The zero-config check fails with class `attestation`.** The app's attested certificate did not verify, or does not carry the build the control plane names for it (`GET /api/v1/apps/{id}/resolve`). The detail gives both values. The monitor reads the build again before it counts a mismatch, so a redeploy in progress is not a failure; a build nobody deployed is. A check that says the control plane named no build is the monitor's own error, and costs coverage only.
 
 **The monitor does not start, with `REFUSING TO RUN`.** Its ledger is behind the latest checkpoint it published to the control plane, or holds another checkpoint at that version: it was started on an older copy of its storage. Find out why before anything else; carrying on would sign a second history for versions the anchor already holds one for. The monitor app's leads are paged when this happens.
