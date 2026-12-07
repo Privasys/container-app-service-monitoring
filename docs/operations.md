@@ -230,24 +230,11 @@ host than the step targets, or the step's host is not on the outbound
 allowlist. The detail says which. These cost coverage and are never
 charged to the watched service.
 
-**The zero-config check fails with class `attestation`.** The app's
-attested certificate did not verify, or does not carry the build the
-control plane names for it (`GET /api/v1/apps/{id}/resolve`). The detail
-gives both values. The monitor reads the build again before it counts a
-mismatch, so a redeploy in progress is not a failure; a build nobody
-deployed is. A check that says the control plane named no build is the
-monitor's own error, and costs coverage only.
+**The zero-config check fails with class `attestation`.** The app's attested certificate did not verify, or does not carry the build the control plane names for it (`GET /api/v1/apps/{id}/resolve`). The detail gives both values. The monitor reads the build again before it counts a mismatch, so a redeploy in progress is not a failure; a build nobody deployed is. A check that says the control plane named no build is the monitor's own error, and costs coverage only.
 
-**The monitor does not start, with `REFUSING TO RUN`.** Its ledger is
-behind the latest checkpoint it published to the control plane, or holds
-another checkpoint at that version: it was started on an older copy of
-its storage. Find out why before anything else; carrying on would sign a
-second history for versions the anchor already holds one for. The
-monitor app's leads are paged when this happens.
+**The monitor does not start, with `REFUSING TO RUN`.** Its ledger is behind the latest checkpoint it published to the control plane, or holds another checkpoint at that version: it was started on an older copy of its storage. Find out why before anything else; carrying on would sign a second history for versions the anchor already holds one for. The monitor app's leads are paged when this happens.
 
-**The monitor does not start: not enough free space to convert.** See
-[Upgrading to v0.2.0](#upgrading-to-v020): grow the volume and start
-again; the records already converted stay converted.
+**The monitor does not start: not enough free space to convert.** See [Upgrading to v0.2.0](#upgrading-to-v020): grow the volume and start again; the records already converted stay converted.
 
 **A journey fails at an assertion.** The reading names the step and the
 assertion, and the capture shows what the service actually returned,

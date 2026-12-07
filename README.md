@@ -59,29 +59,11 @@ are redacted from captures by the writer that produces them, and a
 reading whose output still contains a credential is discarded rather
 than stored.
 
-**A record neither side can rewrite.** Every change is a transaction
-with a git-style commit envelope: author, acting role, timestamp, a
-required message. The envelope and the effects are hashed together, so a
-change and the reason for it are one object. The ledger maintains a hash
-chain over its own root sequence, so the live root commits to the entire
-history behind it, and an auditor can fold the published roots between
-two signed anchors with no key at all. Every checkpoint is anchored at
-the control plane, and a monitor started on an older copy of its storage
-refuses to run.
+**A record neither side can rewrite.** Every change is a transaction with a git-style commit envelope: author, acting role, timestamp, a required message. The envelope and the effects are hashed together, so a change and the reason for it are one object. The ledger maintains a hash chain over its own root sequence, so the live root commits to the entire history behind it, and an auditor can fold the published roots between two signed anchors with no key at all. Every checkpoint is anchored at the control plane, and a monitor started on an older copy of its storage refuses to run.
 
-**A trace of every five minutes, for a year.** The monitor runs in
-rounds of five minutes, and once a round is over one ledger commit
-records it for every app and check at once: a bit that the check ran, a
-bit that the service answered, and why a check that did not run did
-not. The rows age from hours to days without losing a bit, so
-availability is exact to the five minutes over the whole year, at about
-260 KB per check.
+**A trace of every five minutes, for a year.** The monitor runs in rounds of five minutes, and once a round is over one ledger commit records it for every app and check at once: a bit that the check ran, a bit that the service answered, and why a check that did not run did not. The rows age from hours to days without losing a bit, so availability is exact to the five minutes over the whole year, at about 260 KB per check.
 
-**An app's build, checked in the moment.** The check every platform app
-gets without configuring anything is made in an attested session: the
-monitor verifies the app's hardware quote and the build the platform
-says it runs before it asks whether the app is up. A wrong build is a
-failed check.
+**An app's build, checked in the moment.** The check every platform app gets without configuring anything is made in an attested session: the monitor verifies the app's hardware quote and the build the platform says it runs before it asks whether the app is up. A wrong build is a failed check.
 
 **Reports that recompute.** `monitor-verify report` reads a report and
 its bundled readings, recomputes agreed service time, downtime,
@@ -179,10 +161,7 @@ curl -H "$AUTH" -X POST https://…/api/v1/reports \
 monitor-verify report report.json --key key.json --attest monitor.example   --attestation-server https://as.example --attestation-token "$AS_TOKEN"
 ```
 
-The key is used only once it is confirmed: by the monitor's attested
-certificate (`--attest`), by the anchor at the control plane
-(`--anchor`), or by a fingerprint you obtained yourself
-(`--key-sha256`). Fetched over plain HTTP, it is just bytes.
+The key is used only once it is confirmed: by the monitor's attested certificate (`--attest`), by the anchor at the control plane (`--anchor`), or by a fingerprint you obtained yourself (`--key-sha256`). Fetched over plain HTTP, it is just bytes.
 
 ```
 ok    key: the key is the one the monitor's attested certificate names
@@ -219,16 +198,9 @@ per-container leaf:
 | `1.3.6.1.4.1.65230.5.4.1` | SHA-256 of the report signing public key |
 | `1.3.6.1.4.1.65230.5.4.2` | the live ledger root |
 
-The ledger root is the root of the one ledger that holds the instance
-and every app it watches, so a handshake pins the state of all of them
-at once.
+The ledger root is the root of the one ledger that holds the instance and every app it watches, so a handshake pins the state of all of them at once.
 
-The signing key extension is the load-bearing one. A report, a
-checkpoint and an alert are all signed with that key, so binding it to
-the measurement means a verifier who checked the certificate knows which
-build holds the key behind the evidence. The status page and
-`monitor-verify` take the key's fingerprint from this certificate, or
-from the anchor, never from a plain HTTP fetch.
+The signing key extension is the load-bearing one. A report, a checkpoint and an alert are all signed with that key, so binding it to the measurement means a verifier who checked the certificate knows which build holds the key behind the evidence. The status page and `monitor-verify` take the key's fingerprint from this certificate, or from the anchor, never from a plain HTTP fetch.
 
 ## Alert callbacks
 
@@ -312,14 +284,8 @@ itself is the thing this one exists to replace.
   not be checked. The visual checks are arithmetic over pixels; a model
   belongs on the other side of that line, explaining a difference to a
   person.
-- **History converted from v0.1.40 is the monitor's computation.** At
-  the upgrade to v0.2.0 the old records were converted into the trace,
-  not copied; the converted period says so on the status page, and the
-  old record's final checkpoint is kept so the conversion can be checked
-  against the old ledger.
-- **A merged row's latency figures are derived.** The bits and counts
-  are exact at every age; the median and 95th percentile of a merged
-  row come from its sources' own, weighted by attempts.
+- **History converted from v0.1.40 is the monitor's computation.** At the upgrade to v0.2.0 the old records were converted into the trace, not copied; the converted period says so on the status page, and the old record's final checkpoint is kept so the conversion can be checked against the old ledger.
+- **A merged row's latency figures are derived.** The bits and counts are exact at every age; the median and 95th percentile of a merged row come from its sources' own, weighted by attempts.
 - Not FIPS-certified, and not independently audited.
 
 ## Repository layout

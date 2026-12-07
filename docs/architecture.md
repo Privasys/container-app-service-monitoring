@@ -27,16 +27,7 @@ signed transaction.
 
 ## Boot order, and why it is that order
 
-The sealed volume is opened first, because the signing key and the
-credentials live there and nothing can be attested without them. The
-ledger is opened next, and the records of an earlier version, if any,
-are converted into it before anything else reads it. The configuration a
-previous boot wrote is restored from it. Then the process lifts the
-platform's configure gate for itself and republishes its attested
-extensions. It reads back the latest checkpoint it anchored at the
-control plane and refuses to run if its ledger is behind it or forked
-from it. Only then does it write the boot down, including the gap since
-the last one, and start the rounds.
+The sealed volume is opened first, because the signing key and the credentials live there and nothing can be attested without them. The ledger is opened next, and the records of an earlier version, if any, are converted into it before anything else reads it. The configuration a previous boot wrote is restored from it. Then the process lifts the platform's configure gate for itself and republishes its attested extensions. It reads back the latest checkpoint it anchored at the control plane and refuses to run if its ledger is behind it or forked from it. Only then does it write the boot down, including the gap since the last one, and start the rounds.
 
 That last step is not bookkeeping. Coverage is reported beside
 availability precisely so a monitor that was not running cannot certify
