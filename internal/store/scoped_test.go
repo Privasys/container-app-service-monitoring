@@ -61,3 +61,44 @@ func TestAScopedViewRefusesAStatementThatDoesNotNameItsApp(t *testing.T) {
 		t.Fatalf("closing a view closed the ledger: %v", err)
 	}
 }
+
+func TestTheGuardReadsTheStatementNotItsText(t *testing.T) {
+	app := "app-a"
+	ok := []string{
+		"SELECT * FROM `registry` WHERE `app` = 'app-a'",
+		"SELECT * FROM `registry` WHERE `app` = 'app-a' AND k = 'x OR 1=1' ORDER BY k LIMIT 3",
+		"DELETE FROM `registry` WHERE `app` = 'app-a' AND k = 'x'",
+		"UPDATE `registry` SET `v` = X'00' WHERE `app` = 'app-a' AND k = 'x'",
+		Insert("registry", map[string]any{"app": app, "k": "x", "v": []byte("1"), "updated_at": int64(0)}),
+		"BEGIN", "COMMIT", "SHOW TABLES",
+	}
+	for _, s := range ok {
+		if why := scopedStatement(s, app); why != "" {
+			t.Errorf("refused %q: %s", s, why)
+		}
+	}
+	refused := []string{
+		"SELECT * FROM `registry` WHERE `app` = 'app-a' OR 1 = 1",
+		"SELECT * FROM `registry` WHERE k = 'x' AND `app` = 'app-a'",
+		"SELECT * FROM `registry` WHERE `app` = 'app-a' UNION SELECT * FROM `registry`",
+		"SELECT * FROM `registry` WHERE `app` = 'app-a' AND k IN (SELECT k FROM `registry`)",
+		"SELECT * FROM `registry` r JOIN `services` s WHERE `app` = 'app-a'",
+		"SELECT * FROM `registry` WHERE NOT `app` = 'app-a'",
+		"SELECT * FROM `registry` WHERE `app` = 'app-a'; DELETE FROM `registry`",
+		"SELECT * FROM `registry` WHERE `app` = 'app-b'",
+		"SELECT * FROM `registry` WHERE k = '`app` = ''app-a'''",
+		Insert("registry", map[string]any{"app": "app-b", "k": "app-a", "v": []byte("1"), "updated_at": int64(0)}),
+		"INSERT INTO `registry` (`app`, `k`) VALUES ('app-a', 'x'), ('app-b', 'y')",
+		"DROP TABLE `registry`",
+	}
+	for _, s := range refused {
+		if why := scopedStatement(s, app); why == "" {
+			t.Errorf("ran %q", s)
+		}
+	}
+	// The instance's own app is the empty one: an empty value elsewhere is
+	// not its app.
+	if why := scopedStatement(Insert("registry", map[string]any{"app": "app-b", "k": "", "v": []byte{}, "updated_at": int64(0)}), ""); why == "" {
+		t.Error("an insert of another app's row passed as the instance's because some other value was empty")
+	}
+}

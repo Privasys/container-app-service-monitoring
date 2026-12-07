@@ -262,26 +262,13 @@ func (t *Tx) Unscoped() *Tx { return &Tx{h: t.h, ctx: t.ctx} }
 // run a statement that does not name its app.
 var ErrUnscopedStatement = errors.New("store: the statement does not name its app")
 
-// guard refuses a statement of a scoped transaction that does not name its
-// app. It is a tripwire, not a parser: a query that forgot its app fails
-// loudly instead of reading every app's rows.
+// guard refuses a statement of a scoped transaction that does not keep to
+// its app's rows (see guard.go).
 func (t *Tx) guard(stmt string) error {
 	if !t.scoped {
 		return nil
 	}
-	head := strings.ToUpper(strings.TrimSpace(stmt))
-	for _, free := range []string{"BEGIN", "COMMIT", "ROLLBACK", "SHOW "} {
-		if strings.HasPrefix(head, free) {
-			return nil
-		}
-	}
-	if strings.Contains(stmt, t.Mine()) {
-		return nil
-	}
-	if strings.HasPrefix(head, "INSERT") && strings.Contains(stmt, "`app`") && strings.Contains(stmt, Lit(t.app)) {
-		return nil
-	}
-	return fmt.Errorf("%w %q (%s)", ErrUnscopedStatement, t.app, truncate(stmt, 160))
+	return t.guardStatement(stmt)
 }
 
 // Ledger exposes the authenticated core for proofs, history and

@@ -318,14 +318,17 @@ func maintenanceBetween(tx *store.Tx, serviceID string, from, to int64) ([]model
 
 func incidentsBetween(tx *store.Tx, serviceID string, from, to int64) ([]model.Incident, error) {
 	rows, err := tx.Query("SELECT * FROM `incidents` WHERE " + tx.Mine() + " AND service_id = " + store.Lit(serviceID) +
-		" AND opened_at < " + store.Lit(to) +
-		" AND (resolved_at = 0 OR resolved_at > " + store.Lit(from) + ")" +
-		" ORDER BY opened_at")
+		" AND opened_at < " + store.Lit(to) + " ORDER BY opened_at")
 	if err != nil {
 		return nil, err
 	}
 	out := make([]model.Incident, 0, len(rows))
 	for _, row := range rows {
+		// Still open, or resolved after the period began. (A scoped view
+		// runs no OR, so the condition is applied here.)
+		if r := row.Int("resolved_at"); r != 0 && r <= from {
+			continue
+		}
 		inc := incidentFromRow(row)
 		inc.Updates, err = incidentUpdates(tx, inc.ID)
 		if err != nil {

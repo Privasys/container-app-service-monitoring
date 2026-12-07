@@ -391,6 +391,8 @@ func (m *Monitor) applyOne(tx *store.Tx, txid string, op model.WriteOp) error {
 	for k, v := range op.Values {
 		values[k] = substitute(v, txid)
 	}
+	// The app is the key's, never a value a write set sets.
+	delete(values, "app")
 	exists, err := tx.Count("SELECT COUNT(*) FROM " + store.Ident(op.Table) + " WHERE " + where)
 	if err != nil {
 		return err
