@@ -183,6 +183,14 @@ func New(st *store.Store, mat *keys.Material, vault *secrets.Vault, egress *jour
 // is built; configuring the instance for a tenant name does not change it.
 func (m *Monitor) App() string { return m.st.App() }
 
+// tenantName is the tenant the monitor is configured for, which Configure
+// may change while other work reads it.
+func (m *Monitor) tenantName() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.opts.Tenant
+}
+
 // SetHooks installs the notification hooks.
 func (m *Monitor) SetHooks(h Hooks) { m.hooks = h }
 
@@ -196,7 +204,11 @@ func (m *Monitor) Engine() *journey.Engine { return m.engine }
 func (m *Monitor) Vault() *secrets.Vault { return m.vault }
 
 // Options returns the instance options.
-func (m *Monitor) Options() Options { return m.opts }
+func (m *Monitor) Options() Options {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.opts
+}
 
 // PublicKey is the verification key for checkpoints, bundles and
 // reports.
@@ -258,7 +270,7 @@ var pkColumns = map[string][]string{
 // transaction so the whole action is a single ledger commit.
 func (m *Monitor) commit(tx *store.Tx, env model.Envelope, ops []model.WriteOp) (*model.Transaction, error) {
 	if env.Tenant == "" {
-		env.Tenant = m.opts.Tenant
+		env.Tenant = m.tenantName()
 	}
 	if env.Tenant == "" {
 		// The instance's own rows: the tenant it was configured for, or the

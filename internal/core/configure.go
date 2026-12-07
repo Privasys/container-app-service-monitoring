@@ -88,7 +88,7 @@ type ConfigureResult struct {
 func (m *Monitor) Configure(p *auth.Principal, req ConfigureRequest, packDir string) (*ConfigureResult, error) {
 	tenant := strings.TrimSpace(req.Tenant)
 	if tenant == "" {
-		tenant = m.opts.Tenant
+		tenant = m.tenantName()
 	}
 	if tenant == "" {
 		return nil, fmt.Errorf("configure: a tenant is required")

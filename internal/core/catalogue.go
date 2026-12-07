@@ -69,7 +69,7 @@ func (m *Monitor) UpsertService(p *auth.Principal, s model.Service, message stri
 		s.CoverageFloorPPM = DefaultCoverageFloorPPM
 	}
 	now := m.Now()
-	s.Tenant = m.opts.Tenant
+	s.Tenant = m.tenantName()
 	s.UpdatedAt = now
 	if s.Slug == "" {
 		s.Slug = Slug(s.Name)

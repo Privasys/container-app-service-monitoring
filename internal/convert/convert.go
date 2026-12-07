@@ -68,6 +68,7 @@ import (
 	"github.com/Privasys/container-app-service-monitoring/internal/keys"
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
 	"github.com/Privasys/container-app-service-monitoring/internal/store"
+	"github.com/Privasys/container-app-service-monitoring/internal/tenancy"
 )
 
 // Options say where the old records are and where they go.
@@ -190,6 +191,12 @@ func discover(opts Options) ([]record, error) {
 	}
 	for _, e := range entries {
 		if !e.IsDir() {
+			continue
+		}
+		// Only a directory named as the host names an app's: the canonical
+		// form of its id. Anything else is not an app's record.
+		if id, err := tenancy.Canonical(e.Name()); err != nil || id != e.Name() {
+			opts.Log.Warn("a directory under tenants/ is not named as an app's; it is not converted", "name", e.Name())
 			continue
 		}
 		dir := filepath.Join(opts.DataDir, "tenants", e.Name())
