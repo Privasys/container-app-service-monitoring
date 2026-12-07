@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/canon"
@@ -70,6 +71,9 @@ type Rounds struct {
 	refused  map[string]bool
 	// swept is set once the rows a stop left open have been looked for.
 	swept bool
+	// boundary is where the history converted from an earlier version
+	// ends, or 0.
+	boundary atomic.Int64
 	// layout is, per check, the start and width of each of its rows in time
 	// order, read once from the ledger and then kept in step: what the
 	// ageing looks at to find what is due without an index.
@@ -337,8 +341,13 @@ func (r *Rounds) load() error {
 	if loaded {
 		return nil
 	}
-	var last int64
+	var last, boundary int64
 	err := r.st.Do(func(tx *store.Tx) error {
+		if b, err := tx.QueryOne("SELECT v FROM `registry` WHERE app = '' AND k = 'conversion.boundary'"); err != nil {
+			return err
+		} else if b != nil {
+			_ = json.Unmarshal(b.Bytes("v"), &boundary)
+		}
 		row, err := tx.QueryOne("SELECT period_start, width_seconds FROM `rounds` WHERE app = '' ORDER BY period_start DESC LIMIT 1")
 		if err != nil || row == nil {
 			return err
@@ -353,6 +362,7 @@ func (r *Rounds) load() error {
 	defer r.mu.Unlock()
 	if !r.loaded {
 		r.last, r.loaded = last, true
+		r.boundary.Store(boundary)
 		for k := range r.pending {
 			if k.round <= last {
 				delete(r.pending, k)
@@ -645,7 +655,11 @@ func (r *Rounds) closeEarlier(tx *store.Tx, checks []traced, hourStart int64, cl
 		if err != nil {
 			return err
 		}
-		if err := row.Close(missingReason(ran)); err != nil {
+		created, err := checkCreated(tx, row.App, row.Check)
+		if err != nil {
+			return err
+		}
+		if err := row.Close(missingReason(ran, created)); err != nil {
 			return err
 		}
 		if err := writeRow(tx, row, true); err != nil {
@@ -658,13 +672,19 @@ func (r *Rounds) closeEarlier(tx *store.Tx, checks []traced, hourStart int64, cl
 }
 
 // missingReason says why a round of a closing hour has no entry: the
-// monitor did not commit it, or it did and the check was not in it yet.
-func missingReason(ran map[int64]bool) func(int64) string {
+// monitor did not commit it; or it did, before the check was configured; or
+// it did, after, and no reading arrived (an app whose monitor was not open,
+// say).
+func missingReason(ran map[int64]bool, created int64) func(int64) string {
 	return func(t int64) string {
-		if ran[t] {
+		switch {
+		case !ran[t]:
+			return hours.ReasonMonitorStopped
+		case created > 0 && t < hours.Floor(created, hours.Round)+hours.Round:
 			return hours.ReasonNotConfigured
+		default:
+			return hours.ReasonNoReading
 		}
-		return hours.ReasonMonitorStopped
 	}
 }
 
@@ -994,7 +1014,11 @@ func (r *Rounds) mergeOne(tx *store.Tx, k rowKey, start, width int64) (merged, d
 			if err != nil {
 				return 0, 0, err
 			}
-			if err := src.Close(missingReason(ran)); err != nil {
+			created, err := checkCreated(tx, k.app, k.check)
+			if err != nil {
+				return 0, 0, err
+			}
+			if err := src.Close(missingReason(ran, created)); err != nil {
 				return 0, 0, err
 			}
 		}
@@ -1038,11 +1062,17 @@ func (r *Rounds) explainer(tx *store.Tx, created int64) hours.Explain {
 		}
 		out := map[string]int64{}
 		for t := from; t < to; t += hours.Round {
+			configured := created > 0 && t >= hours.Floor(created, hours.Round)+hours.Round
 			switch {
+			case created > 0 && !configured:
+				out[hours.ReasonNotConfigured]++
+			case t < r.boundary.Load():
+				// Before this version first ran there are no rounds to say the
+				// monitor was stopped: a check's converted history is complete
+				// from its first reading, so a gap in it is not explained.
+				return nil, false
 			case !ran[t]:
 				out[hours.ReasonMonitorStopped]++
-			case created > 0 && t < hours.Floor(created, hours.Hour)+hours.Hour:
-				out[hours.ReasonNotConfigured]++
 			default:
 				return nil, false
 			}
