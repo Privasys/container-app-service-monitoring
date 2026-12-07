@@ -374,3 +374,9 @@ func (p *Platform) Notify(ctx context.Context, sub, kind string, payload any) (s
 	}
 	return out.Status, nil
 }
+
+// Call makes an authenticated call to the control plane as this attested
+// app, and returns the status code: for the anchor of the checkpoints.
+func (p *Platform) Call(ctx context.Context, method, path string, body, out any) (int, error) {
+	return p.do(ctx, method, path, body, out)
+}

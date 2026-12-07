@@ -51,6 +51,9 @@ type Options struct {
 	// Rounds receives the readings for the round's commit. Nil records
 	// none (a monitor with nothing to trace).
 	Rounds RoundSink
+	// Published is told of every checkpoint signed, so it can be anchored
+	// outside the monitor. It must not block.
+	Published func(*model.SignedCheckpoint)
 	// CommitmentSource records whether the ledger key was delivered or
 	// derived, for the health document.
 	CommitmentSource string

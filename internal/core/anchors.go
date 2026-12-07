@@ -120,7 +120,38 @@ func (m *Monitor) issueCheckpoint(tx *store.Tx, reason string) (*model.SignedChe
 	}); err != nil {
 		return nil, fmt.Errorf("core: record checkpoint: %w", err)
 	}
+	if m.opts.Published != nil {
+		m.opts.Published(signed)
+	}
 	return signed, nil
+}
+
+// CheckpointAt returns the checkpoint signed at a version, or nil.
+func (m *Monitor) CheckpointAt(version uint64) (*model.SignedCheckpoint, error) {
+	var out *model.SignedCheckpoint
+	err := m.st.Do(func(tx *store.Tx) error {
+		raw, ok, err := tx.Ledger().Backend().Get(checkpointKey(version))
+		if err != nil || !ok {
+			return err
+		}
+		var sc model.SignedCheckpoint
+		if err := json.Unmarshal(raw, &sc); err != nil {
+			return err
+		}
+		out = &sc
+		return nil
+	})
+	return out, err
+}
+
+// Version is the ledger's live version.
+func (m *Monitor) Version() (uint64, error) {
+	var v uint64
+	err := m.st.Do(func(tx *store.Tx) error {
+		_, v = tx.Root()
+		return nil
+	})
+	return v, err
 }
 
 // anchorCurrentState makes sure the state a caller is about to be given

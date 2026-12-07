@@ -39,6 +39,7 @@ import (
 	// formula.
 	_ "time/tzdata"
 
+	"github.com/Privasys/container-app-service-monitoring/internal/anchor"
 	"github.com/Privasys/container-app-service-monitoring/internal/api"
 	"github.com/Privasys/container-app-service-monitoring/internal/auth"
 	"github.com/Privasys/container-app-service-monitoring/internal/clock"
@@ -136,6 +137,14 @@ func run(log *slog.Logger) error {
 	}
 	rounds := core.NewRounds(st, nil, log)
 	rounds.Lag = cfg.RollupLag
+	// Every checkpoint signed is anchored at the control plane, once it is
+	// known (see below); until then they queue.
+	publisher := &anchor.Publisher{Log: log}
+	published := func(sc *model.SignedCheckpoint) {
+		if publisher.Store != nil {
+			publisher.Add(sc)
+		}
+	}
 
 	egress := journey.NewAllowlist()
 	openEgress := !cfg.OnPlatform() && cfg.DevAuth
@@ -151,7 +160,7 @@ func run(log *slog.Logger) error {
 		Name: cfg.Name, Vantage: cfg.Vantage, ImageDigest: cfg.ImageDigest,
 		DataDir:            cfg.DataDir,
 		CheckpointInterval: cfg.CheckpointInterval, CommitmentSource: source,
-		CommitLag: cfg.RollupLag, Rounds: rounds,
+		CommitLag: cfg.RollupLag, Rounds: rounds, Published: published,
 	})
 	rounds.Register(mon)
 
@@ -231,7 +240,7 @@ func run(log *slog.Logger) error {
 		Base: core.Options{
 			Name: cfg.Name, Vantage: cfg.Vantage, ImageDigest: cfg.ImageDigest,
 			CheckpointInterval: cfg.CheckpointInterval, CommitmentSource: source,
-			CommitLag: cfg.RollupLag,
+			CommitLag: cfg.RollupLag, Published: published,
 		},
 		PackDir: cfg.PackDir, OpenEgress: openEgress,
 		Configure: func(t *tenancy.Tenant) {
@@ -340,16 +349,29 @@ func run(log *slog.Logger) error {
 		log.Info("self-configured for development")
 	}
 
+	if pc := mon.PlatformClockConfig(); pc != nil && pc.ManagementURL != "" && egressID != nil {
+		platformAPI = clock.NewPlatform(pc.ManagementURL, clock.IdentityFrom(egressID), time.Now)
+		attester.AllowDebugImages = pc.AllowDebugImages
+	}
+	// The anchor: the ledger must not be behind, or beside, the latest
+	// checkpoint it published to the control plane. If it is, the monitor
+	// does not run, and its team is told.
+	if platformAPI != nil {
+		store := &anchor.HTTP{Call: platformAPI.Call}
+		if err := checkAnchor(ctx, log, mon, material, store, cfg.Name); err != nil {
+			pageRefusal(ctx, log, platformAPI, cfg.AppID)
+			return err
+		}
+		publisher.Store, publisher.Instance, publisher.Key = store, cfg.Name, material.PublicKey()
+		publisher.OnFork = func(*model.SignedCheckpoint, error) { pageRefusal(ctx, log, platformAPI, cfg.AppID) }
+		go publisher.Run(ctx)
+	}
+
 	recordBoot(log, mon)
 
 	go scheduler.Run(ctx)
 	go sender.Run(ctx)
 	go rounds.Run(ctx)
-
-	if pc := mon.PlatformClockConfig(); pc != nil && pc.ManagementURL != "" && egressID != nil {
-		platformAPI = clock.NewPlatform(pc.ManagementURL, clock.IdentityFrom(egressID), time.Now)
-		attester.AllowDebugImages = pc.AllowDebugImages
-	}
 	if err := host.Start(ctx); err != nil {
 		return err
 	}
@@ -880,6 +902,59 @@ func countDescriptors(ctx context.Context, log *slog.Logger) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
+		}
+	}
+}
+
+// checkAnchor compares the ledger with the latest checkpoint the control
+// plane holds for this instance. A control plane that offers no anchor
+// service, or cannot be reached, is logged and the monitor runs; a ledger
+// behind its anchor, or forked from it, is refused.
+func checkAnchor(ctx context.Context, log *slog.Logger, mon *core.Monitor, material *keys.Material, store anchor.Store, instance string) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	rec, err := store.Latest(ctx, instance)
+	switch {
+	case errors.Is(err, anchor.ErrUnavailable):
+		log.Warn("the control plane offers no anchor service yet; the ledger is not checked against a published checkpoint")
+		return nil
+	case err != nil:
+		log.Error("could not read the anchored checkpoint; the ledger is not checked against it this time", "error", err)
+		return nil
+	}
+	version, err := mon.Version()
+	if err != nil {
+		return err
+	}
+	if err := anchor.Check(anchor.Local{Version: version, CheckpointAt: mon.CheckpointAt, PublicKey: material.PublicKey()}, rec); err != nil {
+		log.Error("REFUSING TO RUN: the ledger does not match the checkpoint it published", "error", err)
+		return err
+	}
+	if rec != nil {
+		log.Info("the ledger extends the checkpoint it published", "anchored_version", rec.Checkpoint.Checkpoint.Version, "version", version)
+	}
+	return nil
+}
+
+// pageRefusal tells the monitor app's leads, through their wallets, that the
+// monitor refused its own ledger.
+func pageRefusal(_ context.Context, log *slog.Logger, platformAPI *clock.Platform, monitorAppID string) {
+	if platformAPI == nil || monitorAppID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	team, err := teamOf(platformAPI, monitorAppID)(ctx)
+	if err != nil {
+		log.Error("could not read who to page about the refused ledger", "error", err)
+		return
+	}
+	for _, m := range team {
+		if !m.Lead() {
+			continue
+		}
+		if _, err := platformAPI.Notify(ctx, m.Sub, "app-message", map[string]string{"kind": "reminder", "path": "/"}); err != nil {
+			log.Error("could not page a lead about the refused ledger", "sub", m.Sub, "error", err)
 		}
 	}
 }
