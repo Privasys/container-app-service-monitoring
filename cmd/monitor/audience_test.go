@@ -41,3 +41,12 @@ func TestTheSignInFollowsTheControlPlane(t *testing.T) {
 		}
 	}
 }
+
+func TestDebugImagesAreForTheTestPlatformOnly(t *testing.T) {
+	if platformOf("https://api.developer.privasys.org") == testPlatform {
+		t.Fatal("production is not the test platform")
+	}
+	if platformOf("https://api.developer.test.privasys.org") != testPlatform {
+		t.Fatal("the test platform is the test platform")
+	}
+}

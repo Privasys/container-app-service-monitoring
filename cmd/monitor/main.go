@@ -321,11 +321,14 @@ func run(log *slog.Logger) error {
 				return nil, fmt.Errorf("configure: %w", err)
 			}
 		}
+		if pc := req.PlatformClock; pc != nil && pc.AllowDebugImages && platformOf(pc.ManagementURL) != testPlatform {
+			return nil, errors.New("configure: allow_debug_images is accepted on the test platform only")
+		}
 		result, err := mon.Configure(auth.System(req.Tenant), req, cfg.PackDir)
 		if err != nil {
 			return nil, err
 		}
-		clockSvc.Apply(mon.PlatformClockConfig())
+		clockSvc.Apply(platformClock(log, mon))
 		publishExtensions(ctx, log, manager, mon, material, host)
 		publishClockKey(ctx, log, manager, clockSvc)
 		// Start watching what was just configured, rather than at the
@@ -345,7 +348,7 @@ func run(log *slog.Logger) error {
 		if err := manager.ConfigComplete(ctx); err != nil {
 			log.Error("could not lift the configure gate", "error", err)
 		}
-		clockSvc.Apply(mon.PlatformClockConfig())
+		clockSvc.Apply(platformClock(log, mon))
 		publishExtensions(ctx, log, manager, mon, material, host)
 		publishClockKey(ctx, log, manager, clockSvc)
 	} else if cfg.SelfConfigure {
@@ -357,7 +360,7 @@ func run(log *slog.Logger) error {
 
 	if pc := mon.PlatformClockConfig(); pc != nil && pc.ManagementURL != "" && egressID != nil {
 		platformAPI = clock.NewPlatform(pc.ManagementURL, clock.IdentityFrom(egressID), time.Now)
-		attester.AllowDebugImages = pc.AllowDebugImages
+		attester.AllowDebugImages = platformClock(log, mon).AllowDebugImages
 	}
 	// The anchor: the ledger must not be behind, or beside, the latest
 	// checkpoint it published to the control plane. If it is, or if the
@@ -1017,4 +1020,21 @@ func pageRefusal(_ context.Context, log *slog.Logger, platformAPI *clock.Platfor
 			log.Error("could not page a lead about the refused ledger", "sub", m.Sub, "error", err)
 		}
 	}
+}
+
+// platformClock is the clock's configuration as the process applies it:
+// development images are accepted on the test platform only, whatever a
+// configuration restored from the volume says, and the value is logged.
+func platformClock(log *slog.Logger, mon *core.Monitor) *core.PlatformClock {
+	pc := mon.PlatformClockConfig()
+	if pc == nil {
+		return nil
+	}
+	out := *pc
+	if out.AllowDebugImages && platformOf(out.ManagementURL) != testPlatform {
+		log.Error("allow_debug_images is set for a platform that is not the test platform; it is ignored", "management_url", out.ManagementURL)
+		out.AllowDebugImages = false
+	}
+	log.Info("attestation policy", "allow_debug_images", out.AllowDebugImages, "management_url", out.ManagementURL)
+	return &out
 }
