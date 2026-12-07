@@ -49,6 +49,10 @@ type Rounds struct {
 	// Trusted is the trusted clock's time in Unix milliseconds, or 0 when
 	// the instance does not run the platform clock.
 	Trusted func() int64
+	// OnRefused is told, once per period and process, of a merge refused
+	// because its rows leave a gap nothing explains, so someone is paged.
+	// The rows stay as they are and the rows after them still age.
+	OnRefused func(app, check string, start, width int64)
 
 	mu       sync.Mutex
 	sources  map[string]*Monitor
@@ -914,8 +918,10 @@ func (r *Rounds) ageCheck(tx *store.Tx, k rowKey, now int64, budget *int) (merge
 			return merged, deleted, err
 		}
 		did := false
-		// A year-old day goes.
-		if first := l[0]; first.width == hours.Day && hours.Expired(first.start, first.width, now) {
+		// A row a year old goes, whatever its width: a row whose merge was
+		// refused ages out like the rest, and never holds back the rows after
+		// it.
+		if first := l[0]; hours.Expired(first.start, first.width, now) {
 			if err := tx.Exec("DELETE FROM `app_hours` WHERE app = " + store.Lit(k.app) + " AND check_id = " + store.Lit(k.check) +
 				" AND period_start = " + store.Lit(first.start)); err != nil {
 				return merged, deleted, err
@@ -950,6 +956,9 @@ func (r *Rounds) ageCheck(tx *store.Tx, k rowKey, now int64, budget *int) (merge
 			*budget--
 			if n == 0 {
 				r.refused[key] = true
+				if r.OnRefused != nil {
+					r.OnRefused(k.app, k.check, target, step.to)
+				}
 				continue
 			}
 			merged += n

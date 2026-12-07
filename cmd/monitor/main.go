@@ -216,6 +216,13 @@ func run(log *slog.Logger) error {
 	// platformAPI is set once the configuration is restored, before any
 	// app's monitor opens.
 	var platformAPI *clock.Platform
+	// A merge of a check's trace that its rows refuse (a gap nothing
+	// explains) is kept as it is and pages the monitor app's leads.
+	rounds.OnRefused = func(app, check string, start, width int64) {
+		log.Error("a check's trace has a gap nothing explains; its rows are kept as they are and age out in a year",
+			"app", app, "check", check, "period_start", start, "width", width)
+		pageRefusal(context.Background(), log, platformAPI, cfg.AppID)
+	}
 	// The zero-config check of every app is attested: the build it must run
 	// comes from the control plane, the quote is verified with the clock's
 	// attestation server.

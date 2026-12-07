@@ -274,6 +274,8 @@ func TestAMergeWithAnUnexplainedGapIsRefused(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	refused := 0
+	h.rounds.OnRefused = func(app, check string, start, width int64) { refused++ }
 	if _, err := h.mon.SetMonitorEnabled(h.owner, h.monitor.ID, false, "Stop watching"); err != nil {
 		t.Fatal(err)
 	}
@@ -301,6 +303,24 @@ func TestAMergeWithAnUnexplainedGapIsRefused(t *testing.T) {
 	}
 	if four != 1 {
 		t.Fatalf("the next four hours, with no gap, should merge, got %d four-hour rows", four)
+	}
+	if refused != 1 {
+		t.Fatalf("the refused merge was reported %d times, want once", refused)
+	}
+	// A year on, the stuck hour rows go like every other row, and the rows
+	// after them are not held back.
+	for h.now < day+370*86400 {
+		h.now += 7 * 86400
+		if _, err := h.rounds.Commit(hours.Floor(h.now-1, hours.Round), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err = h.mon.TraceRows(h.service.ID, day, day+8*3600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("%d rows of the day are left a year on; a refused merge held back the expiry", len(rows))
 	}
 }
 
