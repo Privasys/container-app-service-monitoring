@@ -115,7 +115,7 @@ func TestTheVerifierProvesAMinuteAReportCites(t *testing.T) {
 		}
 		var out []string
 		for _, c := range checks {
-			if !c.ok {
+			if c.failed() {
 				out = append(out, c.name+": "+c.detail)
 			}
 		}

@@ -31,6 +31,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
@@ -43,14 +44,29 @@ import (
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
 )
 
-func main() {
-	if len(os.Args) < 3 {
-		usage()
-		os.Exit(2)
-	}
-	command, path := os.Args[1], os.Args[2]
+// Exit codes.
+const (
+	exitPass = 0
+	exitFail = 1
+	// exitOpen is a run with no failure and at least one open check: a
+	// check that neither passed nor failed, which the reader settles with
+	// a checkpoint they hold. --allow-open turns it into exitPass.
+	exitOpen = 2
+)
 
-	flags := flag.NewFlagSet(command, flag.ExitOnError)
+func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
+
+// run is the command, with its arguments and where it writes, so the exit
+// codes can be tested.
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) < 2 {
+		usage()
+		return exitOpen
+	}
+	command, path := args[0], args[1]
+
+	flags := flag.NewFlagSet(command, flag.ContinueOnError)
+	flags.SetOutput(stderr)
 	keyPath := flags.String("key", "", "a key document from GET /api/v1/checkpoints/key")
 	pubKey := flags.String("public-key", "", "the base64 verification key, instead of --key")
 	quiet := flags.Bool("quiet", false, "print nothing; report the result in the exit status")
@@ -65,13 +81,20 @@ func main() {
 	anchorURL := flags.String("anchor", "", "confirm the key against the anchor the control plane holds for the monitor: its URL")
 	keySHA := flags.String("key-sha256", "", "confirm the key against a fingerprint you obtained yourself, hex")
 	unconfirmed := flags.Bool("unconfirmed-key", false, "use the key without confirming it, and say so")
-	if err := flags.Parse(os.Args[3:]); err != nil {
-		os.Exit(2)
+	allowOpen := flags.Bool("allow-open", false, "exit 0, not 2, when no check failed and some are OPEN; they are still printed as OPEN")
+	if err := flags.Parse(args[2:]); err != nil {
+		return exitOpen
+	}
+	fail := func(err error) int {
+		if !*quiet {
+			fmt.Fprintln(stderr, "error:", err)
+		}
+		return exitFail
 	}
 
 	pub, err := loadKey(*keyPath, *pubKey)
 	if err != nil && command != "lineage" {
-		fail(*quiet, err)
+		return fail(err)
 	}
 	var keyCheck check
 	if command != "lineage" {
@@ -81,7 +104,7 @@ func main() {
 			Anchor: *anchorURL, Fingerprint: *keySHA, Unconfirmed: *unconfirmed,
 		})
 		if err != nil {
-			fail(*quiet, err)
+			return fail(err)
 		}
 	}
 
@@ -101,10 +124,10 @@ func main() {
 		checks, err = verifyReport(path, pub)
 	default:
 		usage()
-		os.Exit(2)
+		return exitOpen
 	}
 	if err != nil {
-		fail(*quiet, err)
+		return fail(err)
 	}
 	if command != "lineage" {
 		checks = append([]check{keyCheck}, checks...)
@@ -120,25 +143,43 @@ func main() {
 		}
 	}
 
-	failed := 0
+	return summarise(checks, *quiet, *allowOpen, stdout)
+}
+
+// summarise prints each check (PASS, OPEN or FAIL) and the result, and
+// returns the exit code: 1 when any check failed; otherwise 2 when any is
+// open, unless open checks are allowed, when it is 0; otherwise 0. An open
+// check is never printed or counted as a pass.
+func summarise(checks []check, quiet, allowOpen bool, w io.Writer) int {
+	failed, opened := 0, 0
 	for _, c := range checks {
-		if !c.ok {
+		mark := "PASS"
+		switch {
+		case c.open:
+			opened++
+			mark = "OPEN"
+		case !c.ok:
 			failed++
+			mark = "FAIL"
 		}
-		if !*quiet {
-			mark := "ok  "
-			if c.open {
-				mark = "open"
-			}
-			if !c.ok {
-				mark = "FAIL"
-			}
-			fmt.Printf("%s  %s: %s\n", mark, c.name, c.detail)
+		if !quiet {
+			fmt.Fprintf(w, "%s  %s: %s\n", mark, c.name, c.detail)
 		}
 	}
-	if failed > 0 {
-		os.Exit(1)
+	result, code := "PASS", exitPass
+	switch {
+	case failed > 0:
+		result, code = "FAIL", exitFail
+	case opened > 0:
+		result, code = "OPEN", exitOpen
+		if allowOpen {
+			code = exitPass
+		}
 	}
+	if !quiet {
+		fmt.Fprintf(w, "result: %s (%d checks: %d failed, %d open)\n", result, len(checks), failed, opened)
+	}
+	return code
 }
 
 func usage() {
@@ -174,7 +215,11 @@ type check struct {
 	open bool
 }
 
-func open(name, detail string) check { return check{name: name, detail: detail, ok: true, open: true} }
+// open is neither a pass nor a failure: ok is false, and open says why.
+func open(name, detail string) check { return check{name: name, detail: detail, open: true} }
+
+// failed reports whether a check failed: not passed, and not open.
+func (c check) failed() bool { return !c.ok && !c.open }
 
 // anchorOutcome checks a bundle against the checkpoint it carries. A bundle
 // read after the checkpoint is not anchored at its version: the monitor
@@ -201,13 +246,6 @@ func anchorOutcome(b *model.EvidenceBundle, pub ed25519.PublicKey) check {
 func pass(name, detail string) check { return check{name: name, detail: detail, ok: true} }
 func fault(name, detail string) check {
 	return check{name: name, detail: detail, ok: false}
-}
-
-func fail(quiet bool, err error) {
-	if !quiet {
-		fmt.Fprintln(os.Stderr, "error:", err)
-	}
-	os.Exit(1)
 }
 
 func loadKey(keyPath, inline string) (ed25519.PublicKey, error) {
@@ -760,6 +798,7 @@ func intervalProofs(report *model.Report, pub ed25519.PublicKey) []check {
 		cited[b] = true
 	}
 	n := 0
+	openProof := ""
 	for i := range report.Evidence.Proofs {
 		bundle := report.Evidence.Proofs[i]
 		if bundle.Table == "reports" && bundle.Bucket == nil {
@@ -768,8 +807,11 @@ func intervalProofs(report *model.Report, pub ed25519.PublicKey) []check {
 		n++
 		interval := checkpoint.BucketOf(&bundle)
 		for _, c := range bundleChecks(&bundle, pub) {
-			if !c.ok {
+			if c.failed() {
 				return []check{fault("interval proofs", fmt.Sprintf("proof %d: %s: %s", i, c.name, c.detail))}
+			}
+			if c.open {
+				openProof = fmt.Sprintf("proof %d: %s: %s", i, c.name, c.detail)
 			}
 		}
 		if interval == nil || !cited[*interval] {
@@ -778,6 +820,9 @@ func intervalProofs(report *model.Report, pub ed25519.PublicKey) []check {
 	}
 	if n == 0 {
 		return nil
+	}
+	if openProof != "" {
+		return []check{open("interval proofs", fmt.Sprintf("%d intervals inside the outages are in the rows that hold them, and at least one is read after its checkpoint (%s)", n, openProof))}
 	}
 	return []check{pass("interval proofs", fmt.Sprintf("%d intervals inside the outages are proven by the rows that hold them", n))}
 }

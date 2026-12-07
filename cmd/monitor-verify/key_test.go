@@ -97,12 +97,12 @@ func TestABundleReadAfterItsCheckpointIsOpen(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(nil)
 	sc, _ := checkpoint.Sign(priv, "k", model.Checkpoint{Version: 5, Root: "ab"})
 	b := &model.EvidenceBundle{Version: 6, Root: "cd", Checkpoint: sc}
-	if c := anchorOutcome(b, pub); !c.open || !c.ok {
+	if c := anchorOutcome(b, pub); !c.open || c.ok || c.failed() {
 		t.Fatalf("a bundle read after its checkpoint: %+v", c)
 	}
 	b.Version = 4
-	if c := anchorOutcome(b, pub); c.ok {
-		t.Fatalf("a bundle read before its checkpoint passed: %+v", c)
+	if c := anchorOutcome(b, pub); !c.failed() {
+		t.Fatalf("a bundle read before its checkpoint did not fail: %+v", c)
 	}
 	b.Version, b.Root = 5, "ab"
 	if c := anchorOutcome(b, pub); !c.ok || c.open {

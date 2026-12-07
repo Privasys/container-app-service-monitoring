@@ -8,6 +8,15 @@ Everything here runs against files. `monitor-verify` ships inside the
 same image as the service, so an operator can hand a counterparty a
 binary that checks the evidence rather than an invitation to trust it.
 
+## Results and exit codes
+
+Every check `monitor-verify` runs is printed as PASS, FAIL or OPEN, followed by a `result:` line.
+
+- PASS: established.
+- FAIL: refuted. The run exits 1, whatever else it found.
+- OPEN: neither established nor refuted by the file alone. Today the one OPEN check is a bundle read at a later version than the checkpoint it carries (the monitor signs at most one checkpoint a round): you settle it with a checkpoint you hold for that version. A run with no failure and at least one OPEN check exits 2. With `--allow-open` it exits 0, and still prints OPEN: an OPEN check is never shown or counted as a pass.
+- A run where everything passed exits 0.
+
 ## Getting the key
 
 The key's bytes can come from anywhere, the monitor included:
@@ -169,7 +178,7 @@ document verifies.
 
 ## What a checkpoint says
 
-A checkpoint signs the version, the root and the history head of the ledger, which bind its whole state: since v0.2.0 the instance's and every app's rows at once. Evidence carries the latest checkpoint when it covers the state read or is less than a round old, and only otherwise makes the monitor sign one, so asking for evidence signs at most one checkpoint a round. Reports are anchored the same way. A bundle read at a later version than its checkpoint says so (a report carries the reason in `evidence.note`), and you compare it with a checkpoint you hold: `monitor-verify` marks that check `open`, neither a pass nor a failure. While signing is halted, reports and evidence are still served, against the latest checkpoint, with a note saying signing is halted. The public evidence endpoint proves the checks of public services only. Its short summary says nothing about any app: the number of the last transaction across the ledger, the last round committed, the vantage, and where the commitment key came from. Older checkpoints, which counted an app's monitors, incidents and reports, still verify.
+A checkpoint signs the version, the root and the history head of the ledger, which bind its whole state: since v0.2.0 the instance's and every app's rows at once. Evidence carries the latest checkpoint when it covers the state read or is less than a round old, and only otherwise makes the monitor sign one, so asking for evidence signs at most one checkpoint a round. Reports are anchored the same way. A bundle read at a later version than its checkpoint says so (a report carries the reason in `evidence.note`), and you compare it with a checkpoint you hold: `monitor-verify` marks that check OPEN, neither a pass nor a failure. While signing is halted, reports and evidence are still served, against the latest checkpoint, with a note saying signing is halted. The public evidence endpoint proves the checks of public services only. Its short summary says nothing about any app: the number of the last transaction across the ledger, the last round committed, the vantage, and where the commitment key came from. Older checkpoints, which counted an app's monitors, incidents and reports, still verify.
 
 A checkpoint is issued every six hours and when the monitor stops. Each is published to the control plane's anchor (see [architecture](architecture.md#the-anchor)), so that a monitor restored from an older copy of its storage refuses to run rather than sign a second history.
 
