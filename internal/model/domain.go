@@ -180,8 +180,8 @@ const (
 	// session. A wrong build is a failed step.
 	StepAttested = "attested"
 	StepAssert   = "assert"
-	StepExtract = "extract"
-	StepSleep   = "sleep"
+	StepExtract  = "extract"
+	StepSleep    = "sleep"
 )
 
 // Step is one interaction in a journey.
@@ -653,7 +653,7 @@ const (
 	// ErrClassAttestation is a failed attestation: the quote did not verify,
 	// or the app does not run the build the platform says it should.
 	ErrClassAttestation = "attestation"
-	ErrClassInternal  = "internal"
+	ErrClassInternal    = "internal"
 )
 
 // Bucket is a folded interval of samples for one monitor.
