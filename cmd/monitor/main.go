@@ -1049,6 +1049,7 @@ func platformClock(log *slog.Logger, mon *core.Monitor) *core.PlatformClock {
 		log.Error("allow_debug_images is set for a platform that is not the test platform; it is ignored", "management_url", out.ManagementURL)
 		out.AllowDebugImages = false
 	}
-	log.Info("attestation policy", "allow_debug_images", out.AllowDebugImages, "management_url", out.ManagementURL)
+	kind := map[platformKind]string{productionPlatform: "production", testPlatform: "test", unknownPlatform: "unknown"}[platformOf(out.ManagementURL)]
+	log.Info("attestation policy", "platform", kind, "allow_debug_images", out.AllowDebugImages, "management_url", out.ManagementURL)
 	return &out
 }

@@ -302,7 +302,9 @@ async function verifyDay(component, day, host) {
       const note = document.createElement('p');
       note.className = 'converted';
       note.textContent = 'Part of this day was converted from an earlier version of the monitor: those figures are ' +
-        "the monitor's computation from that version's data, not readings this version committed.";
+        "the monitor's computation from that version's data, not readings this version committed, and its " +
+        'availability is approximate: where the earlier version kept only the counts of an hour, its down ' +
+        'rounds are counted in proportion to its down readings, rounded up, and placed at its start.';
       panel.appendChild(note);
     }
     if (keyConfirmed && !keyConfirmed.ok) {
@@ -360,7 +362,8 @@ function renderAttestation() {
   ];
   for (const c of page.converted || []) {
     rows.push(['Converted history', `${formatDate(c.from)} to ${formatDate(c.to)}: the monitor's computation from ` +
-      `${c.source} data, not readings this version committed; the old record ends at version ${c.final_version}, ` +
+      `${c.source} data, not readings this version committed. Its availability is approximate: an hour kept only ` +
+      `as counts has its down rounds counted in proportion, rounded up. The old record ends at version ${c.final_version}, ` +
       `root ${c.final_root.slice(0, 16)}…`]);
   }
   for (const [label, value] of rows) {
