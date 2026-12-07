@@ -149,15 +149,12 @@ func (m *Monitor) Status(serviceID string, now int64) (*StatusPage, error) {
 	endOfToday := startOfDay(now, loc).AddDate(0, 0, 1)
 	from := endOfToday.AddDate(0, 0, -StatusDays)
 
+	// The trace's stretches of rounds, exact to the five minutes over the
+	// whole ninety days.
 	buckets, err := m.Buckets(svc.ID, WidthHour, from.Unix(), endOfToday.Unix())
 	if err != nil {
 		return nil, err
 	}
-	minutes, err := m.Buckets(svc.ID, WidthMinute, startOfDay(now, loc).Unix(), endOfToday.Unix())
-	if err != nil {
-		return nil, err
-	}
-	buckets = append(buckets, minutes...)
 
 	byComponent := map[string][]model.Bucket{}
 	for _, b := range buckets {
