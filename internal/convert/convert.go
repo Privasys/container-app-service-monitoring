@@ -31,8 +31,12 @@
 //     state are copied as rows of the app. So are the transactions that
 //     carried them; the per-reading and fold transactions are not, and
 //     neither are the old ledger's tree, its history or its readings.
-//   - The old record's final state is signed as a checkpoint and kept in
-//     `predecessors`, so anyone holding evidence from the old record can
+//   - The old record's last signed checkpoint is kept in `predecessors` byte
+//     for byte, after it is verified under the monitor's key and the old
+//     ledger's history is checked to extend it. A checkpoint made at the
+//     conversion is kept beside it, labelled as such: it covers what the old
+//     record wrote after its last checkpoint. Anyone holding evidence from
+//     the old record can
 //     still check it, and the conversion, against that checkpoint.
 //
 // The production volume of v0.1.40 is mostly unreclaimed history, so nothing
@@ -41,6 +45,7 @@
 package convert
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -243,6 +248,13 @@ func (c *converter) convert(rec record) error {
 	if err != nil {
 		return err
 	}
+	if rec.stale != "" {
+		// The v0.1.40 directory a move left behind is an old record too: its
+		// last checkpoint is kept and checked like any other.
+		if err := c.keepStale(rec, log); err != nil {
+			return err
+		}
+	}
 	if !done && (rec.space != nil || rec.dir != "") {
 		if err := c.checkSpace(rec); err != nil {
 			return err
@@ -258,7 +270,182 @@ func (c *converter) convert(rec record) error {
 		log.Info("converted a record into the ledger", "rows", res.rows, "copied", res.copied,
 			"final_version", res.version, "final_root", res.root, "took_ms", time.Since(started).Milliseconds())
 	}
+	if err := c.verifyKept(rec); err != nil {
+		return fmt.Errorf("the old record is not removed: %w", err)
+	}
 	return c.remove(rec, log)
+}
+
+// kept is what predecessors keeps of an old record's end.
+type kept struct {
+	root    string
+	version uint64
+	// last is the old record's last signed checkpoint, byte for byte, or
+	// nil when it signed none.
+	last []byte
+	// atConversion is the checkpoint signed at the conversion, over the old
+	// record's final state.
+	atConversion []byte
+}
+
+// keepEnd reads an old record's end: its root and version, and its last
+// signed checkpoint, byte for byte. The checkpoint must verify under the
+// monitor's key, and the old ledger's history must extend it; otherwise the
+// record is not converted. It then signs a checkpoint over the final state,
+// labelled as made at the conversion.
+func (c *converter) keepEnd(tx *store.Tx, rec record, name, source string) (*kept, error) {
+	root, version := tx.Root()
+	head, _, err := tx.HistoryHead()
+	if err != nil {
+		return nil, err
+	}
+	raw, last, err := lastCheckpoint(tx)
+	if err != nil {
+		return nil, err
+	}
+	if last != nil {
+		if err := c.checkExtends(tx, last); err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+	}
+	cp := model.Checkpoint{
+		Instance: c.opts.Instance, Version: version, Root: root, Head: head,
+		IssuedAt: c.opts.Now().Unix(), Reason: "conversion", ImageDigest: c.opts.ImageDigest,
+		Summary: map[string]any{
+			"made_at_conversion": true, "record": name, "source": source,
+			"converted_into": "v0.2.0",
+		},
+	}
+	if last != nil {
+		cp.Previous = &model.CheckpointRef{Version: last.Checkpoint.Version, Root: last.Checkpoint.Root}
+		cp.TxSeq = last.Checkpoint.TxSeq
+		cp.Summary["covers"] = fmt.Sprintf("what %s wrote after its last checkpoint (version %d), up to version %d", name, last.Checkpoint.Version, version)
+	} else {
+		cp.Summary["covers"] = fmt.Sprintf("everything %s wrote, up to version %d: it signed no checkpoint", name, version)
+	}
+	signed, err := checkpoint.Sign(c.opts.Material.Signer, c.opts.Material.KeyID, cp)
+	if err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(signed)
+	if err != nil {
+		return nil, err
+	}
+	return &kept{root: root, version: version, last: raw, atConversion: body}, nil
+}
+
+// checkExtends verifies an old record's checkpoint under the monitor's key,
+// and that the old ledger's history extends it: its root at that version is
+// the checkpoint's, and the lineage from the checkpoint's head folds to the
+// live root.
+func (c *converter) checkExtends(tx *store.Tx, sc *model.SignedCheckpoint) error {
+	if err := checkpoint.VerifyCheckpoint(c.opts.Material.PublicKey(), sc); err != nil {
+		return fmt.Errorf("its last checkpoint does not verify under the monitor's key: %w", err)
+	}
+	if root, err := tx.RootAt(sc.Checkpoint.Version); err == nil && root != sc.Checkpoint.Root {
+		return fmt.Errorf("its ledger holds root %s at version %d, its last checkpoint %s", root, sc.Checkpoint.Version, sc.Checkpoint.Root)
+	}
+	if tx.HistoryEnabled() {
+		if err := tx.VerifyHistory(sc.Checkpoint.Version, sc.Checkpoint.Head); err != nil {
+			return fmt.Errorf("its ledger's history does not extend its last checkpoint: %w", err)
+		}
+	}
+	return nil
+}
+
+func staleName(rec record) string { return rec.name + " (v0.1.40 directory)" }
+
+// keepStale keeps the end of the v0.1.40 directory a move left behind, once.
+func (c *converter) keepStale(rec record, log *slog.Logger) error {
+	name := staleName(rec)
+	done, err := c.done(record{app: rec.app, name: name})
+	if err != nil || done {
+		return err
+	}
+	old, err := store.Open(rec.stale, rec.ck)
+	if err != nil {
+		return fmt.Errorf("open the v0.1.40 directory a move left: %w", err)
+	}
+	defer old.Close()
+	var k *kept
+	if err := old.Do(func(tx *store.Tx) error {
+		var err error
+		k, err = c.keepEnd(tx, rec, name, hours.SourceV040)
+		return err
+	}); err != nil {
+		return err
+	}
+	now := c.opts.Now().Unix()
+	return c.opts.Ledger.Unscoped().Do(func(tx *store.Tx) error {
+		return tx.Exec(store.Insert("predecessors", predecessorRow(rec.app, name, hours.SourceV040, k, 0, 0, 0, "", now)))
+	})
+}
+
+func predecessorRow(app, name, source string, k *kept, from, to, rows int64, digest string, now int64) map[string]any {
+	last := k.last
+	if last == nil {
+		last = []byte{}
+	}
+	return map[string]any{
+		"app": app, "record": name, "source": source,
+		"final_root": k.root, "final_version": k.version, "checkpoint": last,
+		"conversion_checkpoint": k.atConversion,
+		"converted_from":        from, "converted_to": to, "rows_converted": rows,
+		"digest": digest, "converted_at": now,
+	}
+}
+
+// verifyKept checks, right before an old record is removed, that what is
+// kept of it is still what it holds: the same final root and version, and
+// the same last checkpoint, byte for byte, which still verifies and which
+// its history still extends.
+func (c *converter) verifyKept(rec record) error {
+	check := func(name string, open func() (*store.Store, error)) error {
+		var row store.Row
+		if err := c.opts.Ledger.Unscoped().Do(func(tx *store.Tx) error {
+			var err error
+			row, err = tx.QueryOne("SELECT * FROM `predecessors` WHERE app = " + store.Lit(rec.app) + " AND record = " + store.Lit(name))
+			return err
+		}); err != nil {
+			return err
+		}
+		if row == nil {
+			return fmt.Errorf("nothing is kept of %s", name)
+		}
+		old, err := open()
+		if err != nil {
+			return err
+		}
+		defer old.Close()
+		return old.Do(func(tx *store.Tx) error {
+			root, version := tx.Root()
+			if root != row.Str("final_root") || version != row.Uint("final_version") {
+				return fmt.Errorf("%s is at version %d, root %s, not what was kept (%d, %s)", name, version, root, row.Uint("final_version"), row.Str("final_root"))
+			}
+			raw, last, err := lastCheckpoint(tx)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(raw, row.Bytes("checkpoint")) {
+				return fmt.Errorf("the last checkpoint of %s is not the one kept", name)
+			}
+			if last != nil {
+				return c.checkExtends(tx, last)
+			}
+			return nil
+		})
+	}
+	if rec.space != nil || rec.dir != "" {
+		if err := check(rec.name, func() (*store.Store, error) { return c.open(rec) }); err != nil {
+			return err
+		}
+	}
+	if rec.stale != "" {
+		if err := check(staleName(rec), func() (*store.Store, error) { return store.Open(rec.stale, rec.ck) }); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // checkSpace refuses to start a record without room for it: what it will
@@ -358,7 +545,7 @@ func (c *converter) convertRecord(rec record) (*result, error) {
 	}
 	defer old.Close()
 
-	var final *model.SignedCheckpoint
+	var end *kept
 	var trace []*hours.Row
 	var copies []tableCopy
 	var working []ledger.BatchOp
@@ -366,15 +553,11 @@ func (c *converter) convertRecord(rec record) (*result, error) {
 	res := &result{}
 	from, to := int64(0), int64(0)
 	if err := old.Do(func(tx *store.Tx) error {
-		root, version := tx.Root()
-		res.root, res.version = root, version
-		head, _, err := tx.HistoryHead()
-		if err != nil {
+		var err error
+		if end, err = c.keepEnd(tx, rec, rec.name, rec.source); err != nil {
 			return err
 		}
-		if final, err = c.finalCheckpoint(tx, rec, root, version, head); err != nil {
-			return err
-		}
+		res.root, res.version = end.root, end.version
 		tables, err := tx.Tables()
 		if err != nil {
 			return err
@@ -434,10 +617,6 @@ func (c *converter) convertRecord(rec record) (*result, error) {
 	if err := c.verify(rec, trace, sum, copies); err != nil {
 		return nil, err
 	}
-	body, err := json.Marshal(final)
-	if err != nil {
-		return nil, err
-	}
 	now := c.opts.Now().Unix()
 	err = c.opts.Ledger.Unscoped().Do(func(tx *store.Tx) error {
 		if len(working) > 0 || hw[0] > 0 || hw[1] > 0 {
@@ -453,7 +632,7 @@ func (c *converter) convertRecord(rec record) (*result, error) {
 		if err := tx.Begin(); err != nil {
 			return err
 		}
-		detail := fmt.Sprintf("Converted from %s: %d rows of the trace, the monitor's computation from that version's data (%s to %s), and %d rows copied; the old record's final checkpoint is at version %d, root %s",
+		detail := fmt.Sprintf("Converted from %s: %d rows of the trace, the monitor's computation from that version's data (%s to %s), and %d rows copied; the old record ends at version %d, root %s, and its last signed checkpoint is kept as it was",
 			rec.source, res.rows, iso(from), iso(to), res.copied, res.version, res.root)
 		if err := tx.Exec(store.Insert("runtime_events", map[string]any{
 			"app": rec.app, "id": "evt_conversion_" + strings.ReplaceAll(rec.source, ".", "_"),
@@ -462,12 +641,7 @@ func (c *converter) convertRecord(rec record) (*result, error) {
 			_ = tx.Rollback()
 			return err
 		}
-		if err := tx.Exec(store.Insert("predecessors", map[string]any{
-			"app": rec.app, "record": rec.name, "source": rec.source,
-			"final_root": res.root, "final_version": res.version, "checkpoint": body,
-			"converted_from": from, "converted_to": to, "rows_converted": res.rows,
-			"digest": sum, "converted_at": now,
-		})); err != nil {
+		if err := tx.Exec(store.Insert("predecessors", predecessorRow(rec.app, rec.name, rec.source, end, from, to, res.rows, sum, now))); err != nil {
 			_ = tx.Rollback()
 			return err
 		}
@@ -513,49 +687,30 @@ func writeBatches(st *store.Store, n int, write func(tx *store.Tx, i int) error)
 	return nil
 }
 
-// finalCheckpoint signs the old record's final state, naming the checkpoint
-// it last signed, so the chain of the old record ends in it.
-func (c *converter) finalCheckpoint(tx *store.Tx, rec record, root string, version uint64, head string) (*model.SignedCheckpoint, error) {
-	cp := model.Checkpoint{
-		Instance: c.opts.Instance, Version: version, Root: root, Head: head,
-		IssuedAt: c.opts.Now().Unix(), Reason: "final", ImageDigest: c.opts.ImageDigest,
-		Summary: map[string]any{"record": rec.name, "source": rec.source, "converted_into": "v0.2.0"},
-	}
-	kvs, err := lastCheckpoint(tx)
-	if err != nil {
-		return nil, err
-	}
-	if kvs != nil {
-		cp.Previous = &model.CheckpointRef{Version: kvs.Checkpoint.Version, Root: kvs.Checkpoint.Root}
-		cp.TxSeq = kvs.Checkpoint.TxSeq
-	}
-	return checkpoint.Sign(c.opts.Material.Signer, c.opts.Material.KeyID, cp)
-}
-
 // lastCheckpoint reads the newest checkpoint the old record kept beside its
 // ledger.
-func lastCheckpoint(tx *store.Tx) (*model.SignedCheckpoint, error) {
+func lastCheckpoint(tx *store.Tx) ([]byte, *model.SignedCheckpoint, error) {
 	start, end := []byte{'K'}, []byte{'K' + 1}
 	var last []byte
 	for {
 		kvs, err := tx.Ledger().Backend().Scan(start, end, 256)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if len(kvs) == 0 {
 			break
 		}
-		last = kvs[len(kvs)-1].Value
+		last = append([]byte(nil), kvs[len(kvs)-1].Value...)
 		start = append(append([]byte{}, kvs[len(kvs)-1].Key...), 0)
 	}
 	if last == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	var sc model.SignedCheckpoint
 	if err := json.Unmarshal(last, &sc); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return &sc, nil
+	return last, &sc, nil
 }
 
 // readWorking reads the old record's detection counters and keys them as the

@@ -4,6 +4,9 @@
 package convert
 
 import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"os"
@@ -291,14 +294,17 @@ func (v *volume) checkConverted(t *testing.T, source, finalRoot string) {
 		t.Fatalf("no predecessor row: %v", err)
 	}
 	var sc model.SignedCheckpoint
-	if err := json.Unmarshal(pred.Bytes("checkpoint"), &sc); err != nil {
+	if err := json.Unmarshal(pred.Bytes("conversion_checkpoint"), &sc); err != nil {
 		t.Fatal(err)
 	}
 	if err := checkpoint.VerifyCheckpoint(v.mat.PublicKey(), &sc); err != nil {
-		t.Fatalf("the old record's final checkpoint does not verify: %v", err)
+		t.Fatalf("the checkpoint made at the conversion does not verify: %v", err)
+	}
+	if sc.Checkpoint.Reason != "conversion" || sc.Checkpoint.Summary["made_at_conversion"] != true {
+		t.Fatalf("the conversion's checkpoint is not labelled as made at the conversion: %+v", sc.Checkpoint)
 	}
 	if sc.Checkpoint.Root != finalRoot || pred.Str("final_root") != finalRoot || pred.Str("source") != source {
-		t.Fatalf("the final checkpoint is not of the old record's final state: %s, want %s", sc.Checkpoint.Root, finalRoot)
+		t.Fatalf("the conversion's checkpoint is not of the old record's final state: %s, want %s", sc.Checkpoint.Root, finalRoot)
 	}
 }
 
@@ -454,5 +460,138 @@ func TestAConversionStopsWithoutRoomAndResumes(t *testing.T) {
 	v.checkConverted(t, hours.SourceV040, root)
 	if n := v.count(t, "incidents", app); n != 1 {
 		t.Fatalf("the partial conversion's rows were not removed first: %d incidents", n)
+	}
+}
+
+// signOld signs the old record's state as a checkpoint and keeps it where
+// the old versions kept theirs, as they would have.
+func signOld(t *testing.T, v *volume, st *store.Store) []byte {
+	t.Helper()
+	var body []byte
+	if err := st.Do(func(tx *store.Tx) error {
+		root, version := tx.Root()
+		head, _, err := tx.HistoryHead()
+		if err != nil {
+			return err
+		}
+		sc, err := checkpoint.Sign(v.mat.Signer, v.mat.KeyID, model.Checkpoint{Instance: "test", Version: version, Root: root, Head: head, IssuedAt: 1, Reason: "scheduled"})
+		if err != nil {
+			return err
+		}
+		body, _ = json.Marshal(sc)
+		k := binary.BigEndian.AppendUint64([]byte{'K'}, version)
+		return tx.Ledger().Backend().WriteBatch([]ledger.BatchOp{{Key: k, Value: body}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+// The old record's last signed checkpoint is kept byte for byte, after it is
+// verified and the old ledger is checked to extend it; one that does not
+// verify stops the conversion, and nothing is removed.
+func TestTheOldRecordsLastCheckpointIsKeptAsItWasSigned(t *testing.T) {
+	v := newVolume(t)
+	tenantDir := filepath.Join(v.dir, "tenants", app)
+	tk, err := v.mat.TenantKeys(app, tenantDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := store.Open(filepath.Join(tenantDir, "record"), tk.Commitment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSchema(t, old)
+	fillApp(t, old)
+	signed := signOld(t, v, old)
+	// The record wrote more after its last checkpoint.
+	exec(t, old, store.Insert("registry", map[string]any{"k": "late", "v": []byte("1"), "updated_at": int64(0)}))
+	root := oldRoot(t, old)
+	old.Close()
+	v.openLedger(t)
+	if err := v.run(0); err != nil {
+		t.Fatal(err)
+	}
+	var pred store.Row
+	_ = v.led.Do(func(tx *store.Tx) error {
+		var err error
+		pred, err = tx.QueryOne("SELECT * FROM `predecessors` WHERE app = " + store.Lit(app))
+		return err
+	})
+	if !bytes.Equal(pred.Bytes("checkpoint"), signed) {
+		t.Fatal("the old record's last checkpoint is not kept byte for byte")
+	}
+	var conv model.SignedCheckpoint
+	_ = json.Unmarshal(pred.Bytes("conversion_checkpoint"), &conv)
+	if conv.Checkpoint.Root != root || conv.Checkpoint.Previous == nil || !strings.Contains(conv.Checkpoint.Summary["covers"].(string), "after its last checkpoint") {
+		t.Fatalf("the conversion's checkpoint does not say it covers what came after the last one: %+v", conv.Checkpoint)
+	}
+}
+
+func TestAnOldCheckpointThatDoesNotVerifyStopsTheConversion(t *testing.T) {
+	v := newVolume(t)
+	tenantDir := filepath.Join(v.dir, "tenants", app)
+	tk, _ := v.mat.TenantKeys(app, tenantDir)
+	old, err := store.Open(filepath.Join(tenantDir, "record"), tk.Commitment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSchema(t, old)
+	fillApp(t, old)
+	if err := old.Do(func(tx *store.Tx) error {
+		root, version := tx.Root()
+		_, other, _ := ed25519.GenerateKey(nil)
+		sc, _ := checkpoint.Sign(other, "x", model.Checkpoint{Version: version, Root: root})
+		body, _ := json.Marshal(sc)
+		return tx.Ledger().Backend().WriteBatch([]ledger.BatchOp{{Key: binary.BigEndian.AppendUint64([]byte{'K'}, version), Value: body}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old.Close()
+	v.openLedger(t)
+	if err := v.run(0); err == nil || !strings.Contains(err.Error(), "does not verify") {
+		t.Fatalf("a forged last checkpoint must stop the conversion, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(tenantDir, "record")); err != nil {
+		t.Fatal("the old record was removed although its checkpoint did not verify")
+	}
+}
+
+// The v0.1.40 directory a move to v0.1.43 left behind is kept like a record:
+// its last checkpoint byte for byte, checked, then the directory goes.
+func TestTheDirectoryAMoveLeftIsKeptThenRemoved(t *testing.T) {
+	v := newVolume(t)
+	tenantDir := filepath.Join(v.dir, "tenants", app)
+	tk, _ := v.mat.TenantKeys(app, tenantDir)
+	stale, err := store.Open(filepath.Join(tenantDir, "record"), tk.Commitment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSchema(t, stale)
+	signed := signOld(t, v, stale)
+	stale.Close()
+	v.openLedger(t)
+	sp, _ := store.AppSpace(app)
+	moved, err := v.records.Open(sp, "", tk.Commitment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSchema(t, moved)
+	fillApp(t, moved)
+	moved.Close()
+	if err := v.run(0); err != nil {
+		t.Fatal(err)
+	}
+	var row store.Row
+	_ = v.led.Do(func(tx *store.Tx) error {
+		var err error
+		row, err = tx.QueryOne("SELECT * FROM `predecessors` WHERE app = " + store.Lit(app) + " AND source = 'v0.1.40'")
+		return err
+	})
+	if row == nil || !bytes.Equal(row.Bytes("checkpoint"), signed) {
+		t.Fatal("the directory a move left is not kept with its last checkpoint")
+	}
+	if _, err := os.Stat(filepath.Join(tenantDir, "record")); !os.IsNotExist(err) {
+		t.Fatalf("the directory a move left is still there: %v", err)
 	}
 }

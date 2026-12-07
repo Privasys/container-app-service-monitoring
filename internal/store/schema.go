@@ -565,9 +565,10 @@ var baseTables = []tableDDL{
 	},
 	{
 		// The records this ledger was converted from: for each, its final
-		// root and version and the checkpoint signed over them when it was
-		// converted, so anyone holding evidence from the old record can check
-		// it, and the conversion, against that checkpoint.
+		// root and version, its last signed checkpoint exactly as it signed
+		// it (empty when it signed none), and the checkpoint made at the
+		// conversion over its final state, so anyone holding evidence from
+		// the old record can check it, and the conversion, against them.
 		name: "predecessors",
 		ddl: `CREATE TABLE ` + "`predecessors`" + ` (
 			app VARCHAR(64) NOT NULL,
@@ -576,6 +577,7 @@ var baseTables = []tableDDL{
 			final_root CHAR(64) NOT NULL,
 			final_version BIGINT UNSIGNED NOT NULL,
 			checkpoint BLOB NOT NULL,
+			conversion_checkpoint BLOB NOT NULL,
 			converted_from BIGINT NOT NULL,
 			converted_to BIGINT NOT NULL,
 			rows_converted BIGINT NOT NULL,
@@ -630,7 +632,7 @@ var VerifiedColumns = map[string][]string{
 	"rounds": {"app", "period_start", "width_seconds", "ran_bits", "trusted_ms", "committed_ms",
 		"rows_written", "rows_merged", "rows_deleted", "clock"},
 	"predecessors": {"app", "record", "source", "final_root", "final_version", "checkpoint",
-		"converted_from", "converted_to", "rows_converted", "digest", "converted_at"},
+		"conversion_checkpoint", "converted_from", "converted_to", "rows_converted", "digest", "converted_at"},
 	"reports": {"app", "id", "service_id", "period_from", "period_to", "label",
 		"availability_ppm", "user_availability_ppm", "coverage_ppm",
 		"downtime_seconds", "outages", "evidence_hash", "evidence", "document",
