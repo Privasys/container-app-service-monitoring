@@ -347,3 +347,14 @@ func TestTheInstanceKeepsItsRowsWhenConfiguredForATenant(t *testing.T) {
 		t.Fatalf("the configured instance may not reclaim its ledger: %v", err)
 	}
 }
+
+// The platform clock's data is the instance's: an app's monitor reads none.
+func TestAnAppReadsNoClockData(t *testing.T) {
+	h := newHarness(t)
+	if _, err := h.mon.ClockReadings("", 10); err == nil {
+		t.Fatal("an app read the clock's readings")
+	}
+	if _, err := h.mon.ClockEnclaves(); err == nil {
+		t.Fatal("an app read the fleet")
+	}
+}

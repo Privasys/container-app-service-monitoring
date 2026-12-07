@@ -45,7 +45,7 @@ func (m *Monitor) PruneSamples(p *auth.Principal, before int64) (*PruneResult, e
 }
 
 // errNotTheInstance refuses a ledger-wide operation asked of an app.
-var errNotTheInstance = fmt.Errorf("the ledger is the instance's: only the instance reclaims its history")
+var errNotTheInstance = fmt.Errorf("only the instance does this: the ledger's history, its anchor and the platform clock are the instance's, not an app's")
 
 // ReclaimStorage removes the ledger history behind the checkpoint at
 // beforeVersion.

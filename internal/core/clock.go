@@ -155,7 +155,7 @@ func (m *Monitor) RecordClockReadings(readings []model.ClockReading, states []mo
 // pendingClock is the fleet positions handed to the round in progress, which
 // are newer than the ledger's until the round commits.
 func (m *Monitor) pendingClock() map[string]model.ClockEnclave {
-	if m.opts.Rounds == nil {
+	if m.opts.Rounds == nil || m.App() != "" {
 		return nil
 	}
 	states, _ := m.opts.Rounds.PendingClock()
@@ -321,6 +321,9 @@ func (m *Monitor) RaiseClockAlert(event, subject, message string, payload map[st
 // ClockEnclaves returns the monitor's position on every enclave it has
 // polled.
 func (m *Monitor) ClockEnclaves() ([]model.ClockEnclave, error) {
+	if m.App() != "" {
+		return nil, errNotTheInstance
+	}
 	var out []model.ClockEnclave
 	err := m.st.Do(func(tx *store.Tx) error {
 		rows, err := tx.Query("SELECT * FROM `clock_enclaves` WHERE " + tx.Mine() + " ORDER BY name, enclave_id")
@@ -356,6 +359,9 @@ func (m *Monitor) ClockEnclaves() ([]model.ClockEnclave, error) {
 // ClockEnclave returns the monitor's position on one enclave, or nil
 // when it has never polled it.
 func (m *Monitor) ClockEnclave(enclaveID string) (*model.ClockEnclave, error) {
+	if m.App() != "" {
+		return nil, errNotTheInstance
+	}
 	if p, ok := m.pendingClock()[enclaveID]; ok {
 		return &p, nil
 	}
@@ -376,6 +382,10 @@ func (m *Monitor) ClockEnclave(enclaveID string) (*model.ClockEnclave, error) {
 // (the current hour's), newest first, optionally for one enclave. Older
 // rounds keep a summary per enclave.
 func (m *Monitor) ClockReadings(enclaveID string, limit int) ([]model.ClockReading, error) {
+	// The clock is platform data: only the instance reads it.
+	if m.App() != "" {
+		return nil, errNotTheInstance
+	}
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
@@ -483,6 +493,9 @@ func (m *Monitor) ClockActions(limit int) ([]model.ClockAction, error) {
 // reuses a sequence number and never believes a time earlier than one it
 // already signed.
 func (m *Monitor) ClockHighWater() (seq, monitorMs int64, err error) {
+	if m.App() != "" {
+		return 0, 0, errNotTheInstance
+	}
 	err = m.st.Do(func(tx *store.Tx) error {
 		hw, err := readHighWater(tx)
 		if err != nil {
