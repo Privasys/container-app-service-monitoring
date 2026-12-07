@@ -4,6 +4,9 @@
 package api
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -76,6 +79,16 @@ func (s *Server) wellKnown(w http.ResponseWriter, _ *http.Request) {
 			"app_id":       "1.3.6.1.4.1.65230.4.1",
 		},
 		"webhook_schema": "privasys.monitor.alert/v1",
+	}
+	// The key's fingerprint, as the attested certificate of the monitor app
+	// carries it (OID 1.3.6.1.4.1.65230.5.4.1). A reader confirms the key
+	// against that certificate, or the anchor, never against this document.
+	if raw, err := base64.StdEncoding.DecodeString(publicKey); err == nil {
+		sum := sha256.Sum256(raw)
+		body["signing_key"].(map[string]any)["key_sha256"] = hex.EncodeToString(sum[:])
+	}
+	if s.HomeApp != "" {
+		body["app_id"] = s.HomeApp
 	}
 	if cp, err := s.mon.LatestCheckpoint(); err == nil && cp != nil {
 		body["latest_checkpoint"] = cp

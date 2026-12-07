@@ -75,7 +75,7 @@ func bucketsOf(rows []*hours.Row, from, to int64) []model.Bucket {
 func intervalBucket(row *hours.Row, start, end int64, ok bool) model.Bucket {
 	b := model.Bucket{
 		MonitorID: row.Check, ComponentID: row.Component, ServiceID: row.Service,
-		Start: start, Width: end - start,
+		Start: start, Width: end - start, Source: row.Source,
 	}
 	rounds := int((end - start + hours.Round - 1) / hours.Round)
 	if ok {
@@ -313,6 +313,41 @@ func (m *Monitor) committedUntil(tx *store.Tx) (int64, error) {
 		return 0, err
 	}
 	return row.Int("period_start") + row.Int("width_seconds"), nil
+}
+
+// Converted is a stretch of an app's history converted from an earlier
+// version's record: the monitor's computation from that version's data, not
+// readings this version committed. The old record's final checkpoint is
+// kept, so the conversion can be checked against the old ledger.
+type Converted struct {
+	Source       string `json:"source"`
+	From         int64  `json:"from"`
+	To           int64  `json:"to"`
+	FinalVersion uint64 `json:"final_version"`
+	FinalRoot    string `json:"final_root"`
+}
+
+// ConvertedHistory lists the app's converted stretches, from the records it
+// was converted from.
+func (m *Monitor) ConvertedHistory() ([]Converted, error) {
+	var out []Converted
+	err := m.st.Do(func(tx *store.Tx) error {
+		rows, err := tx.Query("SELECT * FROM `predecessors` WHERE " + tx.Mine() + " ORDER BY converted_from")
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if row.Int("converted_from") == 0 {
+				continue
+			}
+			out = append(out, Converted{
+				Source: row.Str("source"), From: row.Int("converted_from"), To: row.Int("converted_to"),
+				FinalVersion: row.Uint("final_version"), FinalRoot: row.Str("final_root"),
+			})
+		}
+		return nil
+	})
+	return out, err
 }
 
 // SampleEvidence and ReadingEvidence proved one reading. Since v0.2.0 a

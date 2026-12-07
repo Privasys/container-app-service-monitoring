@@ -239,6 +239,10 @@ jobs:
           curl -fsS -H "$AUTH" "http://127.0.0.1:$PORT/api/v1/alerts" > /tmp/alerts.json
           jq -e '[.alerts[].deliveries[]? | select(.delivered)] | length > 0' /tmp/alerts.json > /dev/null
           sleep 70
+          # The outage is in the ledger once its five-minute round is
+          # committed: the round's end, and the commit lag.
+          COMMITTED=$(( ( $(date +%s) / 300 + 1 ) * 300 + 20 ))
+          while [ "$(date +%s)" -lt "$COMMITTED" ]; do sleep 5; done
 
           echo "--- a maintenance window declared after the fact is not excluded ---"
           SVC=$(curl -fsS -H "$AUTH" "http://127.0.0.1:$PORT/api/v1/services" | jq -r '.services[0].id')
@@ -261,7 +265,12 @@ jobs:
 
           docker cp /tmp/report.json monitor-smoke:/tmp/report.json
           docker cp /tmp/key.json monitor-smoke:/tmp/key.json
-          docker exec monitor-smoke monitor-verify report /tmp/report.json --key /tmp/key.json
+          # monitor-verify uses a key only once it is confirmed. Off the
+          # platform there is no attested certificate to confirm it with, so
+          # the smoke test confirms it with its own fingerprint of the key it
+          # holds, as a reader with a fingerprint from elsewhere would.
+          KEYSHA=$(jq -r .public_key /tmp/key.json | base64 -d | sha256sum | cut -d' ' -f1)
+          docker exec monitor-smoke monitor-verify report /tmp/report.json --key /tmp/key.json --key-sha256 "$KEYSHA"
 
           # A signed wrong answer has to fail. Both directions: a report
           # edited to hide the outage, and evidence swapped for a
@@ -270,31 +279,30 @@ jobs:
             /tmp/report.json > /tmp/report-edited.json
           docker cp /tmp/report-edited.json monitor-smoke:/tmp/report-edited.json
           if docker exec monitor-smoke monitor-verify report /tmp/report-edited.json \
-               --key /tmp/key.json --quiet; then
+               --key /tmp/key.json --key-sha256 "$KEYSHA" --quiet; then
             echo "::error::A report edited to hide an outage verified."; exit 1
           fi
           jq '.evidence.buckets |= map(.down_count = 0 | .verdict = "up")' \
             /tmp/report.json > /tmp/report-swapped.json
           docker cp /tmp/report-swapped.json monitor-smoke:/tmp/report-swapped.json
           if docker exec monitor-smoke monitor-verify report /tmp/report-swapped.json \
-               --key /tmp/key.json --quiet; then
+               --key /tmp/key.json --key-sha256 "$KEYSHA" --quiet; then
             echo "::error::A report with substituted evidence verified."; exit 1
           fi
 
           echo "--- an evidence bundle, and one that was edited ---"
-          MON=$(jq -r '.evidence.buckets[] | select(.width == 60) | .monitor_id' /tmp/report.json | head -1)
-          W=$(jq -r '.evidence.buckets[] | select(.width == 60) | .width' /tmp/report.json | head -1)
-          S=$(jq -r '.evidence.buckets[] | select(.width == 60) | .start' /tmp/report.json | head -1)
+          MON=$(jq -r '.evidence.buckets[0].monitor_id' /tmp/report.json)
+          W=$(jq -r '.evidence.buckets[0].width' /tmp/report.json)
+          S=$(jq -r '.evidence.buckets[0].start' /tmp/report.json)
           curl -fsS -H "$AUTH" "http://127.0.0.1:$PORT/api/v1/proofs/buckets/$MON/$W/$S" > /tmp/bundle.json
-          # The minute the report cites is proven present, by the row that
-          # holds it: its own row before v0.1.41, since then its hour's
-          # commitment or the report's own evidence.
+          # The stretch of rounds the report cites is proven present, by the
+          # check's row of the trace that holds it.
           jq -e '.present == true' /tmp/bundle.json > /dev/null
           jq -e --argjson s "$S" '(.bucket == null and .row.bucket_start == $s) or .bucket.start == $s' \
             /tmp/bundle.json > /dev/null
           docker cp /tmp/bundle.json monitor-smoke:/tmp/bundle.json
-          docker exec monitor-smoke monitor-verify bundle /tmp/bundle.json --key /tmp/key.json
-          # Edits to what the bundle proves: the minute's figures, its start,
+          docker exec monitor-smoke monitor-verify bundle /tmp/bundle.json --key /tmp/key.json --key-sha256 "$KEYSHA"
+          # Edits to what the bundle proves: the stretch's figures, its start,
           # and the present flag. Each one has to be refused.
           jq -c . /tmp/bundle.json > /tmp/bundle-plain.json
           jq -c 'if .bucket then .bucket.up += 1 else .row.up_count += 1 end' /tmp/bundle.json > /tmp/bundle-counts.json
@@ -306,7 +314,7 @@ jobs:
             fi
             docker cp "/tmp/bundle-$edited.json" "monitor-smoke:/tmp/bundle-$edited.json"
             if docker exec monitor-smoke monitor-verify bundle "/tmp/bundle-$edited.json" \
-                 --key /tmp/key.json --quiet; then
+                 --key /tmp/key.json --key-sha256 "$KEYSHA" --quiet; then
               echo "::error::An evidence bundle with its $edited edited verified."; exit 1
             fi
           done
@@ -314,7 +322,7 @@ jobs:
           echo "--- the checkpoint chain and the lineage fold ---"
           curl -fsS -H "$AUTH" "http://127.0.0.1:$PORT/api/v1/checkpoints?limit=100" > /tmp/chain.json
           docker cp /tmp/chain.json monitor-smoke:/tmp/chain.json
-          docker exec monitor-smoke monitor-verify chain /tmp/chain.json --key /tmp/key.json
+          docker exec monitor-smoke monitor-verify chain /tmp/chain.json --key /tmp/key.json --key-sha256 "$KEYSHA"
           FROM=$(jq '[.checkpoints[].checkpoint.version] | min' /tmp/chain.json)
           TO=$(jq '[.checkpoints[].checkpoint.version] | max' /tmp/chain.json)
           curl -fsS -H "$AUTH" "http://127.0.0.1:$PORT/api/v1/audit/roots?from=$FROM&to=$TO" > /tmp/roots.json
@@ -323,13 +331,13 @@ jobs:
             to:   ($c[0].checkpoints[] | select(.checkpoint.version == $t)),
             roots: $r[0].roots }' > /tmp/lineage.json
           docker cp /tmp/lineage.json monitor-smoke:/tmp/lineage.json
-          docker exec monitor-smoke monitor-verify lineage /tmp/lineage.json --key /tmp/key.json
+          docker exec monitor-smoke monitor-verify lineage /tmp/lineage.json --key /tmp/key.json --key-sha256 "$KEYSHA"
           # A rewritten history must not fold to the anchored head.
           jq '.roots[0].root = "0000000000000000000000000000000000000000000000000000000000000000"' \
             /tmp/lineage.json > /tmp/lineage-bad.json
           docker cp /tmp/lineage-bad.json monitor-smoke:/tmp/lineage-bad.json
           if docker exec monitor-smoke monitor-verify lineage /tmp/lineage-bad.json \
-               --key /tmp/key.json --quiet; then
+               --key /tmp/key.json --key-sha256 "$KEYSHA" --quiet; then
             echo "::error::A substituted root folded to the anchored head."; exit 1
           fi
 

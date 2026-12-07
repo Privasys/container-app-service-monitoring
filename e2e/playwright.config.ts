@@ -10,7 +10,9 @@ import { BASE_URL } from './monitor';
 // missing; the proof arithmetic runs everywhere.
 export default defineConfig({
   testDir: '.',
-  timeout: 180_000,
+  // The first round is committed up to five minutes after the monitor
+  // starts, and the suite waits for it before its first test.
+  timeout: 480_000,
   expect: { timeout: 15_000 },
   fullyParallel: false,
   workers: 1,

@@ -46,7 +46,7 @@ test('a reader can check a figure in their own browser', async ({ page }) => {
   await clickTodaysBar(page);
 
   const panel = page.locator('.component').first().locator('.verify');
-  await expect(panel).toContainText('folded intervals');
+  await expect(panel).toContainText('rounds with a reading');
   await expect(panel.locator('.check')).not.toHaveCount(0);
 
   const proof = panel.locator('.check', { hasText: 'Merkle proof' });
@@ -78,14 +78,27 @@ test('an edited figure is refused in the page', async ({ page }) => {
   await expect(signature).not.toHaveClass(/pass/);
 });
 
-// A figure in the window still open is not committed, and the page says
+// The signing key's bytes come from the monitor, and a key is only used
+// once the monitor app's attested certificate, or its anchor, confirms it.
+// On a host no control plane attests, the page says it cannot, and offers
+// no signature as checked.
+test('the page does not trust a key it cannot confirm', async ({ page }) => {
+  await page.goto('/status');
+  await clickTodaysBar(page);
+
+  const panel = page.locator('.component').first().locator('.verify');
+  await expect(panel).toContainText('cannot be confirmed');
+  const signature = panel.locator('.check', { hasText: 'Monitor signature' });
+  await expect(signature).toHaveClass(/unknown/);
+});
+
+// A figure in the round still open is not committed, and the page says
 // when it will be instead of offering a check that cannot succeed.
 test('a figure not committed yet says when it will be checkable', async ({ page }) => {
   await page.route('**/api/v1/public/uptime/**', async (route) => {
     const response = await route.fetch();
     const uptime = await response.json();
     uptime.committed_until = 0;
-    if (uptime.width === 3600) uptime.buckets = [];
     await route.fulfill({ json: uptime });
   });
   let asked = false;

@@ -37,15 +37,22 @@ const api = (path) => fetch(path, { headers: { accept: 'application/json' } }).t
 });
 
 let publicKey = null;
+let keyConfirmed = null;
 let page = null;
 
 async function load() {
   try {
+    // The key's bytes may come from the monitor; whether they are the
+    // monitor's key is confirmed against its attested certificate, or its
+    // anchor, before any signature is checked with them.
     const wellKnown = await api('/.well-known/privasys-monitor.json');
-    publicKey = wellKnown.signing_key ? wellKnown.signing_key.public_key : null;
+    const candidate = wellKnown.signing_key ? wellKnown.signing_key.public_key : null;
+    keyConfirmed = await window.MonitorVerify.confirmKey(candidate, wellKnown.app_id, location.hostname);
+    publicKey = keyConfirmed.ok ? candidate : null;
   } catch (err) {
     // The page still renders without it; the verification section will
-    // say the key could not be fetched rather than claiming a pass.
+    // say the key could not be confirmed rather than claiming a pass.
+    keyConfirmed = { ok: false, why: err.message };
   }
   page = await api(slug ? `${publicBase}/status/${encodeURIComponent(slug)}` : `${publicBase}/status`);
   if (appId) {
@@ -242,35 +249,31 @@ async function verifyDay(component, day, host) {
   try {
     const from = day.start;
     const to = day.start + 86400;
-    // Hours where the day has them, minutes where it does not yet: the
-    // hour in progress has no hour bucket, and the bar for today is drawn
-    // from its minutes.
-    let buckets = [];
-    let uptime = null;
-    for (const width of ['3600', '60']) {
-      const params = new URLSearchParams({ from, to, width });
-      if (slug) params.set('service', slug);
-      uptime = await api(`${publicBase}/uptime/${encodeURIComponent(page.slug)}?${params}`);
-      buckets = (uptime.buckets || []).filter((b) => b.component_id === component.id);
-      if (buckets.length > 0) break;
-    }
+    // The day's stretches of rounds in the same state, from the trace:
+    // exact to the five minutes at every age.
+    const params = new URLSearchParams({ from, to, width: '3600' });
+    if (slug) params.set('service', slug);
+    const uptime = await api(`${publicBase}/uptime/${encodeURIComponent(page.slug)}?${params}`);
+    const buckets = (uptime.buckets || []).filter((b) => b.component_id === component.id);
     if (buckets.length === 0) {
       panel.textContent = `No readings are held for ${day.date}. A day with no readings is drawn as unknown, ` +
         'not as a good day.';
       return;
     }
-    // The bar's own arithmetic, recomputed from the rows.
+    // The bar's own arithmetic, recomputed from the rounds.
     const observed = buckets.filter((b) => b.up + b.degraded + b.down > 0);
     const down = observed.filter((b) => b.verdict === 'down');
+    const rounds = (list) => list.reduce((n, b) => n + b.width / 300, 0);
     const recomputed = observed.length === 0 ? -1
-      : Math.round(((observed.length - down.length) / observed.length) * 1000000);
+      : Math.round(((rounds(observed) - rounds(down)) / rounds(observed)) * 1000000);
+    const converted = buckets.some((b) => b.source);
 
     // Only a committed figure is offered for checking.
     const committedUntil = uptime.committed_until || 0;
-    const committed = buckets.filter((b) => b.width === 3600 || b.start + b.width <= committedUntil);
+    const committed = buckets.filter((b) => b.start + b.width <= committedUntil);
     if (committed.length === 0) {
       const at = checkableAt(buckets[0], uptime);
-      panel.textContent = `${day.date}: ${observed.length} folded intervals so far, all in the window still open, ` +
+      panel.textContent = `${day.date}: ${rounds(observed)} rounds so far, all in the round still open, ` +
         `so they are not committed yet. They are checkable from ${formatClock(at)}.`;
       return;
     }
@@ -290,9 +293,21 @@ async function verifyDay(component, day, host) {
 
     panel.innerHTML = '';
     const intro = document.createElement('p');
-    intro.textContent = `${day.date}: ${observed.length} folded intervals, ${down.length} of them down, ` +
-      `which is ${formatPPM(recomputed)} for the day. One of those intervals was fetched with its proof:`;
+    intro.textContent = `${day.date}: ${rounds(observed)} rounds with a reading, ${rounds(down)} of them down, ` +
+      `which is ${formatPPM(recomputed)} for the day. One stretch of them was fetched with its proof:`;
     panel.appendChild(intro);
+    if (converted) {
+      const note = document.createElement('p');
+      note.className = 'converted';
+      note.textContent = 'Part of this day was converted from an earlier version of the monitor: those figures are ' +
+        "the monitor's computation from that version's data, not readings this version committed.";
+      panel.appendChild(note);
+    }
+    if (keyConfirmed && !keyConfirmed.ok) {
+      const note = document.createElement('p');
+      note.textContent = keyConfirmed.why;
+      panel.appendChild(note);
+    }
     for (const check of checks) {
       const row = document.createElement('div');
       row.className = `check ${check.state}`;

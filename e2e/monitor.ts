@@ -73,10 +73,10 @@ export async function start(): Promise<Harness> {
       MONITOR_DEV_AUTH: '1',
       MONITOR_SELF_CONFIGURE: '1',
       MONITOR_PACK: 'example-saas',
+      // A round is five minutes and is committed five seconds after it
+      // ends, so a figure is checkable on the page within about five
+      // minutes of being read.
       MONITOR_ROLLUP_LAG: '5s',
-      // A window a minute long, so a figure is committed, and checkable on
-      // the page, within about a minute and a half of being read.
-      MONITOR_READING_WINDOW: '60s',
     },
     stdio: 'ignore',
   }));
@@ -116,12 +116,12 @@ export async function api(path: string, body?: unknown): Promise<any> {
 }
 
 // waitForReadings blocks until the monitor has taken readings AND committed
-// them: folded into minutes and held by a committed window.
+// them: in a round whose commit has landed.
 //
 // A committed figure is what the page offers to check and what a proof is
 // about, so waiting only for readings would race the commit and leave the
 // bar for today with nothing checkable yet.
-export async function waitForReadings(minimum = 2, seconds = 180) {
+export async function waitForReadings(minimum = 2, seconds = 420) {
   const services = await api('/api/v1/services');
   const service = services.services[0];
   // The status page's tests open the first component's bar, so that is the
@@ -133,7 +133,7 @@ export async function waitForReadings(minimum = 2, seconds = 180) {
     const { samples } = await api('/api/v1/samples?limit=20');
     if ((samples || []).length >= minimum) {
       const response = await fetch(
-        `${BASE_URL}/api/v1/public/uptime/${encodeURIComponent(service.slug)}?width=60&from=1&to=${Math.floor(Date.now() / 1000) + 3600}`);
+        `${BASE_URL}/api/v1/public/uptime/${encodeURIComponent(service.slug)}?width=3600&from=1&to=${Math.floor(Date.now() / 1000) + 3600}`);
       if (response.ok) {
         const uptime = await response.json();
         const committed = (uptime.buckets || []).some((b: { component_id: string; start: number; width: number }) =>

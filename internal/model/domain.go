@@ -673,6 +673,10 @@ type Bucket struct {
 	LatencyP95    int    `json:"latency_p95"`
 	LatencyMax    int    `json:"latency_max"`
 	Verdict       string `json:"verdict"`
+	// Source is empty for an interval this monitor recorded, and names the
+	// version whose record it was converted from otherwise: the monitor's
+	// computation from that version's data, not readings it committed.
+	Source string `json:"source,omitempty"`
 }
 
 // Total is the number of readings folded into the bucket.

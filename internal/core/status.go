@@ -60,6 +60,10 @@ type StatusPage struct {
 	// status page: it names the build that produced the figures and the
 	// authenticated state they were read at.
 	Attestation Attestation `json:"attestation"`
+	// Converted names the stretches of history converted from an earlier
+	// version: the figures there are this monitor's computation from that
+	// version's data, and the page says so.
+	Converted []Converted `json:"converted,omitempty"`
 }
 
 // Attestation is the page's own provenance.
@@ -192,6 +196,9 @@ func (m *Monitor) Status(serviceID string, now int64) (*StatusPage, error) {
 
 	page.Indicator = worst
 	page.Headline = headline(worst)
+	if page.Converted, err = m.ConvertedHistory(); err != nil {
+		return nil, err
+	}
 
 	page.Attestation = Attestation{
 		Instance: m.opts.Name, ImageDigest: m.opts.ImageDigest, Vantage: m.opts.Vantage,

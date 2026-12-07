@@ -54,6 +54,13 @@ func main() {
 	pubKey := flags.String("public-key", "", "the base64 verification key, instead of --key")
 	quiet := flags.Bool("quiet", false, "print nothing; report the result in the exit status")
 	heldPath := flags.String("from", "", "continuity: a signed checkpoint you already hold, which the run must start from")
+	attest := flags.String("attest", "", "confirm the key against the monitor's attested certificate: its host[:port]")
+	asURL := flags.String("attestation-server", "", "with --attest: the attestation server that verifies the quote")
+	asToken := flags.String("attestation-token", "", "with --attest: a token for the attestation server")
+	debug := flags.Bool("allow-debug-images", false, "with --attest: accept a monitor on a development image")
+	anchorURL := flags.String("anchor", "", "confirm the key against the anchor the control plane holds for the monitor: its URL")
+	keySHA := flags.String("key-sha256", "", "confirm the key against a fingerprint you obtained yourself, hex")
+	unconfirmed := flags.Bool("unconfirmed-key", false, "use the key without confirming it, and say so")
 	if err := flags.Parse(os.Args[3:]); err != nil {
 		os.Exit(2)
 	}
@@ -61,6 +68,16 @@ func main() {
 	pub, err := loadKey(*keyPath, *pubKey)
 	if err != nil && command != "lineage" {
 		fail(*quiet, err)
+	}
+	var keyCheck check
+	if command != "lineage" {
+		keyCheck, err = confirmKey(pub, keySources{
+			Attest: *attest, AttestationServer: *asURL, AttestationToken: *asToken, AllowDebug: *debug,
+			Anchor: *anchorURL, Fingerprint: *keySHA, Unconfirmed: *unconfirmed,
+		})
+		if err != nil {
+			fail(*quiet, err)
+		}
 	}
 
 	var checks []check
@@ -83,6 +100,9 @@ func main() {
 	}
 	if err != nil {
 		fail(*quiet, err)
+	}
+	if command != "lineage" {
+		checks = append([]check{keyCheck}, checks...)
 	}
 
 	failed := 0
@@ -113,6 +133,13 @@ monitor-verify checks a Privasys service monitor's evidence offline.
   monitor-verify lineage <lineage.json>
   monitor-verify continuity <continuity.json> --key <key.json> [--from <checkpoint.json>]
   monitor-verify report  <report.json>   --key <key.json>
+
+The key is used only once it is confirmed, by one of:
+  --attest <host[:port]> [--attestation-server URL --attestation-token T]
+      the SHA-256 the monitor's attested certificate carries (OID 1.3.6.1.4.1.65230.5.4.1)
+  --anchor <url>      the fingerprint the control plane's anchor holds for the monitor
+  --key-sha256 <hex>  a fingerprint you obtained yourself
+  --unconfirmed-key   use it anyway; the result says the key is not confirmed
 `))
 }
 

@@ -165,6 +165,9 @@ func verifyTraceInterval(b *model.EvidenceBundle, want *model.Bucket) error {
 	if row.Check != want.MonitorID {
 		return errors.New("interval: the row is another check's trace")
 	}
+	if row.Source != want.Source {
+		return errors.New("interval: the interval does not say where the row came from")
+	}
 	if want.Width <= 0 || want.Width%hours.Round != 0 || want.Start%hours.Round != 0 {
 		return errors.New("interval: an interval of the trace is whole rounds")
 	}

@@ -195,6 +195,16 @@ async function verifyInterval(bundle, figure) {
   }
   let claimed = bundle.bucket || null;
   let held = [];
+  if (bundle.table === 'app_hours') {
+    const trace = traceHolds(row, claimed);
+    if (!trace.ok) return trace;
+    if (figure && !sameInterval(claimed, figure)) {
+      return { ok: false, why: 'the interval proven is not the figure the page drew' };
+    }
+    return { ok: true, why: `the check's trace for the ${row.width_seconds}s period beginning ${row.period_start} ` +
+      `says every round from ${claimed.start} to ${claimed.start + claimed.width} was ${claimed.verdict}` +
+      (figure ? ', and it is the figure the page drew' : '') };
+  }
   if (bundle.table === 'buckets') {
     held = [intervalOfRow(row)];
     claimed = claimed || held[0];
@@ -219,6 +229,16 @@ async function verifyInterval(bundle, figure) {
     return { ok: false, why: `a ${bundle.table} row does not hold folded intervals` };
   }
   if (!claimed) return { ok: false, why: 'the bundle names no interval' };
+  // Since v0.2.0 a report holds stretches of rounds; an interval inside one
+  // is held by it.
+  if (bundle.table === 'reports' && isStretch(claimed) &&
+      held.some((h) => isStretch(h) && h.monitor_id === claimed.monitor_id && h.verdict === claimed.verdict &&
+        h.start <= claimed.start && claimed.start + claimed.width <= h.start + h.width)) {
+    if (figure && !sameInterval(claimed, figure)) {
+      return { ok: false, why: 'the interval proven is not the figure the page drew' };
+    }
+    return { ok: true, why: `the report's evidence holds the rounds from ${claimed.start} to ${claimed.start + claimed.width}` };
+  }
   const found = held.find((h) => h.monitor_id === claimed.monitor_id && h.width === claimed.width &&
     h.start === claimed.start);
   if (!found) return { ok: false, why: `the row does not hold the ${claimed.width}s interval beginning ${claimed.start}` };
@@ -230,6 +250,94 @@ async function verifyInterval(bundle, figure) {
   }
   return { ok: true, why: `the ${bundle.table} row holds the ${claimed.width}s interval beginning ${claimed.start}` +
     (figure ? ', and it is the figure the page drew' : '') };
+}
+
+// ROUND is the five-minute round, one bit of a check's trace.
+const ROUND = 300;
+
+function isStretch(b) {
+  if (!b || b.width <= 0 || b.width % ROUND !== 0 || b.start % ROUND !== 0) return false;
+  const rounds = b.width / ROUND;
+  return (b.verdict === 'down' && b.down === rounds && b.up === 0) ||
+    (b.verdict === 'up' && b.up === rounds && b.down === 0);
+}
+
+function traceBit(bytes, i) {
+  return i >= 0 && (i >> 3) < bytes.length && (bytes[i >> 3] & (1 << (i & 7))) !== 0;
+}
+
+// traceHolds checks an interval against a check's row of app_hours, as
+// monitor-verify does: the row is the check's, and every round of the
+// interval is done and up, or done and down, by the row's own bits.
+function traceHolds(row, claimed) {
+  if (!claimed) return { ok: false, why: 'the bundle names no interval' };
+  if (row.check_id !== claimed.monitor_id) return { ok: false, why: "the row is another check's trace" };
+  if ((row.source || '') !== (claimed.source || '')) {
+    return { ok: false, why: 'the interval does not say where the row came from' };
+  }
+  if (!isStretch(claimed)) return { ok: false, why: "the interval's counts are not its rounds" };
+  const done = base64ToBytes(row.done_bits || '');
+  const ok = base64ToBytes(row.ok_bits || '');
+  const up = claimed.verdict !== 'down';
+  if (claimed.start < row.period_start || claimed.start + claimed.width > row.period_start + row.width_seconds) {
+    return { ok: false, why: 'the interval is outside the row' };
+  }
+  for (let t = claimed.start; t < claimed.start + claimed.width; t += ROUND) {
+    const i = (t - row.period_start) / ROUND;
+    if (!traceBit(done, i) || traceBit(ok, i) !== up) {
+      return { ok: false, why: `the row's bits do not say the round at ${t} was ${claimed.verdict}` };
+    }
+  }
+  return { ok: true };
+}
+
+// The control planes whose attestation a page trusts to name the signing
+// key, by the page's own host: nothing the monitor serves picks them.
+function controlPlaneFor(host) {
+  if (/(^|\.)test\.privasys\.org$/.test(host)) return 'https://api.developer.test.privasys.org';
+  if (/(^|\.)privasys\.org$/.test(host)) return 'https://api.developer.privasys.org';
+  return null;
+}
+
+const SIGNING_KEY_OID = '1.3.6.1.4.1.65230.5.4.1';
+
+// confirmKey checks that a signing key is the one the monitor app's attested
+// certificate names. The key itself may come from anywhere, the monitor
+// included: it is used only once its SHA-256 equals the value the platform
+// read from the certificate in an attestation of its own, or the one the
+// anchor holds. Without either, the key is not confirmed, and no signature
+// check passes on it.
+async function confirmKey(publicKeyB64, appId, host) {
+  if (!publicKeyB64) return { ok: false, why: 'no signing key was fetched' };
+  const plane = controlPlaneFor(host || location.hostname);
+  if (!plane || !appId) {
+    return { ok: false, why: 'no control plane attests this monitor, so its signing key cannot be confirmed' };
+  }
+  const fingerprint = bytesToHex(await sha256(base64ToBytes(publicKeyB64)));
+  const attempts = [];
+  try {
+    const r = await fetch(`${plane}/api/v1/monitor/${encodeURIComponent(appId)}/anchor`, { headers: { accept: 'application/json' } });
+    if (r.ok) {
+      const anchor = (await r.json()).anchor;
+      if (anchor && anchor.key_sha256 === fingerprint) {
+        return { ok: true, why: `the key is the one the anchor at ${new URL(plane).host} holds for the monitor` };
+      }
+      if (anchor) attempts.push('the anchor names another key');
+    }
+  } catch (err) { /* no anchor service: the attestation is asked instead */ }
+  try {
+    const r = await fetch(`${plane}/api/v1/apps/${encodeURIComponent(appId)}/attest`, { headers: { accept: 'application/json' } });
+    if (!r.ok) throw new Error(`the attestation answered ${r.status}`);
+    const att = await r.json();
+    const ext = (att.app_extensions || []).find((e) => e.oid === SIGNING_KEY_OID);
+    if (ext && (ext.value_hex || '').toLowerCase() === fingerprint) {
+      return { ok: true, why: `the key is the one the attested certificate of app ${appId} names, as ${new URL(plane).host} read it` };
+    }
+    attempts.push(ext ? 'the attested certificate names another key' : 'the attested certificate names no signing key');
+  } catch (err) {
+    attempts.push(err.message);
+  }
+  return { ok: false, why: `the signing key could not be confirmed: ${attempts.join('; ')}` };
 }
 
 // verifyBundle runs the whole chain and returns one result per check,
@@ -290,4 +398,4 @@ async function verifyBundle(bundle, publicKeyB64, figure) {
   return checks;
 }
 
-window.MonitorVerify = { verifyBundle, verifyInterval, verifyProof, canonical, bytesToHex };
+window.MonitorVerify = { verifyBundle, verifyInterval, verifyProof, canonical, bytesToHex, confirmKey, traceHolds };
