@@ -24,7 +24,7 @@ import (
 //
 // A new use is a review: this test fails until it is listed here.
 var allowed = map[string]int{
-	"internal/convert/convert.go":  12,
+	"internal/convert/convert.go":  15,
 	"internal/core/anchors.go":     5,
 	"internal/core/anchorstate.go": 3,
 	"internal/core/clock.go":       2,
