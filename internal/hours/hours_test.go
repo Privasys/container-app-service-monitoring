@@ -83,7 +83,7 @@ func recordDay(t *testing.T, day []roundState) []*Row {
 		if !any {
 			continue
 		}
-		if err := row.Close(ReasonMonitorStopped); err != nil {
+		if err := row.Close(Stopped); err != nil {
 			t.Fatalf("close hour %d: %v", h, err)
 		}
 		rows = append(rows, row)
@@ -128,12 +128,12 @@ func checkBits(t *testing.T, step string, day []roundState, rows []*Row) {
 	}
 }
 
-func explainStopped(from, to int64) (string, bool) {
+func explainStopped(from, to int64) (map[string]int64, bool) {
 	// The round record says the monitor did not commit hour 7.
 	if from >= day0+7*Hour && to <= day0+8*Hour {
-		return ReasonMonitorStopped, true
+		return map[string]int64{ReasonMonitorStopped: (to - from) / Round}, true
 	}
-	return "", false
+	return nil, false
 }
 
 // TestFoldKnownDayToTwelveMonths is the test Security asked for: a known day
@@ -259,6 +259,13 @@ func TestMergeRefusesAnUnexplainedGap(t *testing.T) {
 	if _, err := Merge(day0+4*Hour, FourHours, all, explainStopped); err != nil {
 		t.Fatalf("an explained hour must merge: %v", err)
 	}
+	// An explanation that accounts for only part of the gap is refused.
+	partial := func(from, to int64) (map[string]int64, bool) {
+		return map[string]int64{ReasonMonitorStopped: (to-from)/Round - 1}, true
+	}
+	if _, err := Merge(day0+4*Hour, FourHours, all, partial); !errors.Is(err, ErrUnexplained) {
+		t.Fatalf("a partial explanation must be refused, got %v", err)
+	}
 }
 
 func TestMergeRefusesBadSources(t *testing.T) {
@@ -267,7 +274,7 @@ func TestMergeRefusesBadSources(t *testing.T) {
 	if err := open.Record(day0, []Attempt{{At: day0, Verdict: "up"}}, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Merge(day0, FourHours, []*Row{open}, func(int64, int64) (string, bool) { return "x", true }); !errors.Is(err, ErrNotCompacted) {
+	if _, err := Merge(day0, FourHours, []*Row{open}, Because("x")); !errors.Is(err, ErrNotCompacted) {
 		t.Fatalf("an open hour must not merge, got %v", err)
 	}
 	other := *rows[1]
@@ -283,10 +290,10 @@ func TestMergeRefusesBadSources(t *testing.T) {
 	}
 	broken := *rows[2]
 	broken.Skipped = map[string]int64{}
-	if _, err := Merge(day0, FourHours, rows[:2], func(from, to int64) (string, bool) { return "x", true }); err != nil {
+	if _, err := Merge(day0, FourHours, rows[:2], Because("x")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Merge(day0, FourHours, []*Row{rows[0], rows[1], &broken}, func(int64, int64) (string, bool) { return "x", true }); err == nil {
+	if _, err := Merge(day0, FourHours, []*Row{rows[0], rows[1], &broken}, Because("x")); err == nil {
 		t.Fatal("a row that does not account for its rounds must not merge")
 	}
 }
@@ -296,23 +303,23 @@ func TestRecordRules(t *testing.T) {
 	if r.Start != day0 {
 		t.Fatalf("start %d", r.Start)
 	}
-	// Three readings, one down: OK.
+	// Three readings, one degraded: OK.
 	if err := r.Record(day0, []Attempt{
 		{At: day0 + 1, Verdict: "up", LatencyMs: 10},
-		{At: day0 + 61, Verdict: "down", LatencyMs: 50, Class: "status"},
+		{At: day0 + 61, Verdict: "degraded", LatencyMs: 50, Class: "status"},
 		{At: day0 + 121, Verdict: "up", LatencyMs: 30},
 	}, ""); err != nil {
 		t.Fatal(err)
 	}
 	if !r.Done.Get(0) || !r.OK.Get(0) || r.Entries[0].Verdict != "degraded" || r.Entries[0].Attempts != 3 {
-		t.Fatalf("one down in three: %+v", r.Entries[0])
+		t.Fatalf("one degraded in three: %+v", r.Entries[0])
 	}
 	// Two readings, one down: down.
 	if err := r.Record(day0+Round, []Attempt{{At: day0 + 301, Verdict: "up"}, {At: day0 + 361, Verdict: "down"}}, ""); err != nil {
 		t.Fatal(err)
 	}
 	if !r.Done.Get(1) || r.OK.Get(1) {
-		t.Fatal("one down in two is a down round")
+		t.Fatal("one down reading makes a down round")
 	}
 	if err := r.Record(day0+Round, nil, ""); !errors.Is(err, ErrRecorded) {
 		t.Fatalf("a round is recorded once, got %v", err)
@@ -326,7 +333,7 @@ func TestRecordRules(t *testing.T) {
 	if r.Done.Get(2) || r.Skipped[ReasonNotDue] != 1 {
 		t.Fatal("a round not due is skipped with its reason")
 	}
-	if err := r.Close(""); err != nil {
+	if err := r.Close(nil); err != nil {
 		t.Fatal(err)
 	}
 	if r.Skipped[ReasonMonitorStopped] != 9 || len(r.Entries) != 0 {

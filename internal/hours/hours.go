@@ -225,8 +225,9 @@ var (
 // has none. A round is recorded once.
 //
 // A round is done when at least one attempt read the service (anything but
-// an error), and OK when fewer than half of its readings were down: the
-// rule that made a minute down before, now applied to the round.
+// an error), and OK when none of its readings was down. A check that runs
+// more often than once a round therefore rounds a short outage up to the
+// round, and never hides one: an outage of one minute is a down round.
 func (r *Row) Record(round int64, attempts []Attempt, reason string) error {
 	if r.Width != Hour || r.Entries == nil && r.compacted() {
 		return ErrNotCurrent
@@ -288,11 +289,11 @@ func (r *Row) Record(round int64, attempts []Attempt, reason string) error {
 	switch {
 	case readings > 0:
 		r.Done.Set(idx)
-		if down*2 < readings {
+		if down == 0 {
 			r.OK.Set(idx)
 		}
 		switch {
-		case down*2 >= readings:
+		case down > 0:
 			e.Verdict = "down"
 		case down > 0 || degraded > 0:
 			e.Verdict = "degraded"
@@ -351,32 +352,42 @@ func (r *Row) Accounted() int {
 }
 
 // Close compacts an hour row once its hour is over: every round not
-// recorded is counted under the reason given (the monitor was not running,
-// usually), and the individual entries go. The bitmaps, counts and latency
-// statistics stay.
-func (r *Row) Close(missing string) error {
+// recorded is counted under the reason missing gives for it (the monitor was
+// not running, or the check did not exist yet), and the individual entries
+// go. The bitmaps, counts and latency statistics stay. A nil missing counts
+// every such round as a round the monitor did not run.
+func (r *Row) Close(missing func(round int64) string) error {
 	if r.Width != Hour {
 		return ErrNotCurrent
 	}
-	if missing == "" {
-		missing = ReasonMonitorStopped
+	if len(r.Entries) == 0 && r.Accounted() == Rounds(r.Width) {
+		return nil
 	}
 	recorded := map[int]bool{}
 	for _, e := range r.Entries {
 		recorded[e.Round] = true
 	}
-	if len(r.Entries) == 0 && r.Accounted() == Rounds(r.Width) {
-		return nil
-	}
 	for i := 0; i < Rounds(r.Width); i++ {
-		if !recorded[i] && !r.Done.Get(i) {
-			r.addSkip(missing, 1)
+		if recorded[i] || r.Done.Get(i) {
+			continue
 		}
+		reason := ""
+		if missing != nil {
+			reason = missing(r.Start + int64(i)*Round)
+		}
+		if reason == "" {
+			reason = ReasonMonitorStopped
+		}
+		r.addSkip(reason, 1)
 	}
 	r.latencyFromEntries()
 	r.Entries = nil
 	return r.Validate()
 }
+
+// Stopped is a Close reason for every missing round: the monitor was not
+// running.
+func Stopped(int64) string { return ReasonMonitorStopped }
 
 // Validate verifies a closed row's invariant: the bitmaps have the width's
 // length, OK is within Done, and every round is accounted for exactly once.
@@ -436,9 +447,18 @@ func (r *Row) latencyFromEntries() {
 }
 
 // Explain is asked about a stretch of a merge's target that no source
-// covers. It answers with the reason the check has no rounds there, or false
-// when it has none, and the merge is refused.
-type Explain func(from, to int64) (reason string, ok bool)
+// covers. It answers with how many of the stretch's rounds each reason
+// explains (the monitor was not running, the check did not exist yet), or
+// false when it cannot account for every one of them, and the merge is
+// refused.
+type Explain func(from, to int64) (reasons map[string]int64, ok bool)
+
+// Because is an Explain that gives one reason for any gap.
+func Because(reason string) Explain {
+	return func(from, to int64) (map[string]int64, bool) {
+		return map[string]int64{reason: (to - from) / Round}, true
+	}
+}
 
 // Merge folds closed rows into one row of a wider period. The sources must
 // be rows of the same app and check, compacted, inside the target and not
@@ -544,11 +564,22 @@ func (r *Row) explainGap(from, to int64, explain Explain) error {
 	if explain == nil {
 		return fmt.Errorf("%w: %s/%s has no rows from %d to %d", ErrUnexplained, r.App, r.Check, from, to)
 	}
-	reason, ok := explain(from, to)
-	if !ok || reason == "" {
+	reasons, ok := explain(from, to)
+	var n int64
+	for reason, c := range reasons {
+		if reason == "" || c < 0 {
+			ok = false
+		}
+		n += c
+	}
+	if !ok || n != (to-from)/Round {
 		return fmt.Errorf("%w: %s/%s has no rows from %d to %d", ErrUnexplained, r.App, r.Check, from, to)
 	}
-	r.addSkip(reason, (to-from)/Round)
+	for reason, c := range reasons {
+		if c > 0 {
+			r.addSkip(reason, c)
+		}
+	}
 	return nil
 }
 
