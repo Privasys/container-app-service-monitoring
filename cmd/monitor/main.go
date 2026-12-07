@@ -327,7 +327,7 @@ func run(log *slog.Logger) error {
 			})
 	}
 
-	go countDescriptors(ctx, log)
+	go countDescriptors(ctx, log, cfg.DataDir)
 
 	srv := &http.Server{
 		Addr:              net.JoinHostPort("", fmt.Sprint(cfg.Port)),
@@ -818,8 +818,10 @@ func readManifest(log *slog.Logger) []byte {
 
 // countDescriptors logs the open descriptors every ten minutes, by kind
 // and by where each socket leads, so a leak shows hours before the process
-// runs out. Past 70% of the limit it is a warning.
-func countDescriptors(ctx context.Context, log *slog.Logger) {
+// runs out. Past 70% of the limit it is a warning. It also logs how full the
+// sealed volume is, as a warning past 80%: nothing else shows that from
+// outside the enclave.
+func countDescriptors(ctx context.Context, log *slog.Logger, dataDir string) {
 	tick := time.NewTicker(10 * time.Minute)
 	defer tick.Stop()
 	for {
@@ -831,6 +833,14 @@ func countDescriptors(ctx context.Context, log *slog.Logger) {
 			}
 			log.Log(ctx, level, "open descriptors", "total", c.Total, "limit", c.Limit,
 				"sockets", c.Sockets, "files", c.Files, "other", c.Other, "top", c.Top(8))
+		}
+		if used, total, err := fdcount.Disk(dataDir); err == nil && total > 0 {
+			level := slog.LevelInfo
+			if used*10 >= total*8 {
+				level = slog.LevelWarn
+			}
+			log.Log(ctx, level, "volume usage", "used_bytes", used, "total_bytes", total,
+				"used_percent", used*100/total)
 		}
 		select {
 		case <-ctx.Done():
