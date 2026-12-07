@@ -160,18 +160,6 @@ func (m *Monitor) Version() (uint64, error) {
 	return v, err
 }
 
-// anchorCurrentState makes sure the state a caller is about to be given
-// evidence about is one the monitor has publicly committed to. Issuing
-// a checkpoint moves no version, so the anchor is exact.
-func (m *Monitor) anchorCurrentState(tx *store.Tx) (*model.SignedCheckpoint, error) {
-	if signed, err := m.issueCheckpoint(tx, ReasonEvent); err != nil {
-		return nil, err
-	} else if signed != nil {
-		return signed, nil
-	}
-	return latestCheckpoint(tx)
-}
-
 // evidenceCheckpointEvery bounds how often evidence asked for, by anyone,
 // anonymous readers of a status page included, makes the monitor sign a
 // checkpoint: at most once a round, ledger-wide.
@@ -183,25 +171,38 @@ const evidenceCheckpointEvery = int64(300)
 // its reader compares it with a checkpoint they hold. While signing is
 // halted, the latest one is used.
 func (m *Monitor) anchorForEvidence(tx *store.Tx) (*model.SignedCheckpoint, error) {
+	cp, _, err := m.anchorWithNote(tx)
+	return cp, err
+}
+
+// anchorWithNote is anchorForEvidence, with a note saying why the
+// checkpoint is not of the current state when it is not.
+func (m *Monitor) anchorWithNote(tx *store.Tx) (*model.SignedCheckpoint, string, error) {
 	latest, err := latestCheckpoint(tx)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	_, version := tx.Root()
+	stale := func(why string) string {
+		if latest == nil || latest.Checkpoint.Version == version {
+			return ""
+		}
+		return fmt.Sprintf("%s: read at version %d, the latest checkpoint is version %d; compare it with a checkpoint you hold for version %d", why, version, latest.Checkpoint.Version, version)
+	}
 	if latest != nil && (latest.Checkpoint.Version == version || m.Now()-latest.Checkpoint.IssuedAt < evidenceCheckpointEvery) {
-		return latest, nil
+		return latest, stale("a checkpoint is signed at most once a round"), nil
 	}
 	signed, err := m.issueCheckpoint(tx, ReasonEvent)
 	if errors.Is(err, ErrSigningHalted) {
-		return latest, nil
+		return latest, stale("signing is halted: the anchor refused a checkpoint as a fork"), nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if signed != nil {
-		return signed, nil
+		return signed, "", nil
 	}
-	return latest, nil
+	return latest, "", nil
 }
 
 // checkpointSummary describes the state a checkpoint covers. The ledger

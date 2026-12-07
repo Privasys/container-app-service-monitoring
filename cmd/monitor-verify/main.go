@@ -127,6 +127,9 @@ func main() {
 		}
 		if !*quiet {
 			mark := "ok  "
+			if c.open {
+				mark = "open"
+			}
 			if !c.ok {
 				mark = "FAIL"
 			}
@@ -165,6 +168,34 @@ type check struct {
 	name   string
 	detail string
 	ok     bool
+	// open is a check that neither passes nor fails: a bundle read at a
+	// later version than the checkpoint it carries, which the reader settles
+	// with a checkpoint they hold.
+	open bool
+}
+
+func open(name, detail string) check { return check{name: name, detail: detail, ok: true, open: true} }
+
+// anchorOutcome checks a bundle against the checkpoint it carries. A bundle
+// read after the checkpoint is not anchored at its version: the monitor
+// signs at most one checkpoint a round, so that is open, not a failure. A
+// bundle read before its checkpoint, or at its version with another root, is
+// a failure.
+func anchorOutcome(b *model.EvidenceBundle, pub ed25519.PublicKey) check {
+	if b.Checkpoint == nil {
+		return fault("anchor", "the bundle carries no checkpoint")
+	}
+	if err := checkpoint.VerifyCheckpoint(pub, b.Checkpoint); err != nil {
+		return fault("anchor", err.Error())
+	}
+	cp := b.Checkpoint.Checkpoint
+	if b.Version > cp.Version {
+		return open("anchor", fmt.Sprintf("read at version %d, after the checkpoint at version %d it carries: compare it with a checkpoint you hold for version %d", b.Version, cp.Version, b.Version))
+	}
+	if err := checkpoint.VerifyBundleAgainstCheckpoint(b, &cp); err != nil {
+		return fault("anchor", err.Error())
+	}
+	return pass("anchor", fmt.Sprintf("version %d is the state the checkpoint attests", b.Version))
 }
 
 func pass(name, detail string) check { return check{name: name, detail: detail, ok: true} }
@@ -247,17 +278,7 @@ func bundleChecks(b *model.EvidenceBundle, pub ed25519.PublicKey) []check {
 		}
 	}
 
-	if bundle.Checkpoint == nil {
-		return append(checks, fault("anchor", "the bundle carries no checkpoint"))
-	}
-	if err := checkpoint.VerifyCheckpoint(pub, bundle.Checkpoint); err != nil {
-		checks = append(checks, fault("anchor", err.Error()))
-	} else if err := checkpoint.VerifyBundleAgainstCheckpoint(&bundle, &bundle.Checkpoint.Checkpoint); err != nil {
-		checks = append(checks, fault("anchor", err.Error()))
-	} else {
-		checks = append(checks, pass("anchor",
-			fmt.Sprintf("version %d is the state the checkpoint attests", bundle.Version)))
-	}
+	checks = append(checks, anchorOutcome(&bundle, pub))
 	return checks
 }
 
@@ -622,14 +643,7 @@ func verifyReportRow(report *model.Report, pub ed25519.PublicKey) ([]check, map[
 				}
 			}
 		}
-		if bundle.Checkpoint != nil {
-			if err := checkpoint.VerifyCheckpoint(pub, bundle.Checkpoint); err != nil {
-				checks = append(checks, fault("anchor", err.Error()))
-			} else {
-				checks = append(checks, pass("anchor",
-					fmt.Sprintf("version %d is the state a signed checkpoint attests", bundle.Version)))
-			}
-		}
+		checks = append(checks, anchorOutcome(&bundle, pub))
 		return checks, row
 	}
 	return append(checks, fault("recorded row", "the report carries no proof of its own row")), nil

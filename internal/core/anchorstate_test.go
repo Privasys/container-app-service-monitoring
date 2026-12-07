@@ -5,6 +5,7 @@ package core_test
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/auth"
@@ -73,5 +74,44 @@ func TestTheManagementURLIsHTTPS(t *testing.T) {
 	}, "")
 	if err == nil {
 		t.Fatal("a plain HTTP management_url was accepted")
+	}
+}
+
+// Reports, like any evidence, sign at most one checkpoint a round; while
+// signing is halted they are still served, against the latest checkpoint,
+// with a note saying so.
+func TestReportsSignAtMostOneCheckpointARoundAndSurviveAHalt(t *testing.T) {
+	h := newHarness(t)
+	start := h.now
+	h.record(30, model.VerdictUp)
+	h.fold()
+	p := h.reader()
+	count := func() int {
+		list, err := h.mon.Checkpoints(p, 500)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(list)
+	}
+	before := count()
+	for i := 0; i < 10; i++ {
+		if _, err := h.mon.GenerateReport(h.owner, core.ReportRequest{ServiceID: h.service.ID, From: start, To: h.now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := count() - before; got > 1 {
+		t.Fatalf("ten reports in one round signed %d checkpoints", got)
+	}
+	latest, _ := h.mon.LatestCheckpoint()
+	if err := h.mon.HaltSigning(latest, "409"); err != nil {
+		t.Fatal(err)
+	}
+	h.now += 600
+	r, err := h.mon.GenerateReport(h.owner, core.ReportRequest{ServiceID: h.service.ID, From: start, To: h.now - 600})
+	if err != nil {
+		t.Fatalf("a report was refused while signing was halted: %v", err)
+	}
+	if !strings.Contains(r.Evidence.Note, "signing is halted") {
+		t.Fatalf("the report does not say signing is halted: %q", r.Evidence.Note)
 	}
 }

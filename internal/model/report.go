@@ -230,4 +230,7 @@ type ReportEvidence struct {
 	// for, for the buckets inside declared outages: the minutes a
 	// dispute is actually about.
 	Proofs []EvidenceBundle `json:"proofs,omitempty"`
+	// Note says why the checkpoint is not of the state the report was read
+	// at: signing halted, or a checkpoint signed less than a round ago.
+	Note string `json:"note,omitempty"`
 }

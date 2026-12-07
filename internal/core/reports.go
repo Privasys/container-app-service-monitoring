@@ -118,14 +118,16 @@ func (m *Monitor) GenerateReport(p *auth.Principal, req ReportRequest) (*model.R
 
 		// Anchor after the write, so the proof of the report row is taken
 		// at the state that contains it.
-		anchor, err := m.anchorCurrentState(tx)
+		// At most one checkpoint a round, whoever asks; while signing is
+		// halted the report is served against the latest, and says so.
+		anchor, note, err := m.anchorWithNote(tx)
 		if err != nil {
 			return err
 		}
 		root, version := tx.Root()
 		built.Evidence = &model.ReportEvidence{
 			Root: root, Version: version, Checkpoint: anchor,
-			EvidenceHash: evidenceHash, Buckets: evidenceBuckets,
+			EvidenceHash: evidenceHash, Buckets: evidenceBuckets, Note: note,
 		}
 		rowProof, err := m.evidence(tx, "reports", []any{id},
 			"the report "+id+" as it was recorded")
@@ -536,14 +538,14 @@ func (m *Monitor) Report(p *auth.Principal, id string) (*model.Report, error) {
 				return err
 			}
 		}
-		anchor, err := m.anchorCurrentState(tx)
+		anchor, note, err := m.anchorWithNote(tx)
 		if err != nil {
 			return err
 		}
 		root, version := tx.Root()
 		r.Evidence = &model.ReportEvidence{
 			Root: root, Version: version, Checkpoint: anchor,
-			EvidenceHash: row.Str("evidence_hash"), Buckets: buckets,
+			EvidenceHash: row.Str("evidence_hash"), Buckets: buckets, Note: note,
 		}
 		proof, err := m.evidence(tx, "reports", []any{id}, "the report "+id+" as it was recorded")
 		if err != nil {
