@@ -35,6 +35,10 @@ test('the page names the build that drew it', async ({ page }) => {
   const attestation = page.locator('#attestation');
   await expect(attestation).toContainText('Ledger root');
   await expect(attestation).toContainText('Signing key');
+  // No anchor service answers for this monitor, so the page must not claim
+  // rollback protection.
+  await expect(attestation).toContainText('Rollback protection');
+  await expect(attestation).toContainText('not active (no anchor service)');
   const root = await attestation.locator('dd').nth(2).textContent();
   expect(root?.trim().length).toBeGreaterThan(0);
 });

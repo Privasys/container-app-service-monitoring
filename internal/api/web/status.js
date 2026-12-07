@@ -47,7 +47,9 @@ async function load() {
     // anchor, before any signature is checked with them.
     const wellKnown = await api('/.well-known/privasys-monitor.json');
     const candidate = wellKnown.signing_key ? wellKnown.signing_key.public_key : null;
-    keyConfirmed = await window.MonitorVerify.confirmKey(candidate, wellKnown.app_id, location.hostname);
+    // Which app is checked is the control plane's answer for this page's
+    // hostname, never the monitor's own.
+    keyConfirmed = await window.MonitorVerify.confirmKey(candidate, location.hostname);
     publicKey = keyConfirmed.ok ? candidate : null;
   } catch (err) {
     // The page still renders without it; the verification section will
@@ -347,7 +349,18 @@ function renderAttestation() {
     ['Ledger root', att.root],
     ['Ledger version', String(att.version)],
     ['Signing key', att.key_id],
+    ['Signing key confirmed', keyConfirmed ? `${keyConfirmed.ok ? 'yes' : 'no'}: ${keyConfirmed.why}` : 'not checked'],
+    // Rollback protection rests on the anchor at the control plane. Until
+    // it holds this monitor's checkpoints the page says so, plainly.
+    ['Rollback protection', keyConfirmed && keyConfirmed.rollback
+      ? 'active: the control plane anchors the checkpoints of this monitor under this key'
+      : 'not active (no anchor service)'],
   ];
+  for (const c of page.converted || []) {
+    rows.push(['Converted history', `${formatDate(c.from)} to ${formatDate(c.to)}: the monitor's computation from ` +
+      `${c.source} data, not readings this version committed; the old record ends at version ${c.final_version}, ` +
+      `root ${c.final_root.slice(0, 16)}…`]);
+  }
   for (const [label, value] of rows) {
     if (!value) continue;
     const dt = document.createElement('dt');
@@ -356,6 +369,10 @@ function renderAttestation() {
     dd.textContent = value;
     dl.append(dt, dd);
   }
+}
+
+function formatDate(unix) {
+  return new Date(unix * 1000).toISOString().slice(0, 10);
 }
 
 function formatPPM(ppm) {

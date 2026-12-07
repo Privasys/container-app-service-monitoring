@@ -291,53 +291,86 @@ function traceHolds(row, claimed) {
   return { ok: true };
 }
 
-// The control planes whose attestation a page trusts to name the signing
-// key, by the page's own host: nothing the monitor serves picks them.
-function controlPlaneFor(host) {
-  if (/(^|\.)test\.privasys\.org$/.test(host)) return 'https://api.developer.test.privasys.org';
-  if (/(^|\.)privasys\.org$/.test(host)) return 'https://api.developer.privasys.org';
-  return null;
+// The control plane that hosts an app's hostname, by the page's own host.
+// An app is served at <name>.<app domain>; nothing the monitor serves picks
+// the control plane, or the app.
+function hostedApp(host) {
+  const m = /^([a-z0-9-]+)\.(apps|apps-test)\.privasys\.org$/.exec(host || '');
+  if (!m) return null;
+  const plane = m[2] === 'apps-test' ? 'https://api.developer.test.privasys.org' : 'https://api.developer.privasys.org';
+  return { name: m[1], plane };
 }
 
 const SIGNING_KEY_OID = '1.3.6.1.4.1.65230.5.4.1';
+const APP_ID_OID = '1.3.6.1.4.1.65230.4.1';
+const IMAGE_DIGEST_OID = '1.3.6.1.4.1.65230.4.2';
 
-// confirmKey checks that a signing key is the one the monitor app's attested
-// certificate names. The key itself may come from anywhere, the monitor
-// included: it is used only once its SHA-256 equals the value the platform
-// read from the certificate in an attestation of its own, or the one the
-// anchor holds. Without either, the key is not confirmed, and no signature
-// check passes on it.
-async function confirmKey(publicKeyB64, appId, host) {
-  if (!publicKeyB64) return { ok: false, why: 'no signing key was fetched' };
-  const plane = controlPlaneFor(host || location.hostname);
-  if (!plane || !appId) {
-    return { ok: false, why: 'no control plane attests this monitor, so its signing key cannot be confirmed' };
+async function getJSON(url) {
+  const r = await fetch(url, { headers: { accept: 'application/json' } });
+  if (!r.ok) throw new Error(`${new URL(url).host} answered ${r.status}`);
+  return r.json();
+}
+
+function extOf(att, oid) {
+  const ext = (att.app_extensions || []).find((e) => e.oid === oid);
+  return ext ? (ext.value_hex || '').toLowerCase() : null;
+}
+
+// confirmKey checks that a signing key is the key of the app that serves
+// this page. The page asks the control plane of its own host which app
+// serves the hostname (its resolve, which must name this very hostname),
+// then reads that app's certificate as the control plane attested it, and
+// requires it to carry that app's id and its current build, which the
+// runtime sets and an app cannot, and the key's SHA-256. The key's bytes may
+// come from the monitor: they are used only once all of that holds. An
+// anchor that names another key is a failure. The answer also says whether
+// rollback protection is active: it is only when the anchor holds this key.
+async function confirmKey(publicKeyB64, host) {
+  const page = hostedApp(host || location.hostname);
+  if (!publicKeyB64) return { ok: false, why: 'no signing key was fetched', rollback: false };
+  if (!page) {
+    return { ok: false, rollback: false,
+      why: 'this page is not served at an app hostname a control plane hosts, so its signing key cannot be confirmed' };
   }
   const fingerprint = bytesToHex(await sha256(base64ToBytes(publicKeyB64)));
-  const attempts = [];
+  let app;
   try {
-    const r = await fetch(`${plane}/api/v1/monitor/${encodeURIComponent(appId)}/anchor`, { headers: { accept: 'application/json' } });
+    app = await getJSON(`${page.plane}/api/v1/apps/by-name/${encodeURIComponent(page.name)}/resolve`);
+  } catch (err) {
+    return { ok: false, rollback: false, why: `the control plane could not say which app serves this page: ${err.message}` };
+  }
+  if ((app.hostname || '').toLowerCase() !== (host || location.hostname).toLowerCase() || !app.app_id || !app.image_digest) {
+    return { ok: false, rollback: false, why: 'the control plane does not name an attested app at this hostname' };
+  }
+  const appHex = app.app_id.replace(/-/g, '').toLowerCase();
+  let att;
+  try {
+    att = await getJSON(`${page.plane}/api/v1/apps/${encodeURIComponent(app.app_id)}/attest`);
+  } catch (err) {
+    return { ok: false, rollback: false, why: `the app's attestation could not be read: ${err.message}` };
+  }
+  if (extOf(att, APP_ID_OID) !== appHex) {
+    return { ok: false, rollback: false, why: `the attested certificate is not app ${app.app_id}'s` };
+  }
+  if (extOf(att, IMAGE_DIGEST_OID) !== app.image_digest.toLowerCase()) {
+    return { ok: false, rollback: false, why: 'the attested certificate is not of the build the control plane names for the app' };
+  }
+  if (extOf(att, SIGNING_KEY_OID) !== fingerprint) {
+    return { ok: false, rollback: false, why: 'the attested certificate names another signing key' };
+  }
+  let rollback = false;
+  try {
+    const r = await fetch(`${page.plane}/api/v1/monitor/${encodeURIComponent(app.app_id)}/anchor`, { headers: { accept: 'application/json' } });
     if (r.ok) {
       const anchor = (await r.json()).anchor;
-      if (anchor && anchor.key_sha256 === fingerprint) {
-        return { ok: true, why: `the key is the one the anchor at ${new URL(plane).host} holds for the monitor` };
+      if (anchor && anchor.key_sha256 !== fingerprint) {
+        return { ok: false, rollback: false, why: 'the anchor holds another signing key than the attested certificate names' };
       }
-      if (anchor) attempts.push('the anchor names another key');
+      rollback = !!anchor;
     }
-  } catch (err) { /* no anchor service: the attestation is asked instead */ }
-  try {
-    const r = await fetch(`${plane}/api/v1/apps/${encodeURIComponent(appId)}/attest`, { headers: { accept: 'application/json' } });
-    if (!r.ok) throw new Error(`the attestation answered ${r.status}`);
-    const att = await r.json();
-    const ext = (att.app_extensions || []).find((e) => e.oid === SIGNING_KEY_OID);
-    if (ext && (ext.value_hex || '').toLowerCase() === fingerprint) {
-      return { ok: true, why: `the key is the one the attested certificate of app ${appId} names, as ${new URL(plane).host} read it` };
-    }
-    attempts.push(ext ? 'the attested certificate names another key' : 'the attested certificate names no signing key');
-  } catch (err) {
-    attempts.push(err.message);
-  }
-  return { ok: false, why: `the signing key could not be confirmed: ${attempts.join('; ')}` };
+  } catch (err) { /* no anchor service: rollback protection is not active, and the page says so */ }
+  return { ok: true, rollback, appId: app.app_id,
+    why: `the key is the one in the attested certificate of app ${app.app_id}, build ${app.image_digest.slice(0, 12)}…, as ${new URL(page.plane).host} read it` };
 }
 
 // verifyBundle runs the whole chain and returns one result per check,
@@ -398,4 +431,4 @@ async function verifyBundle(bundle, publicKeyB64, figure) {
   return checks;
 }
 
-window.MonitorVerify = { verifyBundle, verifyInterval, verifyProof, canonical, bytesToHex, confirmKey, traceHolds };
+window.MonitorVerify = { verifyBundle, verifyInterval, verifyProof, canonical, bytesToHex, confirmKey, traceHolds, hostedApp };
