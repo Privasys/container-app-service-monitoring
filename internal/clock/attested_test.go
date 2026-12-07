@@ -29,7 +29,7 @@ func TestTheAttestedCheckPinsTheBuildThePlatformNames(t *testing.T) {
 		Resolve: func(context.Context, string) (*Resolution, error) {
 			b := builds[min(resolved, len(builds)-1)]
 			resolved++
-			return &Resolution{ImageDigest: b, ImageOID: ratls.OidWorkloadCodeHash, TeeType: "tdx"}, nil
+			return &Resolution{ImageDigest: b, ImageOID: ratls.OidWorkloadCodeHash, TeeType: "tdx", Hostname: "app.apps.example"}, nil
 		},
 		Credentials: func(context.Context) (string, string, error) { return "https://as.example", "t", nil },
 	}
@@ -56,6 +56,12 @@ func TestTheAttestedCheckPinsTheBuildThePlatformNames(t *testing.T) {
 	var ae *journey.AttestError
 	if !errors.As(err, &ae) || ae.Class != model.ErrClassAttestation {
 		t.Fatalf("a wrong build must fail the check: %v", err)
+	}
+	// Another host than the app's own is refused before anything is dialled.
+	running = bytes.Repeat([]byte{0xbb}, 32)
+	_, err = c.Attest(context.Background(), "app", "elsewhere.example", "/readiness", time.Second)
+	if !errors.As(err, &ae) || ae.Class != model.ErrClassPolicy {
+		t.Fatalf("an attested check to another host must be refused: %v", err)
 	}
 	// No build named: the monitor could not take a reading, not a failure of
 	// the app.

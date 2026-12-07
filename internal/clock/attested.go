@@ -100,6 +100,17 @@ func (c *AttestedChecker) attest(ctx context.Context, app, host, path string, ti
 	if res.ImageDigest == "" {
 		return 0, &journey.AttestError{Class: model.ErrClassPolicy, Detail: "the control plane names no build for the app"}
 	}
+	// The check goes to the app's own address and nowhere else: the
+	// attestation server's credentials are the clock's, and they are not
+	// lent to reach any other host.
+	h0 := host
+	if hh, _, err := net.SplitHostPort(host); err == nil {
+		h0 = hh
+	}
+	if res.Hostname == "" || !strings.EqualFold(h0, res.Hostname) {
+		return 0, &journey.AttestError{Class: model.ErrClassPolicy,
+			Detail: fmt.Sprintf("an attested check goes to the app's own address (%s), not %s", res.Hostname, h0)}
+	}
 	digest, err := hex.DecodeString(strings.ToLower(res.ImageDigest))
 	if err != nil || len(digest) != 32 {
 		return 0, &journey.AttestError{Class: model.ErrClassPolicy, Detail: "the control plane's digest for the app is not a 32-byte hash"}

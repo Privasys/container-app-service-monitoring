@@ -349,7 +349,9 @@ func (h *Host) open(id string, create bool) (*Tenant, error) {
 		opts.Rounds = h.opts.Rounds
 	}
 	mon := core.New(st, h.opts.Material, vault, egress, opts)
-	mon.Engine().Attester = h.opts.Attester
+	if h.opts.Attester != nil {
+		mon.Engine().Attester = ownApp{app: id, inner: h.opts.Attester}
+	}
 
 	if _, restored, err := mon.LoadConfig(); err != nil {
 		st.Close()
@@ -436,4 +438,19 @@ func recordBoot(mon *core.Monitor) error {
 		}
 	}
 	return mon.RecordRuntimeEvent(model.EventBoot, detail)
+}
+
+// ownApp lets an app's attested steps check that app only: a team cannot
+// point the monitor's attestation, and the clock's credentials with it, at
+// another app or another host.
+type ownApp struct {
+	app   string
+	inner journey.Attester
+}
+
+func (o ownApp) Attest(ctx context.Context, app, host, path string, timeout time.Duration) (int, error) {
+	if id, err := Canonical(app); err != nil || id != o.app {
+		return 0, &journey.AttestError{Class: model.ErrClassPolicy, Detail: "an app's attested check checks that app only"}
+	}
+	return o.inner.Attest(ctx, o.app, host, path, timeout)
 }

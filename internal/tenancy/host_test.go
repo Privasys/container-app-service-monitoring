@@ -206,3 +206,22 @@ func TestTenantsAreSeparateAndSurviveARestart(t *testing.T) {
 	}
 	h2.Close(time.Time{})
 }
+
+type countingAttester struct{ calls int }
+
+func (c *countingAttester) Attest(context.Context, string, string, string, time.Duration) (int, error) {
+	c.calls++
+	return 200, nil
+}
+
+// An app's attested check checks that app and no other.
+func TestAnAppsAttestedCheckIsItsOwn(t *testing.T) {
+	inner := &countingAttester{}
+	own := ownApp{app: "0f2c1d9e-3b4a-4c5d-8e6f-7a8b9c0d1e2f", inner: inner}
+	if _, err := own.Attest(context.Background(), appB, "x.example", "/", time.Second); err == nil || inner.calls != 0 {
+		t.Fatal("an app's check reached another app")
+	}
+	if _, err := own.Attest(context.Background(), appA, "x.example", "/", time.Second); err != nil || inner.calls != 1 {
+		t.Fatalf("an app's check of itself was refused: %v", err)
+	}
+}
