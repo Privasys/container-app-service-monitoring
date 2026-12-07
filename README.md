@@ -158,7 +158,7 @@ curl -H "$AUTH" -X POST https://…/api/v1/reports \
      -d '{"window":"calendar_month","previous":true,"include_proofs":true}' \
    | jq .report > report.json
 
-monitor-verify report report.json --key key.json --attest monitor.example   --attestation-server https://as.example --attestation-token "$AS_TOKEN"
+monitor-verify report report.json --key key.json --attest monitoring.apps.privasys.org --app-id "$MONITOR_APP" --control-plane https://api.developer.privasys.org --attestation-server https://as.example --attestation-token "$AS_TOKEN"
 ```
 
 The key is used only once it is confirmed: by the monitor's attested certificate (`--attest`), by the anchor at the control plane (`--anchor`), or by a fingerprint you obtained yourself (`--key-sha256`). Fetched over plain HTTP, it is just bytes.
