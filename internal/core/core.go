@@ -70,6 +70,9 @@ type Monitor struct {
 	// hooks is where alert delivery is plugged in, so the core does not
 	// depend on the transport.
 	hooks Hooks
+
+	// reclaimMu lets one reclaim of this record's history run at a time.
+	reclaimMu sync.Mutex
 }
 
 // Hooks lets the surrounding process observe what the core decides

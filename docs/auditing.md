@@ -135,19 +135,40 @@ A checkpoint is issued every six hours and when the monitor stops. A stop has ei
 
 ## Audit and then prune
 
-Readings are kept for the retention window and then removed by a signed
-transaction that says so: a pruned interval reads as "pruned under this
-policy", which is a different statement from "no such interval". The
-folded intervals the arithmetic used stay.
+Readings are kept for the retention window and then removed by a signed transaction that says so: a pruned interval reads as "pruned under this policy", which is a different statement from "no such interval". The folded intervals the arithmetic used stay.
 
-Reclaiming the storage behind them is deliberately a second step, and it
-refuses to run for a version no signed checkpoint covers:
+Reclaiming the ledger's own history is a second step, and two conditions hold before it removes anything behind a checkpoint. First, the continuity from every earlier checkpoint to that one is kept (below): this is what lets anyone who holds an earlier checkpoint prove the later ones extend it after the roots between them are gone, and it does not depend on anyone outside having fetched anything. If the continuity cannot be computed, does not fold, or cannot be written, nothing is reclaimed. Second, the checkpoint has been published for a full checkpoint interval (six hours by default), so the next scheduled checkpoint has already followed it. The rule is about time: the monitor does not know, and does not claim, that anyone outside actually holds the checkpoint. After each scheduled checkpoint the monitor reclaims behind the newest checkpoint that meets both, logs what it removed, and records a `storage_reclaimed` runtime event naming the version, the checkpoint and the number of records.
 
-1. `monitor-verify lineage` from the previous anchor.
-2. Review what changed, if the agreement calls for it.
-3. Issue and keep a checkpoint at the new state.
-4. Reclaim the storage behind it.
+What goes is the tree nodes and values that earlier versions superseded, and the roots of the versions before that checkpoint. From then on:
 
-The anchor stands in for the detail from then on. The audit cadence
-therefore bounds how long removed data survives, which is the trade
-being made and is worth stating to whoever asks.
+- the current state, every proof at or after that checkpoint, and the proof of every reading still in the retention window are unchanged;
+- the checkpoint chain is unchanged, and `monitor-verify chain` checks all of it;
+- the continuity between every pair of checkpoints is kept and served, and `monitor-verify continuity` checks it from any checkpoint to any later one;
+- `monitor-verify lineage` folds from that checkpoint, or any later one, to the present;
+- proofs at versions before that checkpoint, and the roots behind it (`/api/v1/audit/roots` for that range), are no longer served, as the design intends.
+
+The history goes in bounded steps, oldest first, so a reclaim that stops part way (the monitor stopping, or its volume short of space) leaves the record whole from the version it reached, says so in its `storage_reclaimed` event, and carries on after the next checkpoint. The continuity up to the checkpoint is kept before the first step, so it holds whatever the steps reach.
+
+## Continuity across reclaimed history: `continuity`
+
+The continuity proof shows that a newer checkpoint extends an older one: the history the newer checkpoint signs is the older checkpoint's history, unrewritten, followed by what came after. An auditor who last saw any checkpoint, however long ago and however many reclaims since, can check that the current checkpoint extends theirs.
+
+```bash
+# The checkpoint you hold, as the monitor signed it (an entry of /api/v1/checkpoints).
+curl -H "$AUTH" "https://…/api/v1/proofs/continuity?from=$HELD_VERSION" > continuity.json
+monitor-verify continuity continuity.json --key key.json --from held.json
+```
+
+`to` may be given as well; without it the run ends at the latest checkpoint. Both must be versions of checkpoints. A very long run (more than 200,000 versions) is refused with the checkpoint to ask up to first; the parts chain at the checkpoints.
+
+The answer holds every checkpoint from `from` to `to`, in version order, and one segment for each consecutive pair. A segment between checkpoints A (version a) and B (version b) holds the roots of every version strictly between them, a+1 to b-1. The monitor keeps the segment for each pair before it reclaims the history behind B, beside the checkpoints, where no reclaim reaches; it costs 32 bytes for each version between the two checkpoints, plus 8. Segments for pairs whose history is not reclaimed yet are computed from the ledger when asked for, and checked the same way.
+
+`monitor-verify continuity` checks, with nothing but the file and the public key:
+
+1. with `--from`, the run starts at the checkpoint you hold: the same instance, version, root and head;
+2. every checkpoint is signed by the key, all by the same instance, in strictly increasing version order, and each names the one before it when it names a predecessor;
+3. for each pair, starting from A's head and A's root, it applies the link above once for each version up to b, taking the segment's roots in order, and the result must be exactly the head B signs. The segment must name A's and B's versions and hold exactly b - a - 1 roots.
+
+Why this is a consistency proof: B's head is the end of a hash chain over every root before b, and A's head is the same chain up to a. The fold starts from A's head and A's root, so it reaches B's head only if B's history contains A's state at version a and everything A's head commits to before it. A B whose history differs from A's at or before a, or a segment with any root changed, dropped, added or reordered, folds to a different head; making it reach B's head anyway would need a SHA-256 preimage. This establishes what an RFC 9162 consistency proof establishes, that the older state is a prefix of the newer history, for a hash chain rather than a Merkle tree, so the proof grows with the number of versions between two checkpoints rather than with its logarithm.
+
+What it rests on: the fold itself needs no key and no trust in the segment. What ties each head to its checkpoint's root is the monitor's signature over the checkpoint; inside the ledger the head is a leaf of the tree, so the root commits to it, but that leaf is keyed and can only be checked with the commitment key. Two signed checkpoints for the same version with different roots are equivocation whatever the continuity says, and `monitor-verify chain` looks for them.

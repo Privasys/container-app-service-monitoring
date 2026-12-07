@@ -21,12 +21,14 @@ import (
 	"encoding/binary"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/auth"
 	"github.com/Privasys/container-app-service-monitoring/internal/core"
 	"github.com/Privasys/container-app-service-monitoring/internal/journey"
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
+	"github.com/Privasys/container-app-service-monitoring/internal/store"
 )
 
 // Scheduler drives the monitors.
@@ -59,6 +61,11 @@ type Scheduler struct {
 	mu       sync.Mutex
 	monitors []model.Monitor
 	lastRun  map[string]int64
+
+	// reclaiming is set while a reclaim runs, so a long first reclaim is not
+	// started twice; reclaims waits for it when the loop stops.
+	reclaiming atomic.Bool
+	reclaims   sync.WaitGroup
 }
 
 // New returns a scheduler with sensible defaults.
@@ -74,6 +81,9 @@ func New(mon *core.Monitor, log *slog.Logger) *Scheduler {
 
 // Run drives the loop until the context is cancelled.
 func (s *Scheduler) Run(ctx context.Context) {
+	// A reclaim runs beside the loop and uses the store; the loop does not
+	// return, and the store is not closed, until it has stopped.
+	defer s.reclaims.Wait()
 	s.reload()
 
 	ticker := time.NewTicker(s.Tick)
@@ -98,7 +108,9 @@ func (s *Scheduler) Run(ctx context.Context) {
 		case <-anchor.C:
 			if _, err := s.mon.IssueCheckpoint(core.ReasonScheduled); err != nil {
 				s.log.Error("could not anchor the state", "error", err)
+				continue
 			}
+			s.startReclaim(ctx)
 		case <-retain.C:
 			s.prune()
 		case now := <-ticker.C:
@@ -274,6 +286,52 @@ func (s *Scheduler) prune() {
 	p := systemPrincipal(s.mon)
 	if _, err := s.mon.PruneSamples(p, 0); err != nil {
 		s.log.Error("could not apply the retention policy", "error", err)
+	}
+}
+
+// startReclaim lets go of the ledger history behind the newest checkpoint
+// that has been published for a full checkpoint interval. It runs after
+// each scheduled checkpoint, beside the loop: a first reclaim behind a long
+// history takes a while, and the checks must not wait for it. It gives the
+// store back between bounded steps, so checks, pages and the clock carry
+// on while it runs. One that is still running when the next checkpoint
+// comes is left to finish.
+func (s *Scheduler) startReclaim(ctx context.Context) {
+	if !s.reclaiming.CompareAndSwap(false, true) {
+		s.log.Info("the previous reclaim of the ledger history is still running")
+		return
+	}
+	s.reclaims.Add(1)
+	go func() {
+		defer s.reclaims.Done()
+		defer s.reclaiming.Store(false)
+		s.reclaim(ctx)
+	}()
+}
+
+func (s *Scheduler) reclaim(ctx context.Context) {
+	progress := func(r store.ReclaimProgress) {
+		s.log.Info("reclaiming the history behind a checkpoint published for a full checkpoint interval",
+			"records", r.Records, "reached_version", r.Reached, "before_version", r.Before,
+			"start_bytes", r.StartBytes, "bytes", r.Bytes, "freed_bytes", int64(r.StartBytes)-int64(r.Bytes))
+	}
+	out, err := s.mon.ReclaimBehindPublished(ctx, systemPrincipal(s.mon), progress)
+	if err != nil {
+		s.log.Error("could not reclaim the history behind a checkpoint published for a full checkpoint interval", "error", err)
+	}
+	if out == nil {
+		return
+	}
+	if out.Records > 0 || out.Stopped != "" {
+		level := slog.LevelInfo
+		if !out.Done {
+			level = slog.LevelWarn
+		}
+		s.log.Log(ctx, level, "reclaimed the history behind a checkpoint published for a full checkpoint interval",
+			"records", out.Records, "before_version", out.BeforeVersion, "reached_version", out.ReachedVersion,
+			"done", out.Done, "stopped", out.Stopped, "checkpoint_issued_at", out.CheckpointIssuedAt,
+			"continuity_roots", out.ContinuityRoots, "start_bytes", out.StartBytes, "end_bytes", out.EndBytes,
+			"freed_bytes", int64(out.StartBytes)-int64(out.EndBytes))
 	}
 }
 

@@ -231,6 +231,7 @@ func (s *Server) Handler() http.Handler {
 
 	authed("GET", "/api/v1/proofs/buckets/{monitor}/{width}/{start}", s.bucketProof)
 	authed("GET", "/api/v1/proofs/samples/{id}", s.sampleProof)
+	authed("GET", "/api/v1/proofs/continuity", s.continuityProof)
 
 	authed("POST", "/api/v1/retention/prune", s.prune)
 

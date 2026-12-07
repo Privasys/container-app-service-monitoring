@@ -176,9 +176,18 @@ measurement, so `container_storage=true` is required: without it the
 signing key changes on every deploy and no previously issued evidence
 verifies against the new one.
 
-Readings are pruned on the retention window by a signed transaction;
-reclaiming the storage behind them is a separate, deliberate step that
-refuses to run for a version no checkpoint covers.
+Readings are pruned on the retention window by a signed transaction.
+
+The ledger's own history is reclaimed after each scheduled checkpoint, behind the newest checkpoint that meets two conditions: the continuity from every earlier checkpoint to it is kept, and it has been published for a full checkpoint interval. That second rule is about time: nothing shows that anyone outside holds the checkpoint. Before it removes anything, a reclaim computes the continuity segment for each pair of consecutive checkpoints not yet covered (the roots of every version between the two), checks that each folds from one checkpoint's head to the next, and writes them beside the checkpoints; if any of that fails, nothing is reclaimed and the error is logged. What a reclaim removes is the superseded tree nodes and values and the roots behind the checkpoint. What it keeps is the current state, every checkpoint, and the continuity between every pair of them, which `GET /api/v1/proofs/continuity` serves and costs 32 bytes for each version between two checkpoints. Each reclaim that removes anything is logged and recorded as a `storage_reclaimed` runtime event. See [auditing.md](auditing.md) for what that means for proofs.
+
+A record that has never been reclaimed holds its whole history, and its first reclaim removes all of it behind the checkpoint, which can be millions of records. It runs beside the checks rather than in their way:
+
+- it removes the history oldest first, in steps of about 5,000 records, each holding the record only for that step, so checks, status pages and the clock carry on between steps;
+- every 250,000 deletions, and at the end, it compacts the ranges it has emptied, because the storage engine only frees a deleted record's space when a compaction drops it, and until then each deletion adds a small tombstone;
+- before each step it reads how full the volume is, and below 10% free it compacts what it has removed and, if that is not enough, stops; it carries on after the next checkpoint;
+- one reclaim runs at a time in the process, so the apps a monitor hosts do not all compact the volume at once, and one that is still running when the next checkpoint comes is left to finish.
+
+The log line `reclaiming the history behind a checkpoint published for a full checkpoint interval` reports its progress: records removed, the version reached, and the record's size on disk at the start and now. The line that ends it says whether it is done, and why it stopped if it is not.
 
 ## Troubleshooting
 

@@ -4,7 +4,9 @@
 package core
 
 import (
+	"context"
 	"fmt"
+	"time"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/auth"
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
@@ -22,10 +24,11 @@ import (
 // outside unless the second one is written down, so it is written down.
 //
 // The physical removal from the ledger is deliberately separate. The
-// rows go first, as a signed transaction; the storage is reclaimed only
-// after somebody has anchored the state, which is the audit-then-prune
-// order: verify the lineage, review what changed, sign the anchor, and
-// only then let the bytes go.
+// rows go first, as a signed transaction. The ledger's own history is
+// reclaimed separately, and only behind a checkpoint whose continuity from
+// every earlier checkpoint is kept and that has been published for a full
+// checkpoint interval: keep the proof that the checkpoint extends the ones
+// before it, and only then let the bytes go.
 
 // PruneResult reports what a prune removed.
 type PruneResult struct {
@@ -125,33 +128,144 @@ func (m *Monitor) pruneBatch(p *auth.Principal, before int64, out *PruneResult) 
 	return removed, err
 }
 
-// ReclaimStorage removes the ledger history behind a version whose
-// state has been anchored.
+// ReclaimStorage removes the ledger history behind the checkpoint at
+// beforeVersion, and returns the number of records removed.
 //
 // This is the second half of audit-then-prune, and it is irreversible.
-// It refuses to run for a version no signed checkpoint covers, because
-// the anchor is what lets an auditor verify the lineage up to that
-// point after the detail behind it is gone.
+// It refuses to run unless beforeVersion is a signed checkpoint's
+// version, and before it removes anything it keeps a continuity segment
+// for every pair of consecutive checkpoints up to that one (see
+// keepContinuity). If any segment cannot be computed, does not fold, or
+// cannot be written, nothing is reclaimed: the segments are what let an
+// auditor show the checkpoint extends the ones before it once the roots
+// behind it are gone.
+//
+// The removal itself runs in bounded steps that give the store back
+// between them (see store.ReclaimHistory), and may stop before it reaches
+// beforeVersion when the volume is short of space; a later reclaim carries
+// on from where it stopped.
 func (m *Monitor) ReclaimStorage(p *auth.Principal, beforeVersion uint64) (int64, error) {
-	if !p.Can(auth.PermRetention) {
-		return 0, fmt.Errorf("%s may not reclaim storage", p.Acting)
+	out, err := m.reclaimBehind(context.Background(), p, beforeVersion, nil)
+	if out == nil {
+		return 0, err
 	}
-	var removed int64
-	err := m.st.Do(func(tx *store.Tx) error {
-		anchor, err := latestCheckpoint(tx)
+	return out.Records, err
+}
+
+// ReclaimResult reports what reclaiming behind a checkpoint removed.
+type ReclaimResult struct {
+	// BeforeVersion is the version of the checkpoint; once the reclaim is
+	// done, history before it is gone, and the state at it and after it
+	// is whole.
+	BeforeVersion uint64 `json:"before_version"`
+	// CheckpointIssuedAt is when that checkpoint was issued.
+	CheckpointIssuedAt int64 `json:"checkpoint_issued_at"`
+	// Records counts the storage records removed: superseded tree nodes,
+	// superseded values and the roots of the versions before the checkpoint.
+	Records int64 `json:"records"`
+	// ReachedVersion is how far the reclaim got: history before it is
+	// gone. It is BeforeVersion when Done.
+	ReachedVersion uint64 `json:"reached_version"`
+	Done           bool   `json:"done"`
+	// Stopped says why the reclaim stopped short, when it did.
+	Stopped string `json:"stopped,omitempty"`
+	// ContinuityRoots counts the roots this reclaim kept as continuity
+	// before it removed anything, 32 bytes each.
+	ContinuityRoots int `json:"continuity_roots"`
+	// StartBytes and EndBytes are the record's size on disk before and
+	// after.
+	StartBytes uint64 `json:"start_bytes"`
+	EndBytes   uint64 `json:"end_bytes"`
+}
+
+// reclaimBehind keeps the continuity up to the checkpoint at before and
+// then reclaims the history behind it, one reclaim at a time.
+func (m *Monitor) reclaimBehind(ctx context.Context, p *auth.Principal, before uint64, progress func(store.ReclaimProgress)) (*ReclaimResult, error) {
+	if !p.Can(auth.PermRetention) {
+		return nil, fmt.Errorf("%s may not reclaim storage", p.Acting)
+	}
+	m.reclaimMu.Lock()
+	defer m.reclaimMu.Unlock()
+	_, roots, err := m.keepContinuity(before)
+	if err != nil {
+		return nil, err
+	}
+	r, err := m.st.ReclaimHistory(ctx, before, store.ReclaimOptions{Progress: progress})
+	return &ReclaimResult{
+		BeforeVersion: before, Records: r.Records, ReachedVersion: r.Reached, Done: r.Done,
+		Stopped: r.Stopped, ContinuityRoots: roots, StartBytes: r.StartBytes, EndBytes: r.Bytes,
+	}, err
+}
+
+// ReclaimBehindPublished reclaims the ledger history behind the newest
+// checkpoint that has been published for a full checkpoint interval, once
+// the continuity up to that checkpoint is kept.
+//
+// Two conditions hold before anything goes. The first, which does not
+// depend on anyone outside fetching anything, is that a continuity segment
+// is kept for every pair of consecutive checkpoints up to this one
+// (ReclaimStorage does that first, and reclaims nothing if it fails): with
+// it, an auditor holding any earlier checkpoint can still prove the current
+// one extends theirs after the roots are gone. The second is timing: the
+// checkpoint has been published for a full checkpoint interval, so the
+// next scheduled checkpoint has already followed it.
+//
+// What goes is the tree nodes and values that versions before the
+// checkpoint superseded, and the roots of those versions. Proofs at those
+// versions are no longer served; the current state, every proof at or
+// after the checkpoint, the checkpoint chain and the continuity between
+// its checkpoints are kept. Each reclaim that removes anything is recorded
+// in the ledger as a runtime event, including one that stopped short.
+//
+// progress, when set, is told how the removal goes; ctx stops it between
+// two steps.
+func (m *Monitor) ReclaimBehindPublished(ctx context.Context, p *auth.Principal, progress func(store.ReclaimProgress)) (*ReclaimResult, error) {
+	if !p.Can(auth.PermRetention) {
+		return nil, fmt.Errorf("%s may not reclaim storage", p.Acting)
+	}
+	horizon := m.Now() - int64(m.opts.CheckpointInterval/time.Second)
+	var anchor *model.SignedCheckpoint
+	if err := m.st.Do(func(tx *store.Tx) error {
+		list, err := readCheckpoints(tx, 0, true)
 		if err != nil {
 			return err
 		}
-		if anchor == nil || anchor.Checkpoint.Version < beforeVersion {
-			return fmt.Errorf("core: no signed checkpoint covers version %d; anchor the state first",
-				beforeVersion)
+		for _, cp := range list {
+			if cp.Checkpoint.IssuedAt <= horizon {
+				anchor = cp
+				return nil
+			}
 		}
-		stats, err := tx.Ledger().Prune(beforeVersion)
-		if err != nil {
-			return err
-		}
-		removed = int64(stats.RecordsDeleted + stats.RootRecordsDeleted)
 		return nil
-	})
-	return removed, err
+	}); err != nil {
+		return nil, err
+	}
+	if anchor == nil || anchor.Checkpoint.Version == 0 {
+		return nil, nil
+	}
+	out, err := m.reclaimBehind(ctx, p, anchor.Checkpoint.Version, progress)
+	if out == nil {
+		return nil, err
+	}
+	out.CheckpointIssuedAt = anchor.Checkpoint.IssuedAt
+	if out.Records == 0 {
+		return out, err
+	}
+	issued := time.Unix(anchor.Checkpoint.IssuedAt, 0).UTC().Format(time.RFC3339)
+	var detail string
+	if out.Done {
+		detail = fmt.Sprintf("Reclaimed %d records of ledger history behind version %d, the version of the checkpoint issued at %s (root %s), which had been published for a full checkpoint interval; the continuity from every earlier checkpoint to it is kept",
+			out.Records, anchor.Checkpoint.Version, issued, anchor.Checkpoint.Root)
+	} else {
+		reason := out.Stopped
+		if err != nil {
+			reason = err.Error()
+		}
+		detail = fmt.Sprintf("Reclaimed %d records of ledger history behind version %d, on the way to version %d, the version of the checkpoint issued at %s (root %s), which had been published for a full checkpoint interval; it stopped there (%s) and carries on after the next checkpoint; the continuity from every earlier checkpoint to version %d is kept",
+			out.Records, out.ReachedVersion, anchor.Checkpoint.Version, issued, anchor.Checkpoint.Root, reason, anchor.Checkpoint.Version)
+	}
+	if rerr := m.RecordRuntimeEvent(model.EventReclaim, detail); rerr != nil && err == nil {
+		err = rerr
+	}
+	return out, err
 }
