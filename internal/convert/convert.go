@@ -47,6 +47,7 @@ package convert
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -293,6 +294,119 @@ type kept struct {
 	// atConversion is the checkpoint signed at the conversion, over the old
 	// record's final state.
 	atConversion []byte
+	// history is every checkpoint the old record kept, and every
+	// continuity segment between them, byte for byte.
+	history []histEntry
+}
+
+// histEntry is one entry of an old record's checkpoint chain ('K') or of
+// its continuity segments ('L'), as it kept them beside its ledger.
+type histEntry struct {
+	kind    string
+	version uint64
+	value   []byte
+}
+
+// readHistory reads an old record's checkpoints and continuity segments.
+func readHistory(tx *store.Tx) ([]histEntry, error) {
+	var out []histEntry
+	for _, kind := range []byte{'K', 'L'} {
+		start, end := []byte{kind}, []byte{kind + 1}
+		for {
+			kvs, err := tx.Ledger().Backend().Scan(start, end, 256)
+			if err != nil {
+				return nil, err
+			}
+			for _, kv := range kvs {
+				if len(kv.Key) != 9 {
+					return nil, fmt.Errorf("an entry of keyspace %c has a key of %d bytes", kind, len(kv.Key))
+				}
+				out = append(out, histEntry{kind: string(kind), version: binary.BigEndian.Uint64(kv.Key[1:]),
+					value: append([]byte(nil), kv.Value...)})
+			}
+			if len(kvs) < 256 {
+				break
+			}
+			start = append(append([]byte{}, kvs[len(kvs)-1].Key...), 0)
+		}
+	}
+	return out, nil
+}
+
+// histPart is how much of an entry one row of predecessor_history holds.
+const histPart = 48 << 10
+
+// writeHistory keeps an old record's checkpoints and continuity in
+// predecessor_history, in parts, replacing what a conversion that did not
+// finish wrote.
+func (c *converter) writeHistory(app, name string, history []histEntry) error {
+	if err := c.opts.Ledger.Unscoped().Do(func(tx *store.Tx) error {
+		return tx.Exec("DELETE FROM `predecessor_history` WHERE app = " + store.Lit(app) + " AND record = " + store.Lit(name))
+	}); err != nil {
+		return err
+	}
+	type part struct {
+		e    histEntry
+		n    int
+		data []byte
+	}
+	var parts []part
+	for _, e := range history {
+		for n, off := 0, 0; off < len(e.value) || (off == 0 && len(e.value) == 0); n, off = n+1, off+histPart {
+			end := min(off+histPart, len(e.value))
+			parts = append(parts, part{e: e, n: n, data: e.value[off:end]})
+			if len(e.value) == 0 {
+				break
+			}
+		}
+	}
+	return writeBatches(c.opts.Ledger, len(parts), func(tx *store.Tx, i int) error {
+		p := parts[i]
+		data := p.data
+		if data == nil {
+			data = []byte{}
+		}
+		return tx.Exec(store.Insert("predecessor_history", map[string]any{
+			"app": app, "record": name, "kind": p.e.kind, "version": p.e.version, "part": int64(p.n), "data": data,
+		}))
+	})
+}
+
+// historyDigest hashes entries in their order.
+func historyDigest(history []histEntry) string {
+	h := sha256.New()
+	for _, e := range history {
+		var n [8]byte
+		h.Write([]byte(e.kind))
+		binary.BigEndian.PutUint64(n[:], e.version)
+		h.Write(n[:])
+		binary.BigEndian.PutUint64(n[:], uint64(len(e.value)))
+		h.Write(n[:])
+		h.Write(e.value)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// keptHistory reads back what predecessor_history holds of a record.
+func (c *converter) keptHistory(app, name string) ([]histEntry, error) {
+	var out []histEntry
+	err := c.opts.Ledger.Unscoped().Do(func(tx *store.Tx) error {
+		rows, err := tx.Query("SELECT kind, version, part, data FROM `predecessor_history` WHERE app = " + store.Lit(app) +
+			" AND record = " + store.Lit(name) + " ORDER BY kind, version, part")
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			k, v := row.Str("kind"), row.Uint("version")
+			if n := len(out); n > 0 && out[n-1].kind == k && out[n-1].version == v && row.Int("part") > 0 {
+				out[n-1].value = append(out[n-1].value, row.Bytes("data")...)
+				continue
+			}
+			out = append(out, histEntry{kind: k, version: v, value: append([]byte(nil), row.Bytes("data")...)})
+		}
+		return nil
+	})
+	return out, err
 }
 
 // keepEnd reads an old record's end: its root and version, and its last
@@ -338,7 +452,11 @@ func (c *converter) keepEnd(tx *store.Tx, rec record, name, source string) (*kep
 	if err != nil {
 		return nil, err
 	}
-	return &kept{root: root, version: version, last: raw, atConversion: body}, nil
+	history, err := readHistory(tx)
+	if err != nil {
+		return nil, err
+	}
+	return &kept{root: root, version: version, last: raw, atConversion: body, history: history}, nil
 }
 
 // checkExtends verifies an old record's checkpoint under the monitor's key,
@@ -349,7 +467,11 @@ func (c *converter) checkExtends(tx *store.Tx, sc *model.SignedCheckpoint) error
 	if err := checkpoint.VerifyCheckpoint(c.opts.Material.PublicKey(), sc); err != nil {
 		return fmt.Errorf("its last checkpoint does not verify under the monitor's key: %w", err)
 	}
-	if root, err := tx.RootAt(sc.Checkpoint.Version); err == nil && root != sc.Checkpoint.Root {
+	root, err := tx.RootAt(sc.Checkpoint.Version)
+	if err != nil {
+		return fmt.Errorf("its ledger no longer holds the root of its last checkpoint (version %d): %w", sc.Checkpoint.Version, err)
+	}
+	if root != sc.Checkpoint.Root {
 		return fmt.Errorf("its ledger holds root %s at version %d, its last checkpoint %s", root, sc.Checkpoint.Version, sc.Checkpoint.Root)
 	}
 	if tx.HistoryEnabled() {
@@ -380,6 +502,9 @@ func (c *converter) keepStale(rec record, log *slog.Logger) error {
 		k, err = c.keepEnd(tx, rec, name, hours.SourceV040)
 		return err
 	}); err != nil {
+		return err
+	}
+	if err := c.writeHistory(rec.app, name, k.history); err != nil {
 		return err
 	}
 	now := c.opts.Now().Unix()
@@ -435,6 +560,17 @@ func (c *converter) verifyKept(rec record) error {
 			}
 			if !bytes.Equal(raw, row.Bytes("checkpoint")) {
 				return fmt.Errorf("the last checkpoint of %s is not the one kept", name)
+			}
+			held, err := readHistory(tx)
+			if err != nil {
+				return err
+			}
+			copied, err := c.keptHistory(rec.app, name)
+			if err != nil {
+				return err
+			}
+			if historyDigest(held) != historyDigest(copied) {
+				return fmt.Errorf("the checkpoints and continuity kept of %s are not the ones it holds (%d kept, %d held)", name, len(copied), len(held))
 			}
 			if last != nil {
 				return c.checkExtends(tx, last)
@@ -514,7 +650,7 @@ func (c *converter) purgePartial(rec record) error {
 			return err
 		}
 		for t := range tables {
-			if t == "predecessors" {
+			if t == "predecessors" || t == "predecessor_history" {
 				continue
 			}
 			stmt := "DELETE FROM " + store.Ident(t) + " WHERE app = " + store.Lit(rec.app)
@@ -623,6 +759,9 @@ func (c *converter) convertRecord(rec record) (*result, error) {
 	}
 	if err := c.verify(rec, trace, sum, copies); err != nil {
 		return nil, err
+	}
+	if err := c.writeHistory(rec.app, rec.name, end.history); err != nil {
+		return nil, fmt.Errorf("keep the old record's checkpoints: %w", err)
 	}
 	now := c.opts.Now().Unix()
 	err = c.opts.Ledger.Unscoped().Do(func(tx *store.Tx) error {

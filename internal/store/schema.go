@@ -586,6 +586,24 @@ var baseTables = []tableDDL{
 			PRIMARY KEY (app, record)
 		)`,
 	},
+	{
+		// Every checkpoint a converted record signed, and every continuity
+		// segment it kept between them, byte for byte, in parts of at most
+		// 48 KiB: what lets a holder of any of its older checkpoints prove
+		// that its final one extends theirs, after its directory is gone.
+		// kind is 'K' for a checkpoint and 'L' for a segment, keyed by the
+		// version it ends at, as the old record kept them.
+		name: "predecessor_history",
+		ddl: `CREATE TABLE ` + "`predecessor_history`" + ` (
+			app VARCHAR(64) NOT NULL,
+			record VARCHAR(160) NOT NULL,
+			kind CHAR(1) NOT NULL,
+			version BIGINT UNSIGNED NOT NULL,
+			part BIGINT NOT NULL,
+			data BLOB NOT NULL,
+			PRIMARY KEY (app, record, kind, version, part)
+		)`,
+	},
 }
 
 type tableDDL struct {

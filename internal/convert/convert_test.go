@@ -619,3 +619,71 @@ func TestAnHourKeptAsCountsIsNeverLessDownThanItsCounts(t *testing.T) {
 		}
 	}
 }
+
+// Every checkpoint and continuity segment the old record kept is kept, byte
+// for byte, so a holder of an older checkpoint can still prove the final one
+// extends it once the old directory is gone.
+func TestTheOldRecordsWholeChainIsKept(t *testing.T) {
+	v := newVolume(t)
+	tenantDir := filepath.Join(v.dir, "tenants", app)
+	tk, _ := v.mat.TenantKeys(app, tenantDir)
+	old, err := store.Open(filepath.Join(tenantDir, "record"), tk.Commitment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSchema(t, old)
+	first := signOld(t, v, old)
+	fillApp(t, old)
+	second := signOld(t, v, old)
+	segment := bytes.Repeat([]byte{7}, 100_000) // more than one part
+	if err := old.Do(func(tx *store.Tx) error {
+		_, version := tx.Root()
+		return tx.Ledger().Backend().WriteBatch([]ledger.BatchOp{{Key: binary.BigEndian.AppendUint64([]byte{'L'}, version), Value: segment}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old.Close()
+	v.openLedger(t)
+	if err := v.run(0); err != nil {
+		t.Fatal(err)
+	}
+	c := &converter{opts: Options{Ledger: v.led}}
+	kept, err := c.keptHistory(app, "app "+app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(kept) != 3 || !bytes.Equal(kept[0].value, first) || !bytes.Equal(kept[1].value, second) ||
+		kept[2].kind != "L" || !bytes.Equal(kept[2].value, segment) {
+		t.Fatalf("the old record's chain is not kept as it was: %d entries", len(kept))
+	}
+}
+
+// A last checkpoint whose root the old ledger no longer holds stops the
+// conversion: it cannot be shown that the old ledger extends it.
+func TestAMissingRootStopsTheConversion(t *testing.T) {
+	v := newVolume(t)
+	tenantDir := filepath.Join(v.dir, "tenants", app)
+	tk, _ := v.mat.TenantKeys(app, tenantDir)
+	old, err := store.Open(filepath.Join(tenantDir, "record"), tk.Commitment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSchema(t, old)
+	signOld(t, v, old)
+	fillApp(t, old)
+	if err := old.Do(func(tx *store.Tx) error {
+		_, version := tx.Root()
+		_, err := tx.Ledger().Prune(version)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old.Close()
+	v.openLedger(t)
+	if err := v.run(0); err == nil || !strings.Contains(err.Error(), "no longer holds the root") {
+		t.Fatalf("a missing root must stop the conversion, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(tenantDir, "record")); err != nil {
+		t.Fatal("the old record was removed")
+	}
+}
