@@ -218,7 +218,7 @@ func newRigFor(t *testing.T, e Enclave) *rig {
 	egress.Open()
 	rounds := core.NewRounds(st, nil, nil)
 	mon := core.New(st, material, vault, egress, core.Options{
-		Name: "clock", Tenant: "platform", CommitmentSource: source, Rounds: rounds,
+		Name: "clock", CommitmentSource: source, Rounds: rounds,
 	})
 	rounds.Register(mon)
 	if _, err := mon.Configure(auth.System("platform"), core.ConfigureRequest{
