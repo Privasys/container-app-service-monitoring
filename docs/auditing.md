@@ -10,25 +10,30 @@ binary that checks the evidence rather than an invitation to trust it.
 
 ## Getting the key
 
+The key's bytes can come from anywhere, the monitor included:
+
 ```bash
 curl -H "$AUTH" https://…/api/v1/checkpoints/key > key.json
-```
-
-Or, without a token, from the well-known document, which also names the
-measurement the key is bound to:
-
-```bash
 curl https://…/.well-known/privasys-monitor.json | jq .signing_key > key.json
 ```
 
-The same key's SHA-256 is published on the RA-TLS leaf certificate at
-OID `1.3.6.1.4.1.65230.5.4.1`. A client that verified the certificate
-therefore knows which build holds the key behind everything below.
+What makes it the monitor's key is not where it came from. Its SHA-256 is published on the monitor's RA-TLS leaf certificate at OID `1.3.6.1.4.1.65230.5.4.1`, next to the measurement of the build that holds it, and the anchor at the control plane holds the same fingerprint with every checkpoint. `monitor-verify` uses a key only once one of them confirms it:
+
+```bash
+# The monitor's attested certificate, read in an RA-TLS handshake of your own:
+monitor-verify bundle bundle.json --key key.json --attest status.privasys.org   --attestation-server https://as.example --attestation-token "$AS_TOKEN"
+# The anchor the control plane holds for the monitor:
+monitor-verify bundle bundle.json --key key.json --anchor "https://api.developer.privasys.org/api/v1/monitor/$MONITOR_APP/anchor"
+# A fingerprint you obtained yourself:
+monitor-verify bundle bundle.json --key key.json --key-sha256 "$FINGERPRINT"
+```
+
+Without one of those it refuses to run; `--unconfirmed-key` runs the other checks and reports the key itself as not confirmed. The status page does the same in the reader's browser: it asks the control plane of its own host for the monitor app's attestation (`/api/v1/apps/{app}/attest`, in which the control plane reads the certificate itself) and for the anchor, and checks no signature with a key neither confirms.
 
 ## One row: `bundle`
 
 ```bash
-curl -H "$AUTH" "https://…/api/v1/proofs/buckets/$MONITOR/60/$START" > bundle.json
+curl -H "$AUTH" "https://…/api/v1/proofs/buckets/$MONITOR/300/$START" > bundle.json
 monitor-verify bundle bundle.json --key key.json
 ```
 
@@ -41,32 +46,31 @@ The evidence endpoint behind the status page is anonymous, so a reader
 with no account can do the same thing:
 
 ```bash
-curl "https://…/api/v1/public/evidence/bucket?monitor=$MONITOR&width=60&start=$START"
+curl "https://…/api/v1/public/evidence/bucket?monitor=$MONITOR&width=300&start=$START"
 ```
 
 That is what the status page itself does when a reader clicks a bar. The
 arithmetic runs in the browser; the page is only the messenger.
 
-### A minute, from v0.1.41
+### An interval of the trace, from v0.2.0
 
-Hours are ledger rows, and so are the minutes recorded up to v0.1.40: their bundles are unchanged, and a report issued before v0.1.41 verifies as it always did. A later minute is not a row of its own. It is proven by the row that holds it, and the bundle names the minute in its `bucket` field:
+Since v0.2.0 every figure is a stretch of five-minute rounds in the same state, and it is proven by the check's row of `app_hours` for the period that holds it: an hour for the last day, four hours for the last 30 days, a day for the last year. The bundle proves that row and names the stretch in its `bucket` field (`start` and `width` in whole rounds, `up` or `down` the number of rounds, `verdict` up or down, and `source` when the row was converted from an earlier version).
 
-| The minute | The row the bundle proves |
-| --- | --- |
-| in a committed window | the window's commitment (`reading_windows`, keyed by check and window start), which keeps every minute of the window |
-| in the window still open, cited by a report | the report (`reports`), whose row commits to the exact evidence its arithmetic used |
+`monitor-verify bundle` runs a fourth check, `interval`: it decodes the row's two bitmaps (`done_bits` and `ok_bits`, one bit per round of the period, the first round in the lowest bit of the first byte) and requires every round of the stretch to be done, and up or down as the stretch says, with the counts equal to its rounds and the row the check's own. Editing the `bucket` field breaks that check and the signature; claiming the row absent breaks the inclusion proof; editing the row breaks the signature. The status page runs the same check in the reader's browser, and also requires the stretch proven to be the figure the page drew.
 
-Readings are committed in windows, five minutes long by default (`MONITOR_READING_WINDOW`; whole minutes, at least one, dividing an hour). A window is committed once it has closed and the commit lag has passed (`MONITOR_ROLLUP_LAG`, 45 seconds by default), on the scheduler's next fold, which runs every 15 seconds. So a minute is provable through its window within about a minute after the window ends, at most about six and a half minutes after it was read. Every window row keeps all of its minutes, up or down, so every minute the status page draws is checkable once its window is committed, and stays so after the readings themselves have passed their retention.
+The bits are never thinned as the rows age: a merge concatenates them, so a round of eleven months ago is proven by its day row exactly as a round of this morning is by its hour row. What ages is the detail: the individual entries go once their hour has closed, and the latency statistics of a merged row are derived from its sources'. A reader can check a recent merge while its sources are still within the history the ledger keeps (the merge's commit deletes them and inserts the merged row, so the version before it still holds them); an older merged row is the attested monitor's computation, recorded in the ledger under a signed checkpoint.
 
-`monitor-verify bundle` runs a fourth check, `interval`: it finds the named minute in the proven row (in the window's kept minutes, whose window must contain it, or in the report's evidence, which must also hash to the report's `evidence_hash`) and requires the start, width, check, counts, latencies and verdict all to be equal. Editing the `bucket` field breaks that check and the signature; claiming the row absent breaks the inclusion proof; editing the row breaks the signature. The status page runs the same check in the reader's browser, and also requires the minute proven to be the figure the page drew.
+A round is committed once it has ended and the commit lag has passed (`MONITOR_ROLLUP_LAG`, 45 seconds by default), on the committer's next tick, every 15 seconds. A figure in a round not committed yet is answered with when it will be, never with an absence proof: the authenticated endpoint with an error naming the time, the public one with HTTP 409 and `committed_by`. The public uptime document carries `committed_until` (the end of the last committed round), `window_seconds` (300) and `commit_lag_seconds`, so the status page only offers checks for committed figures.
 
-What a report row proves is narrower than what a committed window proves. It shows the minute as the monitor stated it in that report, signed and anchored, not that the minute follows from committed readings: in a window still open there are none yet. Once the window is committed, its own row holds the minute and the readings, and the endpoints prove the minute through the window from then on. The bundle for a minute in an open window comes from the newest report that cites it, which may not be the report you hold; `monitor-verify report` checks the proofs attached to the report you hold against that report's own evidence.
+A stretch of a converted period carries `source`: the monitor's computation from an earlier version's data, not readings this version committed. The old record's final checkpoint is kept in `predecessors` (the old root and version, signed when it was converted, naming the last checkpoint the old record signed), so evidence you hold from the old record, and the conversion itself, can be checked against it. The status page says so for that period.
 
-A minute held by neither row is not committed yet, and the endpoints answer with when it will be, never with an absence proof: the authenticated endpoint with an error naming the time, the public one with HTTP 409 and `committed_by`, a Unix time. An hour that is not committed is answered the same way. A minute in a committed window in which the check took no readings is an error that says so. The public uptime document carries `committed_until` (the end of the last committed window), `window_seconds` and `commit_lag_seconds`, so the status page only offers checks for committed figures and, for a bar whose figures are all in the open window, says from when they are checkable.
+A report keeps the stretches its arithmetic used in its own row, so they stay provable after the trace has aged past them. A report issued with `include_proofs` attaches the bundles of the stretches inside its outages, and `monitor-verify report` checks each one and that it proves a stretch the report's evidence holds.
 
-A report issued with `include_proofs` attaches these bundles for the minutes inside its outages, and `monitor-verify report` checks each one and that it proves a minute the report's evidence holds.
+Evidence issued by earlier versions verifies as it did: hours and the minutes recorded up to v0.1.40 are proven as their own rows, and a minute of v0.1.41 to v0.1.43 by its window's commitment (`reading_windows`) or a report that cites it.
 
-## One reading: `reading`
+## One reading of v0.1.41 to v0.1.43: `reading`
+
+Since v0.2.0 readings are not kept one by one, and the endpoints that proved one answer that they are not; a round is proven through its row (above). Evidence of a reading issued by v0.1.41 to v0.1.43 still verifies offline, as follows.
 
 ```bash
 curl -H "$AUTH" "https://…/api/v1/proofs/readings/$READING" > reading.json
@@ -165,19 +169,19 @@ document verifies.
 
 ## What a checkpoint says
 
-A checkpoint signs the version, the root and the history head of the record, which bind its whole state. It also carries a short summary for people reading it: the number of the last transaction (transactions are never deleted, so this is how many there are), and how many monitors are switched on, incidents and reports there are. From v0.1.37 it no longer counts the readings: that count read the whole history with the record locked. Older checkpoints, which have the count, still verify.
+A checkpoint signs the version, the root and the history head of the ledger, which bind its whole state: since v0.2.0 the instance's and every app's rows at once. Its short summary says nothing about any app: the number of the last transaction across the ledger, the last round committed, the vantage, and where the commitment key came from. Older checkpoints, which counted an app's monitors, incidents and reports, still verify.
 
-A checkpoint is issued every six hours and when the monitor stops. A stop has eight seconds; the stop itself is always recorded, and the checkpoint of an app whose turn comes after that time waits for the next one.
+A checkpoint is issued every six hours, when the monitor stops, and whenever a proof is asked for at a state no checkpoint covers yet. Each is published to the control plane's anchor (see [architecture](architecture.md#the-anchor)), so a monitor restored from an older copy of its storage refuses to run rather than sign a second history.
 
 ## Audit and then prune
 
-Readings are kept for the retention window, 90 days unless configured otherwise, and then removed in whole hours, under a signed transaction that says so: a `prune_marks` row with scope `readings`, the time range and the number removed. A pruned interval reads as "pruned under this policy", which is a different statement from "no such interval". Only readings whose window is committed are removed. What stays is what the arithmetic used: every hour's aggregate, and every window's commitment (root and count) with all its minutes, so a report over a period older than the retention window recomputes exactly as it did. After the retention window a single reading can no longer be produced, so it can no longer be proven; its window's root still shows how many readings there were and that the record has not been altered since. Readings recorded as ledger rows before v0.1.41 are removed the same way, as before.
+Since v0.2.0 there is no reading to prune: the readings are not kept one by one, and the trace ages instead (an hour row a day, four-hour rows a month, day rows a year, then gone, each step in a round's commit that the ledger records). Every round stays individually visible in the bits until its day row goes after a year. A report over a period older than that keeps the stretches it used in its own row, so it recomputes exactly as it did.
 
 Reclaiming the ledger's own history is a second step, and two conditions hold before it removes anything behind a checkpoint. First, the continuity from every earlier checkpoint to that one is kept (below): this is what lets anyone who holds an earlier checkpoint prove the later ones extend it after the roots between them are gone, and it does not depend on anyone outside having fetched anything. If the continuity cannot be computed, does not fold, or cannot be written, nothing is reclaimed. Second, the checkpoint has been published for a full checkpoint interval (six hours by default), so the next scheduled checkpoint has already followed it. After each scheduled checkpoint the monitor reclaims behind the newest checkpoint that meets both, logs what it removed, and records a `storage_reclaimed` runtime event naming the version, the checkpoint and the number of records.
 
 What goes is the tree nodes and values that earlier versions superseded, and the roots of the versions before that checkpoint. From then on:
 
-- the current state, every proof at or after that checkpoint, and every reading's proof through its window are unchanged;
+- the current state and every proof at or after that checkpoint are unchanged;
 - the checkpoint chain is unchanged, and `monitor-verify chain` checks all of it;
 - the continuity between every pair of checkpoints is kept and served, and `monitor-verify continuity` checks it from any checkpoint to any later one;
 - `monitor-verify lineage` folds from that checkpoint, or any later one, to the present;

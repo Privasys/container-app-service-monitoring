@@ -350,16 +350,11 @@ Monitoring has to be turned on for the monitor's own app, or there is nobody to 
 
 ## The record
 
-Everything is ledgered, in five tables: `clock_readings` (one row per
-poll, answered or not: the floor sent, the monitor's time at the
-answer, the round trip, the runtime's host time, trusted time, floor,
-flag, verdict and NTS time, and the drift), `clock_incidents` (reports
-as received), `clock_actions` (every quarantine and release asked for,
-with its evidence and the platform's answer), `clock_enclaves` (the
-current position on each enclave and vault) and `clock_vault_alerts` (the
-alert standing on each vault, and on each enclave from while it did not
-hold the clock config). Each standing alert is written in the same
-transaction as the alert it raises.
+The clock's readings are committed with the round they were taken in, in the one commit every round makes for the instance and every app (see [architecture](architecture.md#rounds-one-commit-every-five-minutes-for-everything)). The round's row in `rounds` holds, for every enclave and vault polled in the round, what the monitor concluded: its outcome, verdict, reason, whether it was flagged, the drift, the floor's sequence number and the monitor's trusted time at the answer. The fleet positions the round produced (`clock_enclaves`) are written in the same commit. Nothing of the runtime's report or the RA-TLS handshake is kept. Like the trace, the rounds' rows age: a closed hour's rounds become one row, which keeps for each enclave the number of readings, of answers and of flags, the largest drift and the verdicts counted, and so on to four hours, a day, and a year. `GET /api/v1/clock/readings` serves the rounds of the current hour one reading at a time, the round in progress included.
+
+Three tables stay as they were, each written in a transaction of its own as it happens: `clock_incidents` (reports as received), `clock_actions` (every quarantine and release asked for, with its evidence and the platform's answer, and the position it left) and `clock_vault_alerts` (the alert standing on each vault, and on each enclave from while it did not hold the clock config). Each standing alert is written in the same transaction as the alert it raises.
+
+The highest floor sequence number and trusted time the clock has signed are also kept at once, beside the ledger, on every poll, so a restart never reuses a sequence number or believes an earlier time, even when the round's commit never came. Up to v0.1.43 every poll was a `clock_readings` row; the conversion to v0.2.0 keeps their high-water mark and not the rows.
 
 ## Endpoints
 

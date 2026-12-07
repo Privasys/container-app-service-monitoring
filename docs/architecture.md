@@ -29,10 +29,14 @@ signed transaction.
 
 The sealed volume is opened first, because the signing key and the
 credentials live there and nothing can be attested without them. The
-record is opened next, and the configuration a previous boot wrote is
-restored from it. Then the process lifts the platform's configure gate
-for itself and republishes its attested extensions. Only then does it
-write the boot down, including the gap since the last one.
+ledger is opened next, and the records of an earlier version, if any,
+are converted into it before anything else reads it. The configuration a
+previous boot wrote is restored from it. Then the process lifts the
+platform's configure gate for itself and republishes its attested
+extensions. It reads back the latest checkpoint it anchored at the
+control plane and refuses to run if its ledger is behind it or forked
+from it. Only then does it write the boot down, including the gap since
+the last one, and start the rounds.
 
 That last step is not bookkeeping. Coverage is reported beside
 availability precisely so a monitor that was not running cannot certify
@@ -45,10 +49,9 @@ quiet period.
 the history chain enabled, over Pebble, on the LUKS2 volume.
 
 - Every row is a ledger entry, so one 32-byte root attests the whole
-  record and any row can be returned with an inclusion proof. Raw
-  readings are the exception: they sit beside the ledger and are
-  committed a window at a time, every five minutes by default (see
-  below).
+  record and any row can be returned with an inclusion proof. Readings
+  are not kept one by one: once a five-minute round is over, one commit
+  records what it saw for every app and check (see below).
 - The SQL layer is embedded with no network listener: the application is
   the only policy boundary in front of its data.
 - The history chain writes one reserved leaf per commit whose value
@@ -66,13 +69,13 @@ row would advance the version past the one it states. They live beside
 the ledger in their own keyspace, and the chain carries its own
 integrity by naming its predecessor.
 
-### One database, one space per record
+### One ledger for the instance and every app
 
-Every record in the process, the instance's own and each app's, lives in one Pebble database at `/data/records`. Each record has a space of its own in it: every key it writes is stored under a fixed-length prefix, `t/` followed by the 16 bytes of the app's id and `/` for an app, and `i/`, 16 zero bytes and `/` for the instance. The ledger never sees the prefix. It talks to a backend that adds the prefix to every key it writes or reads, stops every scan at the end of its space (an open-ended scan included), and takes the prefix off every key it returns. So each record keeps its own ledger, commitment key, history chain, SQL layer and root, and its roots, proofs and audits are byte for byte what they would be in a database of its own. The tests replay the same work into both and compare them.
+Since v0.2.0 there is one ledger for the instance and every app it watches, in the one Pebble database of the process at `/data/records`, under the space `l/` followed by 16 zero bytes and `/`. Every table's first column is `app`, and it leads every primary key: an app's rows are its own, and the instance's own rows have the empty app. Each app's monitor works through a scoped view of the ledger, which refuses any statement that does not name its app (`app = '<id>'` in the statement, or the app's id as the `app` value of an INSERT), so a query that forgot to filter by app fails instead of reading another app's rows. An app's inclusion proof is its row and its path in the one tree, which shows nothing of another app's rows.
 
-One database rather than one per record is a matter of scale. Each database had 8 file descriptors, a memtable of up to 4 MiB, an 8 MiB block cache and 6 goroutines of its own, and with the platform's limit of 1024 descriptors a monitor stopped at about 93 apps. The shared database has one 64 MiB block cache, a 32 MiB memtable (two at most while one is written out), one write-ahead log, and at most 256 table files open, whatever the number of apps. It is not split into shards: one write-ahead log lets concurrent commits share a sync, and a shard would only add back descriptors and goroutines.
+One ledger rather than one per app is what makes one commit a round possible, and one checkpoint, one anchor and one reclaim for the whole instance. The database has one 64 MiB block cache, a 32 MiB memtable (two at most while one is written out), one write-ahead log, and at most 256 table files open, whatever the number of apps.
 
-Before this, each record had a database of its own, at `record/ledger` for the instance and `tenants/<app-id>/record/ledger` for an app. A record found there is moved into its space when it is first opened, as described in [operations](operations.md#storage).
+Up to v0.1.43 each record had a ledger of its own: in a space of this database (`i/` for the instance, `t/<app id>/` for an app) from v0.1.41, and in a database of its own (`record/ledger`, `tenants/<app-id>/record/ledger`) before that. Those records are converted into the one ledger once, at the upgrade (see [Converting the records of earlier versions](#converting-the-records-of-earlier-versions)).
 
 ## Transactions
 
@@ -88,19 +91,40 @@ envelope and the write set are hashed together into the transaction id,
 so a change and the reason for it are one object and neither can be
 substituted.
 
-## Readings and the hours that commit them
+## Rounds: one commit every five minutes, for everything
 
-A reading is not a ledger row. Since v0.1.41 a tick of the scheduler appends its readings to a raw log: a plain keyspace (prefix `R`) of the same Pebble store the ledger uses, on the same sealed volume, outside every prefix the ledger, its SQL layer and the checkpoints use. The readings and the detection counters they move (how many identical readings in a row) are one atomic write batch, so a crash leaves both or neither. The log adds no file and no descriptor: an app costs the descriptors its store already costs, whether the store is its own or shared with other apps.
+A reading is not a ledger row. A tick of the scheduler runs detection over its readings at once, and what they change is a ledger transaction as before: a monitor or component that changes state, an incident that opens or closes, an alert. The detection counters (how many identical readings in a row) are working state, kept beside the ledger in a keyspace of its own, keyed by app. Then each reading goes to the round it was taken in, in memory.
 
-What the readings change is still a ledger transaction. A monitor or component that changes state, an incident that opens or closes, an alert: each is one commit, written under the same hold of the store as the readings that caused it, naming them. Those are rare, and they are what an audit asks about. A reading that changes nothing costs the ledger nothing.
+The monitor runs in rounds of five minutes. Once a round is over and the commit lag has passed (`MONITOR_ROLLUP_LAG`, 45 seconds by default), the round committer makes one ledger commit for every app and check at once:
 
-Readings are committed in windows: five minutes by default (`MONITOR_READING_WINDOW`; whole minutes, at least one, dividing an hour, so windows tile every hour). Once a window has closed and the commit lag has passed (`MONITOR_ROLLUP_LAG`, 45 seconds by default), the scheduler's next fold, every 15 seconds, commits it in one transaction. For every check that took readings in it, the transaction writes a `reading_windows` row: the number of readings and the SHA-256 Merkle root over them, in the tree of RFC 9162, and the window's minute buckets, compactly. Each leaf is the canonical JSON of one reading, and the leaves are in the order the readings were taken, then by id. The hour bucket (counts, latency percentiles, the verdict) stays the long-lived aggregate: it is folded from the hour's minutes in the transaction of the hour's last window. Minutes of the window still open are computed from the log when they are read, by the same arithmetic. An app with more checks than one transaction holds commits its window in several parts, the last carrying the watermark.
+1. It updates each check's row of `app_hours` for the current hour: the round's two bits (`done`: a reading of the service was taken; `ok`: none of the round's readings was down), its entry (when in the round the check ran, its verdict, the slowest attempt, its failure class), the counts and the latency statistics.
+2. It closes the rows of an hour that has ended: their entries go, the bitmaps, counts and statistics stay.
+3. It ages what is due (below).
+4. It inserts the round's own row in `rounds`: the round's time by the trusted clock, the time it was committed, what the commit wrote, merged and deleted, and the platform clock's reading of every enclave and vault in the round. The fleet positions the clock produced are written in the same commit.
 
-One check on a sixty second interval therefore costs twelve versions an hour, where v0.1.40 cost 120, and every figure on the status page is provable within about a minute of its window closing. Keeping every minute in every window costs about 3 KiB an hour per check. The window can be set from one minute (sixty versions an hour a check) to an hour (one).
+A check that did not run in a round has its `done` bit clear and a reason counted in its row: switched off, not due in this round (its interval is longer), no reading by the round's commit, a reading the monitor could not take (an error), the monitor was stopping, the monitor was not running, or the check did not exist yet. So an omitted check is never confused with a failure nobody recorded. Every closed row accounts for every round of its period: done, or counted under a reason.
 
-A reading that arrives after its window was committed (a journey whose timeout runs past the lag) is kept under its own tag and left out of the window, so the window's root and every other reading's proof stay valid.
+A round is down when any reading in it was down. A check that runs more often than once a round therefore rounds a short outage up to the round, and never hides one. The zero-config check runs once a round.
 
-Readings recorded by v0.1.40 and earlier are `samples` rows, and their minutes `buckets` rows. Both stay, readable and provable as rows. Every read joins them with the log for times before the log began, so the history does not restart at the upgrade.
+The round's commit carries no transaction envelope: it is the monitor's own bookkeeping, its row in `rounds` says what it is, and every row it writes is the attested monitor's word under the next signed checkpoint. A reading that arrives after its round was committed has already moved detection, and is left out of the trace. As the monitor stops, the round in progress is committed as it stands.
+
+### Ageing
+
+| Age | One row covers | Holds |
+| --- | --- | --- |
+| current hour | 1 hour, updated every round | bitmaps, counts, the individual entries |
+| up to a day | 1 hour | bitmaps (12 bits), counts, latency statistics |
+| up to 30 days | 4 hours | bitmaps (48 bits), counts, latency statistics |
+| up to a year | 1 day | bitmaps (288 bits), counts, latency statistics |
+| beyond a year | deleted | |
+
+A merge inserts the merged row and deletes its sources in the same commit, so the ledger records the merge itself. The bitmaps are concatenated bit for bit, so every round stays individually visible for a year, and availability is computed to the five minutes at every age. Counts add up. The latency statistics of a merged row are derived: the median is the attempt-weighted median of the sources' medians, the 95th percentile the attempt-weighted 95th percentile of theirs, the maximum is exact.
+
+A merge refuses sources that leave part of the target unaccounted for, unless the gap is explained round by round: a round the monitor did not commit (its `rounds` row says so) was not run, and a round before the check was first configured was not configured. A gap nothing explains (an hour row missing while the monitor was running) is refused: the rows are kept as they are, the refusal is logged, and the ageing moves on to the periods after it. The `rounds` rows age the same way: a closed hour's rounds become one hour row, and so on.
+
+`app_hours` has no index besides its key, (app, check, period start): an index entry costs about as much as the row's tree nodes, every read is of one app's rows, and the ageing finds what is due at the start of each check's own range of the key.
+
+The figures every page draws and every report cites are stretches of rounds in the same state, read from the bitmaps (one interval per stretch, clipped to the period asked for). A round with no reading is a gap in coverage, never time the service was up.
 
 ## The journey engine
 
@@ -155,7 +179,7 @@ This is app-enforced, not kernel-enforced, and the docs say so.
 
 ## One monitor per app
 
-The shared platform instance also runs a monitor for each app the platform hosts, under `tenants/<app-id>/`. Each has its own record, opened under a commitment key derived for that app alone, its own credential vault under its own key, and its own outbound allowlist. Only the process, the signing key, the storage database the records live in (each in a space of its own, see [Storage](#storage)) and a limit on concurrent journeys are shared. A query that forgot to filter by app has nothing else in its ledger to leak, a report is about one app, and removing an app is removing its space from the database and its directory.
+The shared platform instance also runs a monitor for each app the platform hosts, under `tenants/<app-id>/`. Each has its own rows in the instance's ledger (see [Storage](#one-ledger-for-the-instance-and-every-app)), its own credential vault under its own key, and its own outbound allowlist. Only the process, the signing key, the ledger and a limit on concurrent journeys are shared. A query that forgot to filter by app is refused by the app's view of the ledger, a report is about one app, and removing an app deletes its rows in one commit and its directory.
 
 Every authenticated route is also served under `/api/v1/apps/{app}/`
 for that app's monitor, with the tools under the same prefix. The caller
@@ -179,17 +203,7 @@ admins or a platform admin); `DELETE /api/v1/apps/{app}` removes it and
 everything it held (platform admins only); `GET /api/v1/apps` lists them
 for the platform admins.
 
-Every five minutes the instance reads the platform's app list from the
-control plane (`GET /api/v1/platform/apps`, as an attested app holding
-the `app-status` right). Each app with a monitor gets a zero-config
-status: a service named after the app, private until its team makes it
-public, one component, and a check that fetches
-`https://<app host>/readiness` every minute. The runtime lets that GET
-through the gateway with no sealed session and it reaches the app
-itself, so any answer below 500, even a 404 from an app with no such
-route, counts as up. The check follows the app's address if it moves.
-An app missing from two complete listings in a row is gone, and its
-monitor is removed with everything it held.
+Every five minutes the instance reads the platform's app list from the control plane (`GET /api/v1/platform/apps`, as an attested app holding the `app-status` right). Each app with a monitor gets a zero-config status: a service named after the app, private until its team makes it public, one component, and an attested check of `https://<app host>/readiness` once a round. The check opens an RA-TLS connection to the app in challenge mode, has the attestation server verify the quote, and requires the app's certificate to carry, under OID `1.3.6.1.4.1.65230.4.2`, the build the control plane names for the app (`GET /api/v1/apps/{id}/resolve`). A wrong build is a failed check, of class `attestation`; the build is read again once before a mismatch counts, in case the app was just redeployed. The readiness request is then made in that session, and any answer below 500 counts as up. Nothing from the handshake is kept. A control plane that names no build is the monitor's own error, which costs coverage and never counts as downtime. The check follows the app's address if it moves. An app missing from two complete listings in a row is gone, and its monitor is removed with everything it held.
 
 An app's public status page is `/apps/{app}/`, with its data under
 `/api/v1/public/apps/{app}/` and `/api/v2/apps/{app}/`. Until the app's
@@ -234,11 +248,26 @@ and 30 days before it expires.
 | `1.3.6.1.4.1.65230.5.4.1` | SHA-256 of the report signing public key |
 | `1.3.6.1.4.1.65230.5.4.2` | the live ledger root |
 
-On an instance that also hosts apps' monitors (below), the ledger root
-extension is instead SHA-256 over the sorted lines `<tenant> <root>
-<version>`, one per record, the instance's own included and joined by
-newlines. A handshake then pins the state of every record at once; each
-app's own root comes from that app's checkpoints.
+The ledger root is the root of the one ledger that holds the instance and every app, so a handshake pins the state of every app at once.
+
+A reader takes the signing key from this certificate, never from a plain HTTP fetch: the key's bytes may come from anywhere (`/.well-known/privasys-monitor.json` serves them), and they are used only once their SHA-256 equals the value under `1.3.6.1.4.1.65230.5.4.1`, or the fingerprint the anchor holds. The status page asks the control plane of its own host for both (`/api/v1/apps/{monitor app}/attest`, which reads the certificate in an attestation of its own, and the anchor below); `monitor-verify` makes the RA-TLS handshake itself (`--attest`), or reads the anchor (`--anchor`).
+
+## The anchor
+
+Each signed checkpoint is published to the control plane, in the background and in order. On start, the monitor reads back the latest checkpoint the control plane holds for it and refuses to run, and pages its team, when its ledger is behind it (a restore of an older copy of its storage) or holds a different checkpoint at that version (a fork). The control plane refuses a second, different checkpoint for a version it already holds. The endpoint is specified in [operations](operations.md#the-anchor-endpoint); the control plane does not serve it yet, and until it does the monitor logs that checkpoints are not anchored and runs as before.
+
+There is no public witness: anyone who connects sees the live root in the attested certificate and can keep it, and a customer who wants a public record keeps one.
+
+## Converting the records of earlier versions
+
+At the upgrade to v0.2.0 the records of earlier versions are converted into the one ledger once, before anything is watched, a record at a time: the instance's first, then each app's.
+
+- A record of v0.1.41 to v0.1.43 is a space of `/data/records`; one of v0.1.40 is a database of its own. The old ledger is opened, its final state is signed as a checkpoint naming the last one it signed, and that checkpoint is kept in `predecessors` with the old root and version.
+- The readings it kept (minute rows, the minutes its windows committed, its reading rows, the log of the readings of v0.1.41 and later) become the app's `app_hours` rows, hour by hour up to the hour v0.2.0 first started in, merged to the width their age calls for. A round is done when a minute in it read the service, and up when none of its minutes was down. An hour kept only as an hour row is up in every round when it was up throughout, and not known otherwise. A round the record says nothing about is counted as not known. Such rows name the version they came from (`source`): they are the monitor's computation from that version's data, not readings this version committed, and the status page and the API say so for that period.
+- The configuration, incidents, maintenance windows, alerts and their deliveries, reports, states, credentials' metadata, runtime events and the platform clock's tables are copied as rows of the app, and so are the transactions that carried them. The per-reading and fold transactions, the old tree, its history and its readings are not copied: a production volume of v0.1.40 is mostly unreclaimed history.
+- What was written is read back and compared, the converted rows byte for byte and the copied rows by count, and only then is the old record removed: its directory, or its space (compacted at once, so the disk is given back), and the directory a move from v0.1.40 left behind.
+
+A record is converted only with room for it (256 MiB and a tenth of its size free); without it, the conversion stops before that record and the monitor does not start, the records before it converted and removed. A stop part way is resumed: what a conversion that did not finish wrote is removed, and the record is done again. The record's row in `predecessors` is the last thing written, and says it is done.
 
 They live in the manager's memory rather than on the volume, so they are
 republished at every boot and after every configure.

@@ -65,7 +65,23 @@ required message. The envelope and the effects are hashed together, so a
 change and the reason for it are one object. The ledger maintains a hash
 chain over its own root sequence, so the live root commits to the entire
 history behind it, and an auditor can fold the published roots between
-two signed anchors with no key at all.
+two signed anchors with no key at all. Every checkpoint is anchored at
+the control plane, and a monitor started on an older copy of its storage
+refuses to run.
+
+**A trace of every five minutes, for a year.** The monitor runs in
+rounds of five minutes, and once a round is over one ledger commit
+records it for every app and check at once: a bit that the check ran, a
+bit that the service answered, and why a check that did not run did
+not. The rows age from hours to days without losing a bit, so
+availability is exact to the five minutes over the whole year, at about
+260 KB per check.
+
+**An app's build, checked in the moment.** The check every platform app
+gets without configuring anything is made in an attested session: the
+monitor verifies the app's hardware quote and the build the platform
+says it runs before it asks whether the app is up. A wrong build is a
+failed check.
 
 **Reports that recompute.** `monitor-verify report` reads a report and
 its bundled readings, recomputes agreed service time, downtime,
@@ -108,14 +124,14 @@ proof behind it and checks it in the reader's own browser.
 ## How a reading becomes a number
 
 ```
-journey runs ─▶ reading ─▶ folded interval ─▶ availability ─▶ report
+journey runs ─▶ reading ─▶ round's bits ─▶ availability ─▶ report
      │             │              │                              │
- credentials   detection      one ledger row              one ledger row
+ credentials   detection      a row of the trace          one ledger row
  sealed to     opens an       with a proof                committing to a
- the build     incident       anyone can ask for          hash of the readings
+ the build     incident       anyone can ask for          hash of the intervals
 ```
 
-Everything on that line is committed to by one root (a reading through the root of its window), and every incident, window and report is a signed transaction with an author and a reason.
+Everything on that line is committed to by one root (a round through its check's row of the trace), and every incident, window and report is a signed transaction with an author and a reason.
 
 ## Running it
 
@@ -160,10 +176,16 @@ curl -H "$AUTH" -X POST https://…/api/v1/reports \
      -d '{"window":"calendar_month","previous":true,"include_proofs":true}' \
    | jq .report > report.json
 
-monitor-verify report report.json --key key.json
+monitor-verify report report.json --key key.json --attest monitor.example   --attestation-server https://as.example --attestation-token "$AS_TOKEN"
 ```
 
+The key is used only once it is confirmed: by the monitor's attested
+certificate (`--attest`), by the anchor at the control plane
+(`--anchor`), or by a fingerprint you obtained yourself
+(`--key-sha256`). Fetched over plain HTTP, it is just bytes.
+
 ```
+ok    key: the key is the one the monitor's attested certificate names
 ok    signature: signed by key 12a166b2dda1cccf...
 ok    evidence commitment: 43 folded intervals hash to the committed value
 ok    recorded row: the report is a row in the state rooted at 5fa06f533b1bc63e...
@@ -197,16 +219,16 @@ per-container leaf:
 | `1.3.6.1.4.1.65230.5.4.1` | SHA-256 of the report signing public key |
 | `1.3.6.1.4.1.65230.5.4.2` | the live ledger root |
 
-On an instance that also hosts apps' monitors (below), the ledger root
-extension is instead SHA-256 over the sorted lines `<tenant> <root>
-<version>`, one per record, the instance's own included and joined by
-newlines. A handshake then pins the state of every record at once; each
-app's own root comes from that app's checkpoints.
+The ledger root is the root of the one ledger that holds the instance
+and every app it watches, so a handshake pins the state of all of them
+at once.
 
 The signing key extension is the load-bearing one. A report, a
 checkpoint and an alert are all signed with that key, so binding it to
 the measurement means a verifier who checked the certificate knows which
-build holds the key behind the evidence.
+build holds the key behind the evidence. The status page and
+`monitor-verify` take the key's fingerprint from this certificate, or
+from the anchor, never from a plain HTTP fetch.
 
 ## Alert callbacks
 
@@ -290,6 +312,14 @@ itself is the thing this one exists to replace.
   not be checked. The visual checks are arithmetic over pixels; a model
   belongs on the other side of that line, explaining a difference to a
   person.
+- **History converted from v0.1.40 is the monitor's computation.** At
+  the upgrade to v0.2.0 the old records were converted into the trace,
+  not copied; the converted period says so on the status page, and the
+  old record's final checkpoint is kept so the conversion can be checked
+  against the old ledger.
+- **A merged row's latency figures are derived.** The bits and counts
+  are exact at every age; the median and 95th percentile of a merged
+  row come from its sources' own, weighted by attempts.
 - Not FIPS-certified, and not independently audited.
 
 ## Repository layout
@@ -302,7 +332,10 @@ itself is the thing this one exists to replace.
 | [`internal/visual`](internal/visual) | What a screenshot means, as arithmetic: blank detection and a perceptual hash against an approved baseline. |
 | [`internal/secrets`](internal/secrets) | The sealed credential store and the redactor. |
 | [`internal/availability`](internal/availability) | The arithmetic, as a pure package. |
-| [`internal/core`](internal/core) | Transactions, detection, incidents, reports, anchors. |
+| [`internal/core`](internal/core) | Transactions, detection, incidents, reports, checkpoints, and the round committer. |
+| [`internal/hours`](internal/hours) | The trace: a check's rows, their bits, and how they merge as they age. |
+| [`internal/anchor`](internal/anchor) | Anchoring the checkpoints at the control plane, and the check on start. |
+| [`internal/convert`](internal/convert) | Converting the records of v0.1.40 and v0.1.43 into the one ledger. |
 | [`internal/api`](internal/api) | REST, the status page, the explorer. |
 | [`internal/tenancy`](internal/tenancy) | One monitor per app on the shared platform instance. |
 | [`internal/clock`](internal/clock) | The platform clock: NTS time, signed floors, polling over RA-TLS, incidents, quarantine. |

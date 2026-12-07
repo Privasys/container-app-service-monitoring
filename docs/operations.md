@@ -23,7 +23,7 @@ privasys apps configure <app-id> \
 | `callback_url` | where alerts are delivered. Its host joins the outbound allowlist. |
 | `callback_hosts` | extra hosts this instance may contact. |
 | `maintenance_lead_time` | notice a planned window needs to leave agreed service time. Default 86400. |
-| `raw_retention_days` | how long individual readings are kept. Default 90. |
+| `raw_retention_days` | kept for compatibility; since v0.2.0 readings are not kept one by one, and the trace ages by itself (a day row goes after a year). |
 | `platform_clock` | runs the instance as the platform's clock monitor instead. Only the platform's own instance sets it; see [platform-clock.md](platform-clock.md). |
 
 ## Environment
@@ -35,8 +35,8 @@ privasys apps configure <app-id> \
 | `MONITOR_NAME`, `MONITOR_VANTAGE` | instance and observation-point names, which appear in checkpoints and readings. |
 | `MONITOR_OIDC_ISSUER`, `MONITOR_OIDC_AUDIENCE` | token verification. Default `https://privasys.id` / `privasys-platform`. The audience may be a comma-separated list; a token for another platform audience (`privasys-platform-test`) has only its own `<audience>:` roles honoured, read as `privasys-platform:` roles. Unset, a monitor whose platform clock names a test control plane (`api.developer.test.privasys.org`, or the legacy `api-test.developer.privasys.org`) accepts `privasys-platform-test` only, never `privasys-platform`; every other monitor keeps the default. A platform clock naming a control plane on neither list (only `api.developer.privasys.org` is production) accepts no token at all. Whatever `MONITOR_OIDC_AUDIENCE` says, the platform clock alone decides what `GET /api/v1/public/sign-in` tells the support page: the control plane, and the client and audience: `privasys-platform-test` for both on test (the monitor's origin must be registered on that client at privasys.id), client `privasys-platform` and no explicit audience otherwise. |
 | `MONITOR_CHECKPOINT_INTERVAL` | how often a quiet monitor anchors itself. Default 6h. |
-| `MONITOR_READING_WINDOW` | how much of the readings one ledger transaction commits. Whole minutes, at least one, dividing an hour (1m, 2m, 3m, 4m, 5m, 6m, 10m, 12m, 15m, 20m, 30m, 1h); anything else is refused at start. Default 5m: twelve versions an hour per app, and a figure is provable about a minute after its window closes. |
-| `MONITOR_ROLLUP_LAG` | how long after a window closes the folder commits it, so a reading taken at the end of the window has landed. Default 45s, above the default 30 s journey timeout; the fold runs every 15 seconds. |
+| `MONITOR_READING_WINDOW` | since v0.2.0 the round is always five minutes, one bit of every check's trace. Leave it unset; any value but `5m` is refused at start. |
+| `MONITOR_ROLLUP_LAG` | how long after a round ends it is committed, so a reading taken at the end of the round has landed. Default 45s, above the default 30 s journey timeout; the committer runs every 15 seconds. |
 | `MONITOR_DEV_AUTH`, `MONITOR_SELF_CONFIGURE`, `MONITOR_PACK` | development only. Refused when the platform's container credentials are present. |
 
 ## Credentials
@@ -183,37 +183,34 @@ What is on the volume:
 | --- | --- |
 | `keys/` | the sealed key material |
 | `secrets/` | the instance's credential vault |
-| `records/` | the one database every record lives in, the instance's and each app's, each in a space of its own |
+| `records/` | the one database of the process, which holds the one ledger: the instance's rows and every app's |
 | `tenants/<app-id>/` | an app's credential vault, desk and on-call state |
 | `accounts/` | each account's rota and desk defaults |
 | `mail/` | the mail credential |
 
-Up to v0.1.40 each record had a database of its own, at `record/ledger` and `tenants/<app-id>/record/ledger`. The first start of a later version copies each of them into `records/` when the record is first opened, the instance's before anything else and the apps' as the host starts. For each record it copies every key in batches of at most 4 MiB, checks that the copy holds the same keys and values and opens at the same root and version, and then writes a marker for that record in the shared database. The marker says the record was moved, and records the root and version the record had then. On every later start, while the old directory is still there, the monitor reads it (read-only, as during the copy) and checks that it is still at that version and root; see "A record is refused after a rollback" below. A copy interrupted by a stop has no marker, so it is wiped and done again on the next start. The log line `moved a record into the shared record database` gives each record's root, version and size. Copying a 30 MiB record took about half a second on a development machine, so eight such records add a few seconds to that first start, before the server listens.
+What the ledger keeps for an app is its configuration, its incidents, alerts, maintenance windows and reports, and its trace (`app_hours`): a row per check per period, with a bit for every five-minute round, aged from hours to four hours after a day, to days after 30 days, and deleted after a year. Readings are not kept one by one. The cost model (`MONITOR_COSTMODEL=10,100,1000 go test ./internal/tenancy -run TestCostModel -v`) measures what that costs: a day adds about 14 KB per app to what is kept, and a year at its steady state keeps about 260 KB per app, through the SQL layer and the tree.
 
-After the move the volume holds both: `records/` with every record, and each old `record/ledger` and `tenants/<app-id>/record/ledger` exactly as it was at the upgrade. The old directories are only read, never changed, renamed or deleted. Removing them is for a later release. Removing an app deletes its old directory with the rest of its own.
+The ledger's own history is reclaimed after each scheduled checkpoint, behind the newest checkpoint that meets two conditions: the continuity from every earlier checkpoint to it is kept, and it has been published for a full checkpoint interval. Before it removes anything, a reclaim computes the continuity segment for each pair of consecutive checkpoints not yet covered (the roots of every version between the two), checks that each folds from one checkpoint's head to the next, and writes them beside the checkpoints; if any of that fails, nothing is reclaimed and the error is logged. What a reclaim removes is the superseded tree nodes and values and the roots behind the checkpoint. What it keeps is the current state, every checkpoint, and the continuity between every pair of them, which `GET /api/v1/proofs/continuity` serves and costs 32 bytes for each version between two checkpoints: with one commit a round, about 72 versions and 2.3 KiB for the whole instance for six hours between scheduled checkpoints. Each reclaim that removes anything is logged and recorded as a `storage_reclaimed` runtime event. Only the instance reclaims: the ledger is its own. See [auditing.md](auditing.md) for what that means for proofs.
 
-To roll back to v0.1.40, deploy it: it opens the old directories, which hold each record as it was when the new version first started, and it does not look at `records/`. Everything recorded after the upgrade is not in them, so those apps' histories go back to the upgrade, and v0.1.40 carries on from the version each record had then.
+### Upgrading to v0.2.0
 
-Once the new version has published a checkpoint for a record, rolling back to v0.1.40 re-issues versions the new version already signed: v0.1.40 writes those versions again with different contents, and signs and publishes checkpoints for them with different roots. Two signed checkpoints for the same version with different roots is equivocation, and an auditor who holds both will rightly treat it as such. So a rollback to v0.1.40 after the first checkpoint of the new version needs the platform owner's go, and a note in the record saying when it was done, why, and from which version. A rollback before that first checkpoint re-issues nothing.
+The first start of v0.2.0 converts the records of the version before into the one ledger, before it serves anything, and then removes them (see [architecture](architecture.md#converting-the-records-of-earlier-versions)). The log says `converting the records of an earlier version into the ledger`, then `converted a record into the ledger` and `removed a converted record` for each, with its rows, the old record's final version and root, and how long it took.
 
-Rolling forward again after a rollback does not simply carry on: any record the rollback wrote to is refused, as below.
+From v0.1.43 (dev): the records are spaces of `records/`. Each is converted, checked, removed from `records/` and compacted at once, so the space it used is given back during the start. The old `record/` directories a move from v0.1.40 left behind are removed with their record.
 
-Raw readings are kept for `raw_retention_days` (90 by default) and then removed in whole hours, every six hours, under a signed prune mark. Only readings whose window is committed are removed. What stays is each hour's aggregate, and each window's commitment with all its minutes.
+From v0.1.40.x (production): each record is a database of its own, `record/ledger` and `tenants/<app-id>/record/ledger`, most of it unreclaimed history. The conversion reads only what it needs (each check's minute and hour rows over the last year, its reading rows since its last minute row, the incidents, the configuration and the rest of what is copied), along each table's key or index, a page at a time; it never copies an old ledger. Each record's directory is removed as soon as its conversion is checked, so the volume is never much fuller than it was: what is written is small next to what is removed. Before each record the free space is checked: 256 MiB and a tenth of the record's size must be free. Without that, the conversion stops before that record, the monitor does not start, and the error says how much is free and how much is needed: grow the volume and start again. A stop part way is resumed on the next start: the record it stopped in is converted again from the start, the ones before are done.
 
-The ledger's own history is reclaimed after each scheduled checkpoint, behind the newest checkpoint that meets two conditions: the continuity from every earlier checkpoint to it is kept, and it has been published for a full checkpoint interval. Before it removes anything, a reclaim computes the continuity segment for each pair of consecutive checkpoints not yet covered (the roots of every version between the two), checks that each folds from one checkpoint's head to the next, and writes them beside the checkpoints; if any of that fails, nothing is reclaimed and the error is logged. What a reclaim removes is the superseded tree nodes and values and the roots behind the checkpoint. What it keeps is the current state, every checkpoint, and the continuity between every pair of them, which `GET /api/v1/proofs/continuity` serves and costs 32 bytes for each version between two checkpoints: with five minute windows, about 72 versions and 2.3 KiB per app for six hours between scheduled checkpoints. Each reclaim that removes anything is logged and recorded as a `storage_reclaimed` runtime event. See [auditing.md](auditing.md) for what that means for proofs.
+What to check after it: `GET /api/v1/events` of each app has a `conversion` event naming the old record's final version and root; the status page says, for the converted period, that its figures are the monitor's computation from the earlier version's data. The old record's final checkpoint is kept in the ledger (`predecessors`), signed when it was converted, so the conversion can be checked against evidence held from the old record.
 
-### A record is refused after a rollback
+A rollback to v0.1.40 or v0.1.43 after the conversion finds no record to open: the old records are gone. It is not a way back; restore the volume's snapshot from before the upgrade instead, and know that the anchor (below) refuses a ledger behind a checkpoint it holds, once the control plane serves it.
 
-On every start, each record whose old directory is still there is checked against its marker. If the old database is no longer at the version and root the marker recorded at the move, a rollback wrote to it, and the record now has two histories after the move: the one in `records/` and the one in the old directory. The monitor does not choose between them. Carrying on from `records/` would sign a second, different set of checkpoints for the versions the rollback already signed, and would silently drop what the rollback recorded.
+### The anchor endpoint
 
-So the record is refused, and the error names both sides: the version and root at the move, from the marker, and the version and root the old directory is at now. For an app, the log line starts `REFUSED an app's record`, with the app id, and that app is not opened and not monitored; the instance's own record and every other app carry on as usual. If the instance's own record is refused, the monitor does not start, and the error is the reason.
+Every checkpoint the monitor signs is published to the control plane, and on start the monitor reads back the latest and refuses to run, and pages the monitor app's leads, if its ledger is behind it or holds another checkpoint at its version. The control plane does not serve this yet. Until it does, every call answers 404 and the monitor logs `the control plane offers no anchor service yet` and runs as before. What the control plane needs to serve:
 
-Recovery is a deliberate step by an operator, one record at a time, and nothing does it automatically. There are two ways out:
-
-1. Keep the new history. Remove the record's old directory (`tenants/<app-id>/record/ledger` for an app, `record/ledger` for the instance) and restart. The record carries on from `records/`. What the rollback recorded for it is dropped, and the checkpoints the rollback published remain as a second history for those versions.
-2. Take the old history. Delete the record's space in `records/`, with its marker, and restart. The next start copies the old directory in again, as at the first upgrade, and the record carries on from what the rollback wrote. What the new version recorded for it before the rollback is dropped, and its published checkpoints remain as the second history. There is no command for this yet; a later tool could delete one record's space. Until then the only way is to delete `records/` as a whole before the start, which does it for every record and so only suits a volume where every record still has its old directory.
-
-Either way, write in the record which way was taken and why.
+- `POST /api/v1/platform/monitor/checkpoints`, as an attested app (the `appIdentityGate` headers) holding a new platform right (`monitor-anchor`). Body: `{"instance": "<name>", "checkpoint": <signed checkpoint>, "public_key": "<base64 Ed25519>"}`. The control plane checks that the checkpoint verifies under the key, and that the key's SHA-256 is the value the calling app's attested certificate carries under OID `1.3.6.1.4.1.65230.5.4.1` (it reads it in its own attestation of the app, as `GET /api/v1/apps/{id}/attest` does). It keeps, per app and instance, every checkpoint with its version, root, head, the key's SHA-256 and when it was received. Answers: 201 for a new checkpoint; 200 when the identical checkpoint is already held; 409 when another checkpoint is held for the same version (a fork) or the version is lower than the latest held (a rollback). It never replaces a checkpoint it holds.
+- `GET /api/v1/platform/monitor/checkpoints/latest?instance=<name>`, same authentication: `{"anchor": {"checkpoint": <signed checkpoint>, "key_sha256": "<hex>", "received_at": <unix>}}`, or `{"anchor": null}` when none is held. 404 is read as "no anchor service".
+- `GET /api/v1/monitor/{app_id}/anchor`, public and CORS-enabled like the other public routes: the same document for the latest checkpoint of that app's monitor, for the status page and `monitor-verify --anchor`.
 
 ## Troubleshooting
 
@@ -232,6 +229,25 @@ a reading: a credential is missing, a credential is bound to a different
 host than the step targets, or the step's host is not on the outbound
 allowlist. The detail says which. These cost coverage and are never
 charged to the watched service.
+
+**The zero-config check fails with class `attestation`.** The app's
+attested certificate did not verify, or does not carry the build the
+control plane names for it (`GET /api/v1/apps/{id}/resolve`). The detail
+gives both values. The monitor reads the build again before it counts a
+mismatch, so a redeploy in progress is not a failure; a build nobody
+deployed is. A check that says the control plane named no build is the
+monitor's own error, and costs coverage only.
+
+**The monitor does not start, with `REFUSING TO RUN`.** Its ledger is
+behind the latest checkpoint it published to the control plane, or holds
+another checkpoint at that version: it was started on an older copy of
+its storage. Find out why before anything else; carrying on would sign a
+second history for versions the anchor already holds one for. The
+monitor app's leads are paged when this happens.
+
+**The monitor does not start: not enough free space to convert.** See
+[Upgrading to v0.2.0](#upgrading-to-v020): grow the volume and start
+again; the records already converted stay converted.
 
 **A journey fails at an assertion.** The reading names the step and the
 assertion, and the capture shows what the service actually returned,
