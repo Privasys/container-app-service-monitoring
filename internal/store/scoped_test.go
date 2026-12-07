@@ -67,10 +67,12 @@ func TestTheGuardReadsTheStatementNotItsText(t *testing.T) {
 	ok := []string{
 		"SELECT * FROM `registry` WHERE `app` = 'app-a'",
 		"SELECT * FROM `registry` WHERE `app` = 'app-a' AND k = 'x OR 1=1' ORDER BY k LIMIT 3",
+		"SELECT * FROM `registry` WHERE k = 'x' AND (`app` = 'app-a' AND k <> 'y')",
+		"SELECT COUNT(*) FROM `registry` WHERE `app` = 'app-a'",
 		"DELETE FROM `registry` WHERE `app` = 'app-a' AND k = 'x'",
 		"UPDATE `registry` SET `v` = X'00' WHERE `app` = 'app-a' AND k = 'x'",
 		Insert("registry", map[string]any{"app": app, "k": "x", "v": []byte("1"), "updated_at": int64(0)}),
-		"BEGIN", "COMMIT", "SHOW TABLES",
+		"BEGIN", "COMMIT", "ROLLBACK", "SHOW TABLES",
 	}
 	for _, s := range ok {
 		if why := scopedStatement(s, app); why != "" {
@@ -78,8 +80,16 @@ func TestTheGuardReadsTheStatementNotItsText(t *testing.T) {
 		}
 	}
 	refused := []string{
+		// Security's second review: each passed the token guard.
+		"SELECT * FROM `registry` WHERE `app`='app-a' AND 1=1 /* ' */ OR 1=1 -- '",
+		"SELECT * FROM `registry` WHERE `app`='app-a' AND 1=1 # '\nOR 1=1",
+		"SELECT * FROM `registry` WHERE `app`='app-a' AND `k`=\"'\" OR 1=1 AND `v`=\"'\"",
+		"UPDATE `registry` SET `app`='app-b' WHERE `app`='app-a'",
+		"SELECT * FROM `registry` AS x, `registry` AS y WHERE `app`='app-a'",
+		"BEGIN; DELETE FROM `registry`",
+		"SHOW TABLES; DELETE FROM `registry`",
+		// And the first review's.
 		"SELECT * FROM `registry` WHERE `app` = 'app-a' OR 1 = 1",
-		"SELECT * FROM `registry` WHERE k = 'x' AND `app` = 'app-a'",
 		"SELECT * FROM `registry` WHERE `app` = 'app-a' UNION SELECT * FROM `registry`",
 		"SELECT * FROM `registry` WHERE `app` = 'app-a' AND k IN (SELECT k FROM `registry`)",
 		"SELECT * FROM `registry` r JOIN `services` s WHERE `app` = 'app-a'",
@@ -87,9 +97,16 @@ func TestTheGuardReadsTheStatementNotItsText(t *testing.T) {
 		"SELECT * FROM `registry` WHERE `app` = 'app-a'; DELETE FROM `registry`",
 		"SELECT * FROM `registry` WHERE `app` = 'app-b'",
 		"SELECT * FROM `registry` WHERE k = '`app` = ''app-a'''",
+		"SELECT * FROM (SELECT * FROM `registry`) AS r WHERE `app` = 'app-a'",
+		"SELECT * FROM `registry` WHERE `app` = 'app-a' XOR 1 = 1",
+		"SELECT * FROM `registry`",
 		Insert("registry", map[string]any{"app": "app-b", "k": "app-a", "v": []byte("1"), "updated_at": int64(0)}),
 		"INSERT INTO `registry` (`app`, `k`) VALUES ('app-a', 'x'), ('app-b', 'y')",
+		"INSERT INTO `registry` (`app`, `k`) VALUES ('app-a', 'x') ON DUPLICATE KEY UPDATE `app` = 'app-b'",
+		"INSERT INTO `registry` (`app`, `k`) SELECT `app`, `k` FROM `registry`",
+		"REPLACE INTO `registry` (`app`, `k`) VALUES ('app-a', 'x')",
 		"DROP TABLE `registry`",
+		"SHOW CREATE TABLE `registry`",
 	}
 	for _, s := range refused {
 		if why := scopedStatement(s, app); why == "" {
