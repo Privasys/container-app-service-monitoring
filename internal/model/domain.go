@@ -173,8 +173,13 @@ const (
 
 // Step kinds.
 const (
-	StepHTTP    = "http"
-	StepAssert  = "assert"
+	StepHTTP = "http"
+	// StepAttested opens an RA-TLS connection to a platform app in challenge
+	// mode, verifies the hardware quote and the build the platform says the
+	// app runs, and makes the request (GET of the URL's path) in that
+	// session. A wrong build is a failed step.
+	StepAttested = "attested"
+	StepAssert   = "assert"
 	StepExtract = "extract"
 	StepSleep   = "sleep"
 )
@@ -206,6 +211,9 @@ type Step struct {
 
 	// sleep
 	SleepMs int `json:"sleep_ms,omitempty"`
+
+	// attested: the platform app whose build is checked.
+	App string `json:"app,omitempty"`
 
 	// browser
 	Selector    string `json:"selector,omitempty"`
@@ -322,7 +330,7 @@ func (m *Monitor) Validate() error {
 		if err := s.validate(); err != nil {
 			return fmt.Errorf("monitor: step %q: %w", s.Name, err)
 		}
-		if s.Kind == StepHTTP {
+		if s.Kind == StepHTTP || s.Kind == StepAttested {
 			requests++
 		}
 	}
@@ -334,6 +342,15 @@ func (m *Monitor) Validate() error {
 
 func (s *Step) validate() error {
 	switch s.Kind {
+	case StepAttested:
+		if s.App == "" {
+			return errors.New("an attested step names the platform app it checks")
+		}
+		u, err := url.Parse(s.URL)
+		if err != nil || u.Scheme != "https" || u.Host == "" {
+			return errors.New("an attested step needs an https URL")
+		}
+		return nil
 	case StepHTTP:
 		if s.URL == "" {
 			return errors.New("a request step needs a URL")
@@ -633,6 +650,9 @@ const (
 	ErrClassDNS       = "dns"
 	ErrClassRedaction = "redaction"
 	ErrClassPolicy    = "policy"
+	// ErrClassAttestation is a failed attestation: the quote did not verify,
+	// or the app does not run the build the platform says it should.
+	ErrClassAttestation = "attestation"
 	ErrClassInternal  = "internal"
 )
 

@@ -1000,3 +1000,9 @@ func (s *Service) Fleet() (*Fleet, error) {
 	}
 	return out, nil
 }
+
+// AttestationCredentials are the attestation server and token the clock
+// verifies quotes with, for the attested checks of the apps.
+func (s *Service) AttestationCredentials(ctx context.Context) (server, token string, err error) {
+	return s.credentials(ctx)
+}

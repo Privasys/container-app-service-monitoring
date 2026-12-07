@@ -66,7 +66,28 @@ type Engine struct {
 	// Browser is the attested renderer browser journeys run on. Nil, or
 	// unconfigured, means this instance watches over HTTP only.
 	Browser *BrowserClient
+	// Attester runs attested steps. Nil means this instance cannot, and an
+	// attested step is a reading it could not take.
+	Attester Attester
 }
+
+// Attester makes an attested request to a platform app: an RA-TLS
+// connection in challenge mode, the quote verified and the build checked
+// against the one the platform names for the app, then the request in that
+// session. Nothing of the handshake is kept.
+type Attester interface {
+	Attest(ctx context.Context, app, host, path string, timeout time.Duration) (status int, err error)
+}
+
+// AttestError is an Attester's failure, with its class: attestation (the
+// quote or the build is wrong), connect, timeout, or policy when the monitor
+// could not even say what build to expect.
+type AttestError struct {
+	Class  string
+	Detail string
+}
+
+func (e *AttestError) Error() string { return e.Detail }
 
 // Result is one execution of a journey.
 type Result struct {
@@ -225,6 +246,8 @@ func (e *Engine) step(ctx context.Context, s *model.Step, vars map[string]string
 
 	case model.StepHTTP:
 		return e.request(ctx, s, vars, red, used, sr, begin)
+	case model.StepAttested:
+		return e.attested(ctx, s, sr, begin)
 	}
 
 	finish()

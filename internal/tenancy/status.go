@@ -53,6 +53,9 @@ const (
 	ReachableID       = "mon-reachable"
 )
 
+// ZeroConfigInterval is how often the zero-config check runs: once a round.
+const ZeroConfigInterval = 5 * time.Minute
+
 // missingBeforeRemoval is how many complete listings in a row must miss
 // an app before its monitor is removed. One listing could be a database
 // read at an unlucky moment; removing an app's history is not undoable.
@@ -62,6 +65,11 @@ const missingBeforeRemoval = 2
 // GET of /readiness through the gateway with no sealed session, and it
 // reaches the app itself: an answer below 500, even a 404 from an app with
 // no such route, shows the app is up and serving.
+//
+// Since v0.2.0 the check is attested: it is made in an RA-TLS session whose
+// quote is verified and whose certificate must carry the build the platform
+// names for the app, so a wrong build is a failed check (see
+// clock.AttestedChecker). It runs once a round.
 func readinessURL(host string) string { return "https://" + host + "/readiness" }
 
 // EnsureStatus gives an app's monitor its zero-config status: a service
@@ -130,17 +138,18 @@ func (t *Tenant) EnsureStatus(app App) (bool, error) {
 		}
 		return changed, nil
 	}
-	if mon != nil && len(mon.Steps) == 1 && mon.Steps[0].URL == url {
+	if mon != nil && len(mon.Steps) == 1 && mon.Steps[0].URL == url &&
+		mon.Steps[0].Kind == model.StepAttested && mon.Steps[0].App == t.ID {
 		return changed, nil
 	}
 	def := model.Monitor{
 		ID: ReachableID, ComponentID: StatusComponentID, Name: "Reachable",
-		IntervalSeconds: model.DefaultInterval,
+		IntervalSeconds: int(ZeroConfigInterval / time.Second),
 		Steps: []model.Step{{
-			Name: "readiness", Kind: model.StepHTTP, Method: "GET", URL: url,
+			Name: "readiness", Kind: model.StepAttested, Method: "GET", URL: url, App: t.ID,
 		}},
 	}
-	message := "Watch the app at its address"
+	message := "Watch the app at its address, attested"
 	if mon != nil {
 		// The address moved (the app was renamed): keep the team's
 		// interval and thresholds, and whether it is switched on.
@@ -150,6 +159,9 @@ func (t *Tenant) EnsureStatus(app App) (bool, error) {
 		def.FailureThreshold = mon.FailureThreshold
 		def.RecoveryThreshold = mon.RecoveryThreshold
 		message = "The app's address changed"
+		if len(mon.Steps) == 1 && mon.Steps[0].URL == url {
+			message = "Check the app's build in the moment: the readiness check is attested"
+		}
 	}
 	if _, _, err := t.Mon.UpsertMonitor(p, def, message); err != nil {
 		return changed, fmt.Errorf("status check: %w", err)

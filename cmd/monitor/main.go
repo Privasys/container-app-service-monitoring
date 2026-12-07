@@ -208,6 +208,18 @@ func run(log *slog.Logger) error {
 	// platformAPI is set once the configuration is restored, before any
 	// app's monitor opens.
 	var platformAPI *clock.Platform
+	// The zero-config check of every app is attested: the build it must run
+	// comes from the control plane, the quote is verified with the clock's
+	// attestation server.
+	attester := &clock.AttestedChecker{
+		Credentials: clockSvc.AttestationCredentials,
+		Resolve: func(ctx context.Context, appID string) (*clock.Resolution, error) {
+			if platformAPI == nil {
+				return nil, errors.New("no control plane is configured")
+			}
+			return platformAPI.Resolve(ctx, appID)
+		},
+	}
 	hostRef := new(*tenancy.Host)
 	// Each account's rota and its people's account-wide alert channels, on
 	// the sealed volume beside the apps' own.
@@ -229,8 +241,9 @@ func run(log *slog.Logger) error {
 				return mailSender.Send(ctx, cfg.MailFrom, to, subject, body)
 			})
 		},
-		Changed: func() { republish() },
-		IsSelf:  tenancy.ResolvesToLoopback,
+		Changed:  func() { republish() },
+		IsSelf:   tenancy.ResolvesToLoopback,
+		Attester: attester,
 	}, log)
 
 	*hostRef = host
@@ -335,6 +348,7 @@ func run(log *slog.Logger) error {
 
 	if pc := mon.PlatformClockConfig(); pc != nil && pc.ManagementURL != "" && egressID != nil {
 		platformAPI = clock.NewPlatform(pc.ManagementURL, clock.IdentityFrom(egressID), time.Now)
+		attester.AllowDebugImages = pc.AllowDebugImages
 	}
 	if err := host.Start(ctx); err != nil {
 		return err

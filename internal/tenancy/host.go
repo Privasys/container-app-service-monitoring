@@ -101,6 +101,9 @@ type Options struct {
 	// IsSelf reports whether a hostname is this monitor's own, so the
 	// zero-config check is not pointed at itself. Nil: never.
 	IsSelf func(host string) bool
+	// Attester runs the attested zero-config check of each app. Nil: the
+	// check is a reading the monitor cannot take, and says so.
+	Attester journey.Attester
 	// Changed runs after a tenant is created or removed by the host itself
 	// (an app the platform deleted), so the process can republish the
 	// summary it attests to.
@@ -346,6 +349,7 @@ func (h *Host) open(id string, create bool) (*Tenant, error) {
 		opts.Rounds = h.opts.Rounds
 	}
 	mon := core.New(st, h.opts.Material, vault, egress, opts)
+	mon.Engine().Attester = h.opts.Attester
 
 	if _, restored, err := mon.LoadConfig(); err != nil {
 		st.Close()
