@@ -474,7 +474,7 @@ func readService(tx *store.Tx, id string) (*model.Service, error) {
 	if id == "" {
 		return nil, nil
 	}
-	row, err := tx.QueryOne("SELECT * FROM `services` WHERE id = " + store.Lit(id))
+	row, err := tx.QueryOne("SELECT * FROM `services` WHERE " + tx.Mine() + " AND id = " + store.Lit(id))
 	if err != nil || row == nil {
 		return nil, err
 	}
@@ -498,7 +498,7 @@ func readComponent(tx *store.Tx, id string) (*model.Component, error) {
 	if id == "" {
 		return nil, nil
 	}
-	row, err := tx.QueryOne("SELECT * FROM `components` WHERE id = " + store.Lit(id))
+	row, err := tx.QueryOne("SELECT * FROM `components` WHERE " + tx.Mine() + " AND id = " + store.Lit(id))
 	if err != nil || row == nil {
 		return nil, err
 	}
@@ -519,7 +519,7 @@ func readMonitor(tx *store.Tx, id string) (*model.Monitor, error) {
 	if id == "" {
 		return nil, nil
 	}
-	row, err := tx.QueryOne("SELECT * FROM `monitors` WHERE id = " + store.Lit(id))
+	row, err := tx.QueryOne("SELECT * FROM `monitors` WHERE " + tx.Mine() + " AND id = " + store.Lit(id))
 	if err != nil || row == nil {
 		return nil, err
 	}
@@ -553,7 +553,7 @@ func readSchedule(tx *store.Tx, id string) (*model.Schedule, error) {
 	if id == "" {
 		return nil, nil
 	}
-	row, err := tx.QueryOne("SELECT * FROM `schedules` WHERE id = " + store.Lit(id))
+	row, err := tx.QueryOne("SELECT * FROM `schedules` WHERE " + tx.Mine() + " AND id = " + store.Lit(id))
 	if err != nil || row == nil {
 		return nil, err
 	}
@@ -573,7 +573,7 @@ func readObjective(tx *store.Tx, id string) (*model.Objective, error) {
 	if id == "" {
 		return nil, nil
 	}
-	row, err := tx.QueryOne("SELECT * FROM `objectives` WHERE id = " + store.Lit(id))
+	row, err := tx.QueryOne("SELECT * FROM `objectives` WHERE " + tx.Mine() + " AND id = " + store.Lit(id))
 	if err != nil || row == nil {
 		return nil, err
 	}

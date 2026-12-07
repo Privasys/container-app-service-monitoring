@@ -220,7 +220,7 @@ func (m *Monitor) rollUpComponent(tx *store.Tx, componentID string, updated map[
 	if err != nil || component == nil {
 		return nil, nil, err
 	}
-	rows, err := tx.Query("SELECT id FROM `monitors` WHERE component_id = " + store.Lit(componentID) +
+	rows, err := tx.Query("SELECT id FROM `monitors` WHERE " + tx.Mine() + " AND component_id = " + store.Lit(componentID) +
 		" AND enabled = TRUE")
 	if err != nil {
 		return nil, nil, err
@@ -427,7 +427,7 @@ const PlatformWindowPrefix = "mw-platform-"
 // declaredByTeam reports whether a window the team declared covers the
 // component now.
 func declaredByTeam(tx *store.Tx, component *model.Component, now int64) (bool, error) {
-	rows, err := tx.Query("SELECT * FROM `maintenance_windows` WHERE cancelled = FALSE" +
+	rows, err := tx.Query("SELECT * FROM `maintenance_windows` WHERE " + tx.Mine() + " AND cancelled = FALSE" +
 		" AND starts_at <= " + store.Lit(now) + " AND ends_at > " + store.Lit(now))
 	if err != nil {
 		return false, err
@@ -453,7 +453,7 @@ func downKey(componentID string, since int64) string {
 // downAnnounced reports whether the outage that began at since has been
 // notified.
 func downAnnounced(tx *store.Tx, componentID string, since int64) (bool, error) {
-	row, err := tx.QueryOne("SELECT id FROM `alerts` WHERE dedup_key = " +
+	row, err := tx.QueryOne("SELECT id FROM `alerts` WHERE " + tx.Mine() + " AND dedup_key = " +
 		store.Lit(downKey(componentID, since)) + " LIMIT 1")
 	return row != nil, err
 }
@@ -523,7 +523,7 @@ func readState(tx *store.Tx, subject string) (*model.State, error) {
 }
 
 func readLedgerState(tx *store.Tx, subject string) (*model.State, error) {
-	row, err := tx.QueryOne("SELECT * FROM `states` WHERE subject = " + store.Lit(subject))
+	row, err := tx.QueryOne("SELECT * FROM `states` WHERE " + tx.Mine() + " AND subject = " + store.Lit(subject))
 	if err != nil || row == nil {
 		return nil, err
 	}
@@ -580,7 +580,7 @@ func stateOp(st *model.State) model.WriteOp {
 func (m *Monitor) States() (map[string]model.State, error) {
 	out := map[string]model.State{}
 	err := m.st.Do(func(tx *store.Tx) error {
-		rows, err := tx.Query("SELECT * FROM `states`")
+		rows, err := tx.Query("SELECT * FROM `states` WHERE " + tx.Mine())
 		if err != nil {
 			return err
 		}
@@ -606,7 +606,7 @@ func (m *Monitor) openAutoIncident(tx *store.Tx, c *model.Component,
 
 	// An incident already open on this component is not reopened: the
 	// timeline of one interruption is one timeline.
-	row, err := tx.QueryOne("SELECT id FROM `incidents` WHERE service_id = " + store.Lit(c.ServiceID) +
+	row, err := tx.QueryOne("SELECT id FROM `incidents` WHERE " + tx.Mine() + " AND service_id = " + store.Lit(c.ServiceID) +
 		" AND status <> " + store.Lit(model.IncidentResolved) +
 		" AND components LIKE " + store.Lit("%"+c.ID+"%") + " ORDER BY opened_at DESC LIMIT 1")
 	if err != nil {
@@ -668,7 +668,7 @@ func (m *Monitor) openAutoIncident(tx *store.Tx, c *model.Component,
 // left alone: the monitor knows the component answers again, which is
 // not the same as knowing the incident is over.
 func (m *Monitor) resolveAutoIncident(tx *store.Tx, incidentID string, now int64) ([]model.WriteOp, error) {
-	row, err := tx.QueryOne("SELECT * FROM `incidents` WHERE id = " + store.Lit(incidentID))
+	row, err := tx.QueryOne("SELECT * FROM `incidents` WHERE " + tx.Mine() + " AND id = " + store.Lit(incidentID))
 	if err != nil || row == nil {
 		return nil, err
 	}

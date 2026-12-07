@@ -388,7 +388,7 @@ func (m *Monitor) RecordRuntimeEvent(kind, detail string) error {
 func (m *Monitor) LastBoot() (*model.RuntimeEvent, error) {
 	var out *model.RuntimeEvent
 	err := m.st.Do(func(tx *store.Tx) error {
-		row, err := tx.QueryOne("SELECT * FROM `runtime_events` WHERE kind = " +
+		row, err := tx.QueryOne("SELECT * FROM `runtime_events` WHERE " + tx.Mine() + " AND kind = " +
 			store.Lit(model.EventBoot) + " ORDER BY at_time DESC LIMIT 1")
 		if err != nil || row == nil {
 			return err

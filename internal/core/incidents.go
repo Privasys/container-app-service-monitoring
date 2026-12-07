@@ -173,7 +173,7 @@ func (m *Monitor) Incidents(serviceID string, from, to int64, limit int) ([]mode
 		if to > 0 {
 			where += " AND opened_at < " + store.Lit(to)
 		}
-		rows, err := tx.Query("SELECT * FROM `incidents` WHERE " + where +
+		rows, err := tx.Query("SELECT * FROM `incidents` WHERE " + tx.Mine() + " AND " + where +
 			" ORDER BY opened_at DESC LIMIT " + store.Lit(int64(limit)))
 		if err != nil {
 			return err
@@ -212,7 +212,7 @@ func (m *Monitor) Incident(id string) (*model.Incident, error) {
 func (m *Monitor) OpenIncidents(serviceID string) ([]model.Incident, error) {
 	var out []model.Incident
 	err := m.st.Do(func(tx *store.Tx) error {
-		rows, err := tx.Query("SELECT * FROM `incidents` WHERE service_id = " + store.Lit(serviceID) +
+		rows, err := tx.Query("SELECT * FROM `incidents` WHERE " + tx.Mine() + " AND service_id = " + store.Lit(serviceID) +
 			" AND status <> " + store.Lit(model.IncidentResolved) + " ORDER BY opened_at DESC LIMIT 50")
 		if err != nil {
 			return err
@@ -231,7 +231,7 @@ func (m *Monitor) OpenIncidents(serviceID string) ([]model.Incident, error) {
 }
 
 func readIncident(tx *store.Tx, id string) (*model.Incident, error) {
-	row, err := tx.QueryOne("SELECT * FROM `incidents` WHERE id = " + store.Lit(id))
+	row, err := tx.QueryOne("SELECT * FROM `incidents` WHERE " + tx.Mine() + " AND id = " + store.Lit(id))
 	if err != nil || row == nil {
 		return nil, err
 	}
@@ -249,7 +249,7 @@ func incidentFromRow(row store.Row) *model.Incident {
 }
 
 func incidentUpdates(tx *store.Tx, incidentID string) ([]model.IncidentUpdate, error) {
-	rows, err := tx.Query("SELECT * FROM `incident_updates` WHERE incident_id = " +
+	rows, err := tx.Query("SELECT * FROM `incident_updates` WHERE " + tx.Mine() + " AND incident_id = " +
 		store.Lit(incidentID) + " ORDER BY created_at DESC")
 	if err != nil {
 		return nil, err

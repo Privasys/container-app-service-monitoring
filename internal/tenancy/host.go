@@ -5,38 +5,31 @@
 // instance.
 //
 // Every app the platform hosts is a tenant here, and each tenant is a
-// whole monitor of its own: its own ledger, opened under its own
-// commitment key; its own credential vault, sealed under its own key;
-// its own outbound allowlist; its own scheduler and alert sender. Nothing
-// is shared between two apps but the process, the signing key that
-// signs every tenant's evidence, and a limit on how many journeys run at
-// once. That is a deliberate choice over one ledger with an app column:
-// a query that forgot to filter by app cannot leak one team's incidents
-// to another when there is nothing else in its ledger to leak, a report
-// and its proofs are about one app only, and removing an app is removing
-// its directory and its record.
+// monitor of its own: its own rows in the instance's ledger, its own
+// credential vault, sealed under its own key; its own outbound allowlist;
+// its own scheduler and alert sender.
 //
-// The records themselves share one storage database per process (see
-// store.Shared), each confined to a key prefix of its own, because a
-// database per app ran the process out of descriptors at about 93 apps.
-// Each keeps its own ledger, key, history chain and root.
+// Since v0.2.0 there is one ledger for the instance and every app, and one
+// commit a round for everything (see core.Rounds). Each app works through a
+// scoped view of the ledger (store.Store.Scoped): every row it reads or
+// writes carries its app id, and the view refuses any statement that does
+// not name its app, so a query that forgot to filter by app fails instead
+// of reading another team's rows. An app's proofs are paths in the one
+// tree, and show nothing of another app's rows. Removing an app deletes its
+// rows in one commit, and its directory.
 //
-// The platform's own tenant is not in here. It is the instance's
-// original record, which keeps the platform clock and its history, and
-// it is opened by the process as before.
+// The platform's own tenant is not in here: it is the instance's own rows
+// (the empty app), which keep the platform clock, opened by the process.
 package tenancy
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -72,6 +65,7 @@ type Tenant struct {
 	// isSelf reports whether a hostname is this monitor's own.
 	isSelf func(host string) bool
 	st     *store.Store
+	rounds *core.Rounds
 	dir    string
 	cancel context.CancelFunc
 	done   sync.WaitGroup
@@ -81,10 +75,11 @@ type Tenant struct {
 type Options struct {
 	// Dir is where the tenants live, one directory each.
 	Dir string
-	// Records is the process's shared record database. Each app's record
-	// is its own space in it; the process opens it before the host and
-	// closes it after.
-	Records *store.Shared
+	// Ledger is the one ledger every app's rows are in. The process opens it
+	// before the host and closes it after.
+	Ledger *store.Store
+	// Rounds commits every app's trace once a round.
+	Rounds *core.Rounds
 	// Material is the instance's sealed key material.
 	Material *keys.Material
 	// Base is the template every tenant's monitor is built from; Tenant
@@ -172,13 +167,7 @@ func (h *Host) Start(ctx context.Context) error {
 		return err
 	}
 	for _, id := range ids {
-		if _, err := h.open(id, false); errors.Is(err, store.ErrDiverged) {
-			// The app's old database was written by a rollback after its
-			// move. Only an operator can choose which history stands (see
-			// docs/operations.md); until then the app is not watched.
-			h.log.Error("REFUSED an app's record: a rollback wrote to its old database after the move, and the app is NOT being monitored until an operator resolves it",
-				"app", id, "error", err)
-		} else if err != nil {
+		if _, err := h.open(id, false); err != nil {
 			// One app's record that will not open must not keep every
 			// other app unwatched. It is logged and left closed.
 			h.log.Error("could not open an app's record", "app", id, "error", err)
@@ -243,24 +232,17 @@ func (h *Host) Remove(appID string) error {
 	h.mu.Unlock()
 	if t != nil {
 		t.close()
-	}
-	// The old per-app database goes first. Were it still there after the
-	// record below is removed, the next open would find no marker and copy
-	// it back in as the app's history.
-	if err := os.RemoveAll(filepath.Join(h.tenantDir(id), "record")); err != nil {
-		return fmt.Errorf("tenancy: remove the old record of %s: %w", id, err)
-	}
-	// Then the record: it is in the shared database, not the directory.
-	// If its removal fails the directory stays, so the app is still known
-	// here and the removal can be asked again.
-	if h.opts.Records != nil {
-		space, err := store.AppSpace(id)
+		if t.rounds != nil {
+			t.rounds.Unregister(t.ID)
+		}
+		// The app's rows go in one commit. If that fails the directory
+		// stays, so the app is still known here and the removal can be
+		// asked again.
+		n, err := t.Mon.Purge()
 		if err != nil {
-			return err
+			return fmt.Errorf("tenancy: remove the rows of %s: %w", id, err)
 		}
-		if err := h.opts.Records.Remove(space); err != nil {
-			return fmt.Errorf("tenancy: remove the record of %s: %w", id, err)
-		}
+		h.log.Info("removed an app's rows from the ledger", "app", id, "rows", n)
 	}
 	return os.RemoveAll(h.tenantDir(id))
 }
@@ -276,40 +258,28 @@ func (h *Host) Close(by time.Time) {
 	h.tenants = map[string]*Tenant{}
 	h.mu.Unlock()
 	for _, t := range all {
-		// The stop is always recorded: it shows the monitor was stopped, not
-		// killed. The checkpoint is issued again every six hours, and only
-		// what fits in the time left is anchored now.
-		_ = t.Mon.RecordRuntimeEvent(model.EventShutdown, "the monitor is stopping")
-		if by.IsZero() || time.Now().Before(by) {
-			if _, err := t.Mon.IssueCheckpoint(core.ReasonScheduled); err != nil {
-				h.log.Error("could not anchor an app's state on shutdown", "app", t.ID, "error", err)
-			}
-		}
+		// The stop is recorded in the round the monitor flushes as it stops:
+		// every check that had not run yet says it was not run because the
+		// monitor was stopping. The ledger, every app's rows included, is
+		// anchored once, by the instance.
 		t.close()
 	}
 }
 
-// Roots summarises every tenant's current state as one digest: SHA-256
-// over the sorted "app id, root, version" lines, joined by newlines,
-// with any extra lines the caller adds (the instance's own record). It
-// is what the instance publishes as its ledger root, so a handshake pins
-// the state of every app's record at once. Each app's own root and
-// proofs come from that app's checkpoints.
-func (h *Host) Roots(extra ...string) (string, error) {
-	lines := append([]string(nil), extra...)
-	for _, t := range h.List() {
-		lineage, err := t.Mon.Lineage(auth.System(t.ID))
-		if err != nil {
-			return "", fmt.Errorf("app %s: %w", t.ID, err)
-		}
-		if lineage == nil {
-			continue
-		}
-		lines = append(lines, fmt.Sprintf("%s %s %d", t.ID, lineage.Root, lineage.Version))
+// Root is the ledger's live root: every app's rows and the instance's
+// together, in one tree. It is what the instance publishes in its
+// certificate, so a handshake pins the state of every app at once.
+func (h *Host) Root() (string, uint64, error) {
+	if h.opts.Ledger == nil {
+		return "", 0, errors.New("tenancy: no ledger")
 	}
-	sort.Strings(lines)
-	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
-	return hex.EncodeToString(sum[:]), nil
+	var root string
+	var version uint64
+	err := h.opts.Ledger.Do(func(tx *store.Tx) error {
+		root, version = tx.Root()
+		return nil
+	})
+	return root, version, err
 }
 
 func (h *Host) tenantDir(id string) string { return filepath.Join(h.opts.Dir, id) }
@@ -349,27 +319,17 @@ func (h *Host) open(id string, create bool) (*Tenant, error) {
 		return nil, ErrUnknownTenant
 	}
 
-	if h.opts.Records == nil {
-		return nil, errors.New("tenancy: no record database")
+	if h.opts.Ledger == nil {
+		return nil, errors.New("tenancy: no ledger")
 	}
-	space, err := store.AppSpace(id)
-	if err != nil {
-		return nil, err
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("tenancy: %w", err)
 	}
 	tk, err := h.opts.Material.TenantKeys(id, dir)
 	if err != nil {
 		return nil, err
 	}
-	// The record's old directory is given so a record still in a database
-	// of its own is moved into the shared one on its first open.
-	st, err := h.opts.Records.Open(space, filepath.Join(dir, "record"), tk.Commitment)
-	if err != nil {
-		return nil, err
-	}
-	if err := st.Migrate(); err != nil {
-		st.Close()
-		return nil, err
-	}
+	st := h.opts.Ledger.Scoped(id)
 	vault, err := secrets.Open(filepath.Join(dir, "secrets"), tk.Vault)
 	if err != nil {
 		st.Close()
@@ -382,6 +342,9 @@ func (h *Host) open(id string, create bool) (*Tenant, error) {
 	opts := h.opts.Base
 	opts.Tenant = id
 	opts.DataDir = dir
+	if h.opts.Rounds != nil {
+		opts.Rounds = h.opts.Rounds
+	}
 	mon := core.New(st, h.opts.Material, vault, egress, opts)
 
 	if _, restored, err := mon.LoadConfig(); err != nil {
@@ -402,8 +365,11 @@ func (h *Host) open(id string, create bool) (*Tenant, error) {
 		st.Close()
 		return nil, err
 	}
-	t := &Tenant{ID: id, Mon: mon, st: st, dir: dir, isSelf: h.opts.IsSelf, Tickets: desk}
+	t := &Tenant{ID: id, Mon: mon, st: st, dir: dir, isSelf: h.opts.IsSelf, Tickets: desk, rounds: h.opts.Rounds}
 	t.Scheduler = probe.New(mon, h.log.With("app", id))
+	// The ledger is the instance's: it is anchored and reclaimed by the
+	// instance's scheduler, never by an app's.
+	t.Scheduler.Anchors = false
 	t.Scheduler.Workers = h.opts.Workers
 	t.Scheduler.Shared = h.shared
 	t.Sender = webhook.New(mon, h.opts.Material.Signer, h.opts.Material.KeyID, egress, h.log.With("app", id))
@@ -424,6 +390,9 @@ func (h *Host) open(id string, create bool) (*Tenant, error) {
 		h.log.Error("could not record an app's boot", "app", id, "error", err)
 	}
 	h.tenants[id] = t
+	if h.opts.Rounds != nil {
+		h.opts.Rounds.Register(mon)
+	}
 	if h.ctx != nil {
 		t.start(h.ctx)
 	}
@@ -450,7 +419,6 @@ func (t *Tenant) close() {
 		t.cancel()
 		t.done.Wait()
 	}
-	_ = t.st.Close()
 }
 
 // recordBoot writes the boot down with the gap since the last one, the

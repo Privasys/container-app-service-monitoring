@@ -48,10 +48,10 @@ func TestTheVerifierChecksContinuityOffline(t *testing.T) {
 	}
 	now := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC).Unix()
 	mon := core.New(st, material, vault, journey.NewAllowlist(), core.Options{
-		Name: "test", Vantage: "test", Tenant: "tenant",
+		Name: "test", Vantage: "test", Tenant: "",
 		Now: func() time.Time { return time.Unix(now, 0) },
 	})
-	p := auth.System("tenant")
+	p := auth.System("")
 	p.Grant(auth.PermModel, auth.PermCheckpoints, auth.PermRetention)
 
 	var cps []*model.SignedCheckpoint

@@ -44,6 +44,7 @@ import (
 	"github.com/Privasys/container-app-service-monitoring/internal/clock"
 	"github.com/Privasys/container-app-service-monitoring/internal/clock/timesource"
 	"github.com/Privasys/container-app-service-monitoring/internal/config"
+	"github.com/Privasys/container-app-service-monitoring/internal/convert"
 	"github.com/Privasys/container-app-service-monitoring/internal/core"
 	"github.com/Privasys/container-app-service-monitoring/internal/fdcount"
 	"github.com/Privasys/container-app-service-monitoring/internal/fleet"
@@ -98,11 +99,10 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	// Every record, the instance's own and each app's, lives in one
-	// database, each under a prefix of its own. A record still in a
-	// database of its own from an earlier version is moved in when it is
-	// first opened. The database closes once, after every record (defers
-	// run last first), within what is left of the stop's deadline.
+	// One ledger holds the instance and every app it watches, in the one
+	// storage database of the process. The database closes once, after
+	// everything (defers run last first), within what is left of the stop's
+	// deadline.
 	records, err := store.OpenShared(filepath.Join(cfg.DataDir, "records"), log)
 	if err != nil {
 		return err
@@ -117,7 +117,7 @@ func run(log *slog.Logger) error {
 			log.Error("could not close the record database", "error", err)
 		}
 	}()
-	st, err := records.Open(store.InstanceSpace(), filepath.Join(cfg.DataDir, "record"), ck)
+	st, err := records.Open(store.LedgerSpace(), "", ck)
 	if err != nil {
 		return err
 	}
@@ -125,6 +125,17 @@ func run(log *slog.Logger) error {
 	if err := st.Migrate(); err != nil {
 		return err
 	}
+	// The records of earlier versions are converted into the ledger once,
+	// before anything watches anything: v0.1.43's shared records, and
+	// v0.1.40's databases of their own. Each is checked and then removed.
+	if err := convert.Run(convert.Options{
+		DataDir: cfg.DataDir, Records: records, Ledger: st, Material: material,
+		Instance: cfg.Name, ImageDigest: cfg.ImageDigest, Log: log,
+	}); err != nil {
+		return fmt.Errorf("the records of the earlier version could not be converted, and the monitor does not run half converted: %w", err)
+	}
+	rounds := core.NewRounds(st, nil, log)
+	rounds.Lag = cfg.RollupLag
 
 	egress := journey.NewAllowlist()
 	openEgress := !cfg.OnPlatform() && cfg.DevAuth
@@ -140,8 +151,9 @@ func run(log *slog.Logger) error {
 		Name: cfg.Name, Vantage: cfg.Vantage, ImageDigest: cfg.ImageDigest,
 		DataDir:            cfg.DataDir,
 		CheckpointInterval: cfg.CheckpointInterval, CommitmentSource: source,
-		ReadingWindow: cfg.ReadingWindow, CommitLag: cfg.RollupLag,
+		CommitLag: cfg.RollupLag, Rounds: rounds,
 	})
+	rounds.Register(mon)
 
 	manager := platform.NewManager(cfg.ManagerURL, cfg.ContainerName, cfg.ContainerToken)
 	roles, err := auth.NewDefaultModel()
@@ -159,7 +171,6 @@ func run(log *slog.Logger) error {
 	}
 
 	scheduler := probe.New(mon, log)
-	scheduler.RollupLag = cfg.RollupLag
 	scheduler.CheckpointInterval = cfg.CheckpointInterval
 
 	sender := webhook.New(mon, material.Signer, material.KeyID, egress, log)
@@ -204,15 +215,14 @@ func run(log *slog.Logger) error {
 	// Each account's desk defaults, in the same account directories.
 	supportAccounts := tickets.NewAccounts(filepath.Join(cfg.DataDir, "accounts"))
 	host := tenancy.New(tenancy.Options{
-		Dir: filepath.Join(cfg.DataDir, "tenants"), Records: records, Material: material,
+		Dir: filepath.Join(cfg.DataDir, "tenants"), Ledger: st, Rounds: rounds, Material: material,
 		Base: core.Options{
 			Name: cfg.Name, Vantage: cfg.Vantage, ImageDigest: cfg.ImageDigest,
-			CheckpointInterval: cfg.CheckpointInterval, CommitmentSource: keys.SourceDerived,
-			ReadingWindow: cfg.ReadingWindow, CommitLag: cfg.RollupLag,
+			CheckpointInterval: cfg.CheckpointInterval, CommitmentSource: source,
+			CommitLag: cfg.RollupLag,
 		},
 		PackDir: cfg.PackDir, OpenEgress: openEgress,
 		Configure: func(t *tenancy.Tenant) {
-			t.Scheduler.RollupLag = cfg.RollupLag
 			t.Scheduler.CheckpointInterval = cfg.CheckpointInterval
 			wireSupport(t, log, hostRef, supportAccounts)
 			wireOnCall(t, log, hostRef, onCallAccounts, platformAPI, mon, cfg.AppID, func(ctx context.Context, to, subject, body string) error {
@@ -321,6 +331,7 @@ func run(log *slog.Logger) error {
 
 	go scheduler.Run(ctx)
 	go sender.Run(ctx)
+	go rounds.Run(ctx)
 
 	if pc := mon.PlatformClockConfig(); pc != nil && pc.ManagementURL != "" && egressID != nil {
 		platformAPI = clock.NewPlatform(pc.ManagementURL, clock.IdentityFrom(egressID), time.Now)
@@ -377,15 +388,19 @@ func run(log *slog.Logger) error {
 		// cancelled and waited for, and nothing it writes after this.
 		clockSvc.Shutdown()
 		_ = mon.RecordRuntimeEvent(model.EventShutdown, "the monitor is stopping")
+		_ = srv.Shutdown(shutdown)
+		// The apps' monitors after the server: a request still in
+		// flight may be writing to one of them.
+		host.Close(stopBy)
+		// The round in progress is committed as it stands: every check
+		// that has not run in it yet says it was not run because the
+		// monitor was stopping. Then the ledger is anchored, once.
+		if _, err := rounds.Flush(); err != nil {
+			log.Error("could not commit the round in progress on shutdown", "error", err)
+		}
 		if _, err := mon.IssueCheckpoint(core.ReasonScheduled); err != nil {
 			log.Error("could not anchor the state on shutdown", "error", err)
 		}
-		_ = srv.Shutdown(shutdown)
-		// The apps' monitors after the server: a request still in
-		// flight may be writing to one of them. The platform kills the
-		// process 10 seconds after asking it to stop, so what is left of
-		// that time decides how many of them are anchored first.
-		host.Close(stopBy)
 	}()
 
 	log.Info("listening", "port", cfg.Port)
@@ -403,10 +418,8 @@ func run(log *slog.Logger) error {
 // client that verifies the certificate to learn which key signed the
 // evidence has to find the extension there every time.
 //
-// The ledger root is the instance's own record's root. On an instance
-// that also hosts apps' monitors it is instead one digest over every
-// record's state, the instance's own included (see tenancy.Host.Roots),
-// so a handshake still pins all of them at once.
+// The ledger root is the root of the one ledger that holds the instance
+// and every app, so a handshake pins all of them at once.
 func publishExtensions(ctx context.Context, log *slog.Logger, manager *platform.Manager,
 	mon *core.Monitor, material *keys.Material, host *tenancy.Host) {
 	if manager == nil {
@@ -419,15 +432,9 @@ func publishExtensions(ctx context.Context, log *slog.Logger, manager *platform.
 	if err != nil || lineage == nil {
 		return
 	}
-	root := lineage.Root
-	if host != nil && len(host.List()) > 0 {
-		own := fmt.Sprintf("%s %s %d", mon.Config().Tenant, lineage.Root, lineage.Version)
-		if root, err = host.Roots(own); err != nil {
-			log.Error("could not summarise the apps' records", "error", err)
-			return
-		}
-	}
-	if err := manager.PublishRoot(ctx, root); err != nil {
+	// One ledger holds the instance and every app, so its root pins all of
+	// them at once.
+	if err := manager.PublishRoot(ctx, lineage.Root); err != nil {
 		log.Error("could not publish the ledger root", "error", err)
 	}
 }

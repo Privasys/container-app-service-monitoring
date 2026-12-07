@@ -5,6 +5,7 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -76,9 +77,48 @@ func AppSpace(appID string) (Space, error) {
 	return newSpace('t', raw, "app "+appID), nil
 }
 
-// InstanceSpace returns the space of the instance's own record, the one
-// that keeps the platform clock and its history.
+// InstanceSpace returns the space of the instance's own record up to
+// v0.1.43, the one that kept the platform clock and its history. Since
+// v0.2.0 it is only read, to convert it (see LedgerSpace).
 func InstanceSpace() Space { return newSpace('i', make([]byte, 16), "the instance") }
+
+// LedgerSpace returns the space of the one ledger that, since v0.2.0, holds
+// the instance and every app it watches.
+func LedgerSpace() Space { return newSpace('l', make([]byte, 16), "the ledger") }
+
+// Backend returns a read view of a space, for converting the record in it.
+// Nothing may write through it while the record is open.
+func (sh *Shared) Backend(sp Space) ledger.Backend { return sh.backend(sp) }
+
+// Compact asks the storage engine to compact a space's key range, so the
+// disk a removed record used is given back now rather than at the engine's
+// next compaction of that range.
+func (sh *Shared) Compact(sp Space) error {
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if sh.closed {
+		return ErrClosed
+	}
+	return sh.db.Compact(context.Background(), sp.prefix, sp.upper(), true)
+}
+
+// Moved reports whether a space holds a record moved in from a database of
+// its own, and the old directory it came from.
+func (sh *Shared) Moved(sp Space) (bool, string, error) {
+	raw, closer, err := sh.db.Get(sp.marker())
+	if errors.Is(err, pebble.ErrNotFound) {
+		return false, "", nil
+	}
+	if err != nil {
+		return false, "", err
+	}
+	defer closer.Close()
+	var m moved
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return true, "", err
+	}
+	return true, m.From, nil
+}
 
 func newSpace(kind byte, id []byte, name string) Space {
 	p := make([]byte, 0, spacePrefixLen)

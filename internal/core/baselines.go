@@ -8,7 +8,6 @@ import (
 
 	"github.com/Privasys/container-app-service-monitoring/internal/auth"
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
-	"github.com/Privasys/container-app-service-monitoring/internal/store"
 )
 
 // Visual baselines.
@@ -78,23 +77,17 @@ func (m *Monitor) ApproveBaseline(p *auth.Principal, monitorID, step, message st
 // lastCapture finds the most recent screenshot a monitor took of a
 // step.
 func (m *Monitor) lastCapture(monitorID, step string) (*model.Capture, error) {
-	var out *model.Capture
-	err := m.st.Do(func(tx *store.Tx) error {
-		samples, err := m.recentReadings(tx, monitorID, 0, 0, 20)
-		if err != nil {
-			return err
-		}
-		for _, sample := range samples {
-			for i := range sample.Captures {
-				if sample.Captures[i].Step == step {
-					out = &sample.Captures[i]
-					return nil
-				}
+	// The readings are not kept since v0.2.0; the last ones are in memory,
+	// with their captures.
+	for _, sample := range m.recentSamples(monitorID) {
+		for i := range sample.Captures {
+			if sample.Captures[i].Step == step {
+				c := sample.Captures[i]
+				return &c, nil
 			}
 		}
-		return nil
-	})
-	return out, err
+	}
+	return nil, nil
 }
 
 // Captures lists the screenshots a monitor has taken, newest first, so
@@ -107,22 +100,18 @@ func (m *Monitor) Captures(p *auth.Principal, monitorID string, limit int) ([]Ca
 		limit = 50
 	}
 	var out []CaptureRecord
-	err := m.st.Do(func(tx *store.Tx) error {
-		samples, err := m.recentReadings(tx, monitorID, 0, 0, limit)
-		if err != nil {
-			return err
+	for _, sample := range m.recentSamples(monitorID) {
+		for _, c := range sample.Captures {
+			out = append(out, CaptureRecord{
+				Sample: sample.ID, MonitorID: sample.MonitorID,
+				TakenAt: sample.StartedAt, Verdict: sample.Verdict, Capture: c,
+			})
 		}
-		for _, sample := range samples {
-			for _, c := range sample.Captures {
-				out = append(out, CaptureRecord{
-					Sample: sample.ID, MonitorID: sample.MonitorID,
-					TakenAt: sample.StartedAt, Verdict: sample.Verdict, Capture: c,
-				})
-			}
+		if len(out) >= limit {
+			break
 		}
-		return nil
-	})
-	return out, err
+	}
+	return out, nil
 }
 
 // CaptureRecord is a screenshot with the reading it belongs to.

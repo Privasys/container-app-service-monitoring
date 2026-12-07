@@ -137,7 +137,7 @@ func (m *Monitor) CancelMaintenance(p *auth.Principal, id, message string) (*mod
 func (m *Monitor) ActiveMaintenance(at int64) ([]model.MaintenanceWindow, error) {
 	var out []model.MaintenanceWindow
 	err := m.st.Do(func(tx *store.Tx) error {
-		rows, err := tx.Query("SELECT * FROM `maintenance_windows` WHERE cancelled = FALSE" +
+		rows, err := tx.Query("SELECT * FROM `maintenance_windows` WHERE " + tx.Mine() + " AND cancelled = FALSE" +
 			" AND starts_at <= " + store.Lit(at) + " AND ends_at > " + store.Lit(at))
 		if err != nil {
 			return err
@@ -155,7 +155,7 @@ func (m *Monitor) ActiveMaintenance(at int64) ([]model.MaintenanceWindow, error)
 func (m *Monitor) MaintenanceBetween(serviceID string, from, to int64) ([]model.MaintenanceWindow, error) {
 	var out []model.MaintenanceWindow
 	err := m.st.Do(func(tx *store.Tx) error {
-		rows, err := tx.Query("SELECT * FROM `maintenance_windows` WHERE service_id = " + store.Lit(serviceID) +
+		rows, err := tx.Query("SELECT * FROM `maintenance_windows` WHERE " + tx.Mine() + " AND service_id = " + store.Lit(serviceID) +
 			" AND cancelled = FALSE AND starts_at < " + store.Lit(to) +
 			" AND ends_at > " + store.Lit(from) + " ORDER BY starts_at")
 		if err != nil {
@@ -173,7 +173,7 @@ func (m *Monitor) MaintenanceBetween(serviceID string, from, to int64) ([]model.
 func (m *Monitor) UpcomingMaintenance(serviceID string, at int64) ([]model.MaintenanceWindow, error) {
 	var out []model.MaintenanceWindow
 	err := m.st.Do(func(tx *store.Tx) error {
-		rows, err := tx.Query("SELECT * FROM `maintenance_windows` WHERE service_id = " + store.Lit(serviceID) +
+		rows, err := tx.Query("SELECT * FROM `maintenance_windows` WHERE " + tx.Mine() + " AND service_id = " + store.Lit(serviceID) +
 			" AND cancelled = FALSE AND published = TRUE AND ends_at > " + store.Lit(at) +
 			" ORDER BY starts_at LIMIT 50")
 		if err != nil {
@@ -188,7 +188,7 @@ func (m *Monitor) UpcomingMaintenance(serviceID string, at int64) ([]model.Maint
 }
 
 func readMaintenance(tx *store.Tx, id string) (*model.MaintenanceWindow, error) {
-	row, err := tx.QueryOne("SELECT * FROM `maintenance_windows` WHERE id = " + store.Lit(id))
+	row, err := tx.QueryOne("SELECT * FROM `maintenance_windows` WHERE " + tx.Mine() + " AND id = " + store.Lit(id))
 	if err != nil || row == nil {
 		return nil, err
 	}

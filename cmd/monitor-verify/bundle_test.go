@@ -21,9 +21,9 @@ import (
 )
 
 // The smoke test's evidence step, offline: a report issued just after an
-// outage, in an hour still open; the first minute it cites, proven and
-// checked by monitor-verify bundle; and edits to what that proof proves,
-// each refused.
+// outage, in an hour still open; the first interval it cites, proven by its
+// row of the trace and checked by monitor-verify bundle; and edits to what
+// that proof proves, each refused.
 func TestTheVerifierProvesAMinuteAReportCites(t *testing.T) {
 	dir := t.TempDir()
 	material, err := keys.Load(filepath.Join(dir, "keys"))
@@ -49,10 +49,12 @@ func TestTheVerifierProvesAMinuteAReportCites(t *testing.T) {
 	now := time.Date(2026, 3, 1, 10, 5, 0, 0, time.UTC).Unix()
 	egress := journey.NewAllowlist()
 	egress.Open()
+	clock := func() time.Time { return time.Unix(now, 0) }
+	rounds := core.NewRounds(st, clock, nil)
 	mon := core.New(st, material, vault, egress, core.Options{
-		Name: "test", Vantage: "test", Tenant: "tenant",
-		Now: func() time.Time { return time.Unix(now, 0) },
+		Name: "test", Vantage: "test", Tenant: "tenant", Now: clock, Rounds: rounds,
 	})
+	rounds.Register(mon)
 	p := auth.System("tenant")
 	p.Grant(auth.PermModel)
 	svc, _, err := mon.UpsertService(p, model.Service{Name: "Example", Timezone: "UTC"}, "Create the service")
@@ -83,6 +85,11 @@ func TestTheVerifierProvesAMinuteAReportCites(t *testing.T) {
 			t.Fatal(err)
 		}
 		now += 60
+	}
+	// The rounds are committed, the one in progress too, as the process
+	// does once each is over.
+	if _, err := rounds.CommitThrough(now + 299); err != nil {
+		t.Fatal(err)
 	}
 	report, err := mon.GenerateReport(p, core.ReportRequest{
 		ServiceID: svc.ID, From: start, To: now, IncludeProofs: true,
@@ -132,10 +139,8 @@ func TestTheVerifierProvesAMinuteAReportCites(t *testing.T) {
 
 	var first model.Bucket
 	for _, b := range report.Evidence.Buckets {
-		if b.Width == 60 {
-			first = b
-			break
-		}
+		first = b
+		break
 	}
 	bundle, err := mon.BucketEvidence(p, first.MonitorID, first.Width, first.Start)
 	if err != nil {

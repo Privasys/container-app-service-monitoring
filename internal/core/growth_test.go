@@ -7,12 +7,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Privasys/container-app-service-monitoring/internal/auth"
 	"github.com/Privasys/container-app-service-monitoring/internal/core"
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
 )
 
-// recordMany writes a reading a minute and folds them, an hour at a time.
+// recordMany writes a reading a minute, and commits the rounds as it goes.
 func (h *harness) recordMany(minutes int) {
 	h.t.Helper()
 	for minutes > 0 {
@@ -34,68 +33,28 @@ func (h *harness) recordMany(minutes int) {
 	}
 }
 
-// foldTime is the quickest of three commits of one new hour each.
-func (h *harness) foldTime() time.Duration {
-	best := time.Hour
-	for range 3 {
-		h.record(60, model.VerdictUp)
-		start := time.Now()
-		tr, err := h.mon.Fold(h.now)
-		best = min(best, time.Since(start))
-		if err != nil || tr == nil {
-			h.t.Fatalf("the new hour was not committed: %v", err)
-		}
-	}
-	return best
-}
-
-// A fold holds the store, and every page waits for it. What it costs must
-// depend on what is new, not on how long the app has been watched: in
-// production it once read the whole history every minute, and the status
-// pages froze for twenty seconds of each.
-func TestCommittingANewHourDoesNotReadTheWholeHistory(t *testing.T) {
+// A round's commit holds the store, and every page waits for it. What it
+// costs must depend on what is new, not on how long the app has been
+// watched.
+func TestARoundDoesNotReadTheWholeHistory(t *testing.T) {
 	h := newHarness(t)
+	cost := func() time.Duration {
+		best := time.Hour
+		for range 3 {
+			h.record(5, model.VerdictUp)
+			start := time.Now()
+			h.fold()
+			best = min(best, time.Since(start))
+		}
+		return best
+	}
 	h.recordMany(600)
-	short := h.foldTime()
+	short := cost()
 	h.recordMany(6_000)
-	long := h.foldTime()
-	t.Logf("one hour committed in %v after 600 readings, %v after 6,600", short, long)
+	long := cost()
+	t.Logf("a round took %v after 600 readings, %v after 6,600", short, long)
 	if long > 5*short+50*time.Millisecond {
-		t.Fatalf("committing one hour took %v after 6,600 readings and %v after 600", long, short)
-	}
-}
-
-// A backlog of readings recorded as ledger rows, past their retention, is
-// more than one transaction can hold, and is removed all the same.
-func TestPruneRemovesMoreLedgerReadingsThanOneTransactionHolds(t *testing.T) {
-	h := newHarness(t)
-	h.owner.Grant(auth.PermRetention)
-	for range 1_600 / 50 {
-		batch := make([]model.Sample, 50)
-		for i := range batch {
-			batch[i] = model.Sample{
-				MonitorID: h.monitor.ID, MonitorVersion: h.monitor.Version,
-				ComponentID: h.api.ID, ServiceID: h.service.ID, Vantage: "test",
-				StartedAt: h.now, DurationMs: 40, Verdict: model.VerdictUp,
-			}
-			h.now += 60
-		}
-		if err := h.mon.RecordLegacySamples(batch); err != nil {
-			t.Fatal(err)
-		}
-		if err := h.mon.FoldLegacy(h.now); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := h.mon.FoldLegacy(h.now); err != nil {
-		t.Fatal(err)
-	}
-	out, err := h.mon.PruneSamples(h.owner, h.now-100*60)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if out.Rows != 1_500 {
-		t.Fatalf("pruned %d readings, want 1500", out.Rows)
+		t.Fatalf("a round took %v after 6,600 readings and %v after 600", long, short)
 	}
 }
 

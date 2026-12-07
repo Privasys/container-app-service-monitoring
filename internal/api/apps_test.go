@@ -63,11 +63,14 @@ func buildAppServer(t *testing.T) (*httptest.Server, *tenancy.Host, *int, *Serve
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := store.Open(filepath.Join(dir, "record"), ck)
+	records, err := store.OpenShared(filepath.Join(dir, "records"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { st.Close() })
+	st, err := records.Open(store.LedgerSpace(), "", ck)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := st.Migrate(); err != nil {
 		t.Fatal(err)
 	}
@@ -85,12 +88,8 @@ func buildAppServer(t *testing.T) (*httptest.Server, *tenancy.Host, *int, *Serve
 	if err != nil {
 		t.Fatal(err)
 	}
-	records, err := store.OpenShared(filepath.Join(dir, "records"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
 	host := tenancy.New(tenancy.Options{
-		Dir: filepath.Join(dir, "tenants"), Records: records, Material: material,
+		Dir: filepath.Join(dir, "tenants"), Ledger: st, Rounds: core.NewRounds(st, nil, nil), Material: material,
 		Base: core.Options{Name: "test", Vantage: "test"},
 	}, log)
 	ctx, cancel := context.WithCancel(context.Background())

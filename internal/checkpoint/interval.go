@@ -12,12 +12,21 @@ import (
 	"fmt"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/canon"
+	"github.com/Privasys/container-app-service-monitoring/internal/hours"
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
 )
 
-// A folded interval, proven by the row that holds it.
+// An interval, proven by the row that holds it.
 //
-// Since v0.1.41 a minute is not a ledger row of its own. A minute a report
+// Since v0.2.0 an interval is a stretch of five-minute rounds in the same
+// state, proven by the check's row of `app_hours` for the period that holds
+// it: the bundle names the interval in its Bucket field, and this check
+// decodes the row's bitmaps and requires every round of the interval to be
+// done and up, or done and down, as the interval says. A report's own row
+// also holds the intervals its arithmetic used.
+//
+// Evidence from earlier versions is still checked as it was. From v0.1.41
+// to v0.1.43 a minute was not a ledger row of its own. A minute a report
 // relies on is still committed, in one of two rows: its window's commitment
 // (`reading_windows`), which keeps every minute of the window once the
 // window is committed, or the report's own row, which commits to the exact evidence
@@ -50,6 +59,8 @@ func VerifyBundleBucket(b *model.EvidenceBundle) error {
 	}
 	var held []model.Bucket
 	switch b.Table {
+	case "app_hours":
+		return verifyTraceInterval(b, want)
 	case "buckets":
 		held = []model.Bucket{bucketFromRow(b.Row)}
 	case "reading_windows":
@@ -83,6 +94,12 @@ func VerifyBundleBucket(b *model.EvidenceBundle) error {
 		return fmt.Errorf("interval: a %s row does not hold folded intervals", b.Table)
 	}
 	for _, h := range held {
+		if b.Table == "reports" && isStretch(h) && isStretch(*want) && h.MonitorID == want.MonitorID &&
+			h.Verdict == want.Verdict && h.Start <= want.Start && want.Start+want.Width <= h.Start+h.Width {
+			// Since v0.2.0 a report holds stretches of rounds; an interval
+			// inside one is held by it.
+			return nil
+		}
 		if h.MonitorID != want.MonitorID || h.Width != want.Width || h.Start != want.Start {
 			continue
 		}
@@ -132,4 +149,44 @@ func BucketOf(b *model.EvidenceBundle) *model.Bucket {
 		return &out
 	}
 	return nil
+}
+
+// verifyTraceInterval checks an interval against the app_hours row that
+// proves it: the row is the check's, and every round of the interval is done
+// and in the state the interval says, by the row's own bits.
+func verifyTraceInterval(b *model.EvidenceBundle, want *model.Bucket) error {
+	row, err := hours.FromColumns(b.Row)
+	if err != nil {
+		return fmt.Errorf("interval: the row: %w", err)
+	}
+	if err := row.Validate(); err != nil && len(row.Entries) == 0 {
+		return fmt.Errorf("interval: the row is not a well-formed trace: %w", err)
+	}
+	if row.Check != want.MonitorID {
+		return errors.New("interval: the row is another check's trace")
+	}
+	if want.Width <= 0 || want.Width%hours.Round != 0 || want.Start%hours.Round != 0 {
+		return errors.New("interval: an interval of the trace is whole rounds")
+	}
+	ok := want.Verdict != model.VerdictDown
+	rounds := int(want.Width / hours.Round)
+	if (ok && (want.Up != rounds || want.Down != 0)) || (!ok && (want.Down != rounds || want.Up != 0)) {
+		return errors.New("interval: the interval's counts are not its rounds")
+	}
+	if !row.Covers(hours.Interval{Start: want.Start, End: want.Start + want.Width, OK: ok}) {
+		return fmt.Errorf("interval: the row's bits do not say the rounds from %d to %d were %s",
+			want.Start, want.Start+want.Width, want.Verdict)
+	}
+	return nil
+}
+
+// isStretch reports whether a bucket is a stretch of rounds, as reports hold
+// them since v0.2.0: whole rounds, each counted once as up or down.
+func isStretch(b model.Bucket) bool {
+	if b.Width <= 0 || b.Width%hours.Round != 0 || b.Start%hours.Round != 0 {
+		return false
+	}
+	rounds := int(b.Width / hours.Round)
+	return (b.Verdict == model.VerdictDown && b.Down == rounds && b.Up == 0) ||
+		(b.Verdict == model.VerdictUp && b.Up == rounds && b.Down == 0)
 }

@@ -9,13 +9,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"time"
 
 	ledger "github.com/Privasys/immutable-ledger/ledger"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/auth"
 	"github.com/Privasys/container-app-service-monitoring/internal/checkpoint"
-	"github.com/Privasys/container-app-service-monitoring/internal/merkle"
+	"github.com/Privasys/container-app-service-monitoring/internal/hours"
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
 	"github.com/Privasys/container-app-service-monitoring/internal/store"
 )
@@ -136,33 +135,28 @@ func (m *Monitor) anchorCurrentState(tx *store.Tx) (*model.SignedCheckpoint, err
 	return latestCheckpoint(tx)
 }
 
-// checkpointSummary describes the state a checkpoint covers. It holds the
-// store while every page waits, so it counts only what stays small. The
-// transactions are never deleted, so the last one's number counts them. The
-// readings are not counted: that cost grows with the history, and took minutes
-// on a record of three months.
+// checkpointSummary describes the state a checkpoint covers. The ledger
+// holds every app, and a checkpoint is the instance's, so the summary says
+// nothing about any app: the last transaction's number across the ledger,
+// the last round committed, the vantage and where the commitment key came
+// from. It holds the store while every page waits, so it reads two rows.
 func (m *Monitor) checkpointSummary(tx *store.Tx) (map[string]any, uint64, error) {
-	counts := map[string]int64{}
-	for name, stmt := range map[string]string{
-		"monitors":  "SELECT COUNT(*) FROM `monitors` WHERE enabled = TRUE",
-		"incidents": "SELECT COUNT(*) FROM `incidents`",
-		"reports":   "SELECT COUNT(*) FROM `reports`",
-	} {
-		n, err := tx.Count(stmt)
-		if err != nil {
-			return nil, 0, err
-		}
-		counts[name] = n
-	}
+	all := tx.Unscoped()
 	var seq uint64
-	if row, err := tx.QueryOne("SELECT seq FROM `transactions` ORDER BY seq DESC LIMIT 1"); err == nil && row != nil {
+	if row, err := all.QueryOne("SELECT seq FROM `transactions` ORDER BY seq DESC LIMIT 1"); err != nil {
+		return nil, 0, err
+	} else if row != nil {
 		seq = row.Uint("seq")
+	}
+	var round int64
+	if row, err := all.QueryOne("SELECT period_start, width_seconds FROM `rounds` WHERE app = '' ORDER BY period_start DESC LIMIT 1"); err != nil {
+		return nil, 0, err
+	} else if row != nil {
+		round = row.Int("period_start") + row.Int("width_seconds") - hours.Round
 	}
 	return map[string]any{
 		"transactions":        int64(seq),
-		"monitors":            counts["monitors"],
-		"incidents":           counts["incidents"],
-		"reports":             counts["reports"],
+		"last_round":          round,
 		"vantage":             m.opts.Vantage,
 		"commitment_key_from": m.opts.CommitmentSource,
 	}, seq, nil
@@ -275,7 +269,9 @@ func (m *Monitor) evidenceOf(tx *store.Tx, table string, pk []any, statement str
 	if err != nil {
 		return nil, err
 	}
-	verified, err := tx.SQL().VerifiedGet(table, pk...)
+	// Every table's key starts with the app: the row proven is this app's.
+	key := append([]any{tx.App()}, pk...)
+	verified, err := tx.SQL().VerifiedGet(table, key...)
 	if err != nil {
 		return nil, err
 	}
@@ -285,7 +281,7 @@ func (m *Monitor) evidenceOf(tx *store.Tx, table string, pk []any, statement str
 	}
 	root, version := tx.Root()
 	bundle := &model.EvidenceBundle{
-		Instance: m.opts.Name, Statement: statement, Table: table, PrimaryKey: pk,
+		Instance: m.opts.Name, Statement: statement, Table: table, PrimaryKey: key,
 		Present:   verified.Row != nil,
 		LedgerKey: hex.EncodeToString(verified.Key),
 		Path:      hex.EncodeToString(path[:]),
@@ -320,149 +316,10 @@ func columnsOf(table string, n int) []string {
 	return out
 }
 
-// BucketEvidence proves one folded interval: the minute a dispute is
-// about.
-//
-// Up to v0.1.40 every minute and hour is a ledger row, proven as before.
-// Since then an hour is still a row, and a minute is proven by the row that
-// holds it, which the bundle names in its Bucket field:
-//
-//   - the commitment of its window (`reading_windows`), which keeps every
-//     minute of the window, once the window is committed;
-//   - before that, the newest report that cites the minute, whose row
-//     commits to the exact evidence its arithmetic used.
-//
-// A minute held by neither is not committed anywhere yet, and the answer is
-// a NotCommittedError that says when it will be, never an absence proof: an
-// absence proof for an interval a report relied on would read as a proof
-// that the report rests on nothing.
-func (m *Monitor) BucketEvidence(p *auth.Principal, monitorID string, width, start int64) (*model.EvidenceBundle, error) {
-	if !p.Can(auth.PermProofs) {
-		return nil, fmt.Errorf("%s may not fetch proofs", p.Acting)
-	}
-	var out *model.EvidenceBundle
-	err := m.st.Do(func(tx *store.Tx) error {
-		var err error
-		out, err = m.bucketEvidence(tx, monitorID, width, start, "")
-		return err
-	})
-	return out, err
-}
-
-// NotCommittedError is the answer for a figure that is not committed yet.
-// At is when the scheduler is due to commit it.
-type NotCommittedError struct {
-	What string
-	At   int64
-}
-
-func (e *NotCommittedError) Error() string {
-	return fmt.Sprintf("%s is not committed yet; it is committed with its window, by %s",
-		e.What, time.Unix(e.At, 0).UTC().Format(time.RFC3339))
-}
-
-// commitsBy is when a figure taken at t is committed: once its window has
-// closed, the lag has passed and the scheduler's next fold has run.
-func (m *Monitor) commitsBy(t int64) int64 {
-	width := m.windowWidth()
-	return windowEnd((t/width)*width, width) + int64(m.opts.CommitLag/time.Second) + 15
-}
-
-// CommittedUntil is the end of the last committed window: every reading and
-// minute before it is provable through its window.
-func (m *Monitor) CommittedUntil() (int64, error) {
-	var out int64
-	err := m.st.Do(func(tx *store.Tx) error {
-		var err error
-		out, err = m.watermark(tx, "fold.window")
-		return err
-	})
-	return out, err
-}
-
-// CommitsBy is when a figure taken at t is due to be committed.
-func (m *Monitor) CommitsBy(t int64) int64 { return m.commitsBy(t) }
-
-// windowRow finds the committed window of a check that holds a time.
-func (m *Monitor) windowRow(tx *store.Tx, monitorID string, t int64) (store.Row, error) {
-	width := m.windowWidth()
-	row, err := tx.QueryOne("SELECT * FROM `reading_windows` WHERE monitor_id = " + store.Lit(monitorID) +
-		" AND window_start = " + store.Lit((t/width)*width))
-	if err != nil || row != nil {
-		return row, err
-	}
-	// The width may have changed since; find the window that began last
-	// before t.
-	row, err = tx.QueryOne("SELECT * FROM `reading_windows` WHERE monitor_id = " + store.Lit(monitorID) +
-		" AND window_start <= " + store.Lit(t) + " AND window_start > " + store.Lit(t-WidthHour) +
-		" ORDER BY window_start DESC LIMIT 1")
-	if err != nil || row == nil {
-		return nil, err
-	}
-	if t >= row.Int("window_start")+row.Int("width_seconds") {
-		return nil, nil
-	}
-	return row, nil
-}
-
-// bucketEvidence finds the committed row that holds an interval. A report
-// being issued names itself, so its own minutes are proven by its own row.
-func (m *Monitor) bucketEvidence(tx *store.Tx, monitorID string, width, start int64, reportID string) (*model.EvidenceBundle, error) {
-	n, err := tx.Count("SELECT COUNT(*) FROM `buckets` WHERE monitor_id = " + store.Lit(monitorID) +
-		" AND width_seconds = " + store.Lit(width) + " AND bucket_start = " + store.Lit(start))
-	if err != nil {
-		return nil, err
-	}
-	if n > 0 {
-		return m.evidence(tx, "buckets", []any{monitorID, width, start},
-			fmt.Sprintf("the readings folded for %s over the %ds interval beginning %d", monitorID, width, start))
-	}
-	if width != WidthMinute {
-		return nil, &NotCommittedError{
-			What: fmt.Sprintf("the %ds interval of %s beginning %d", width, monitorID, start),
-			At:   m.commitsBy(start + width - 1),
-		}
-	}
-
-	row, err := m.windowRow(tx, monitorID, start)
-	if err != nil {
-		return nil, err
-	}
-	if row != nil {
-		ws := row.Int("window_start")
-		for _, b := range decodeMinutes(row.Bytes("minutes"), monitorID, row.Str("component_id"), row.Str("service_id")) {
-			if b.Start == start {
-				return m.evidenceOf(tx, "reading_windows", []any{monitorID, ws},
-					fmt.Sprintf("the readings of %s over the %ds window beginning %d, which keep the minute beginning %d",
-						monitorID, row.Int("width_seconds"), ws, start), &b)
-			}
-		}
-	}
-
-	id, cited, err := citingReport(tx, monitorID, start, reportID)
-	if err != nil {
-		return nil, err
-	}
-	if cited != nil {
-		return m.evidenceOf(tx, "reports", []any{id},
-			fmt.Sprintf("the report %s, whose evidence cites the minute of %s beginning %d", id, monitorID, start), cited)
-	}
-	committed, err := m.watermark(tx, "fold.window")
-	if err != nil {
-		return nil, err
-	}
-	if row != nil || start+WidthMinute <= committed {
-		return nil, fmt.Errorf("%s took no readings in the minute beginning %d, and its window is committed", monitorID, start)
-	}
-	return nil, &NotCommittedError{
-		What: fmt.Sprintf("the minute of %s beginning %d", monitorID, start),
-		At:   m.commitsBy(start),
-	}
-}
-
-// citingReport finds the newest report whose evidence holds a minute, or the
-// named report.
-func citingReport(tx *store.Tx, monitorID string, start int64, reportID string) (string, *model.Bucket, error) {
+// citingReport finds the newest report whose evidence holds an interval,
+// or the named report. A report keeps the intervals it rests on in its own
+// row, so they stay provable after the trace has aged past them.
+func citingReport(tx *store.Tx, monitorID string, start, width int64, reportID string) (string, *model.Bucket, error) {
 	where := ""
 	if reportID != "" {
 		where = "id = " + store.Lit(reportID)
@@ -471,13 +328,10 @@ func citingReport(tx *store.Tx, monitorID string, start int64, reportID string) 
 		if err != nil || mon == nil {
 			return "", nil, err
 		}
-		// A report reads whole hours, so it can cite a minute just outside its
-		// period, in the hour the period starts or ends in.
-		hour := (start / WidthHour) * WidthHour
-		where = "service_id = " + store.Lit(mon.ServiceID) + " AND period_from < " + store.Lit(hour+WidthHour) +
-			" AND period_to > " + store.Lit(hour)
+		where = "service_id = " + store.Lit(mon.ServiceID) + " AND period_from < " + store.Lit(start+width) +
+			" AND period_to > " + store.Lit(start-hours.Hour)
 	}
-	rows, err := tx.Query("SELECT id, evidence FROM `reports` WHERE " + where + " ORDER BY generated_at DESC LIMIT 50")
+	rows, err := tx.Query("SELECT id, evidence FROM `reports` WHERE " + tx.Mine() + " AND " + where + " ORDER BY generated_at DESC LIMIT 50")
 	if err != nil {
 		return "", nil, err
 	}
@@ -487,102 +341,23 @@ func citingReport(tx *store.Tx, monitorID string, start int64, reportID string) 
 			continue
 		}
 		for _, b := range held {
-			if b.MonitorID == monitorID && b.Width == WidthMinute && b.Start == start {
-				return row.Str("id"), &b, nil
+			if b.MonitorID == monitorID && b.Start <= start && start+width <= b.Start+b.Width {
+				out := b
+				if b.Start != start || b.Width != width {
+					// The part of a cited stretch asked about.
+					rounds := int((width + hours.Round - 1) / hours.Round)
+					out.Start, out.Width = start, width
+					if b.Verdict == model.VerdictDown {
+						out.Up, out.Down = 0, rounds
+					} else {
+						out.Up, out.Down = rounds, 0
+					}
+				}
+				return row.Str("id"), &out, nil
 			}
 		}
 	}
 	return "", nil, nil
-}
-
-// SampleEvidence proves one reading that is a ledger row: every reading
-// recorded up to v0.1.40. ReadingEvidence proves any reading.
-func (m *Monitor) SampleEvidence(p *auth.Principal, id string) (*model.EvidenceBundle, error) {
-	return m.Evidence(p, "samples", []any{id}, "the reading "+id)
-}
-
-// ReadingEvidence proves one reading, wherever it is kept.
-//
-// A reading in the raw log is proven through its hour: its canonical
-// encoding, its position among the hour's readings of the same check, the
-// path to the hour's root, and the evidence bundle of the row that commits
-// to that root. A reading that is a ledger row is proven as the row.
-func (m *Monitor) ReadingEvidence(p *auth.Principal, id string) (*model.ReadingEvidence, error) {
-	if !p.Can(auth.PermProofs) {
-		return nil, fmt.Errorf("%s may not fetch proofs", p.Acting)
-	}
-	out := &model.ReadingEvidence{Instance: m.opts.Name, ReadingID: id}
-	err := m.st.Do(func(tx *store.Tx) error {
-		r, err := readingByID(tx, id)
-		if err != nil {
-			return err
-		}
-		if r == nil {
-			row, err := tx.QueryOne("SELECT * FROM `samples` WHERE id = " + store.Lit(id))
-			if err != nil {
-				return err
-			}
-			if row == nil {
-				return fmt.Errorf("no reading %s is held; it may have passed its retention", id)
-			}
-			s := sampleFromRow(row)
-			out.Reading = &s
-			out.MonitorID = s.MonitorID
-			out.LedgerRow, err = m.evidence(tx, "samples", []any{id}, "the reading "+id)
-			return err
-		}
-		s := r.sample
-		out.Reading = &s
-		if r.late {
-			return fmt.Errorf("the reading %s was recorded after its window was committed, so it is kept and not committed", id)
-		}
-		row, err := m.windowRow(tx, s.MonitorID, s.StartedAt)
-		if err != nil {
-			return err
-		}
-		if row == nil {
-			return &NotCommittedError{What: "the reading " + id, At: m.commitsBy(s.StartedAt)}
-		}
-		start, width := row.Int("window_start"), row.Int("width_seconds")
-		raws, err := readingsBetween(tx, start, start+width)
-		if err != nil {
-			return err
-		}
-		var leaves []merkle.Hash
-		index := -1
-		for _, other := range raws {
-			if other.sample.MonitorID != s.MonitorID {
-				continue
-			}
-			if other.sample.ID == id {
-				index = len(leaves)
-			}
-			leaves = append(leaves, merkle.LeafHash(other.data))
-		}
-		root := merkle.Root(leaves)
-		if index < 0 || int64(len(leaves)) != row.Int("reading_count") || hex.EncodeToString(root[:]) != row.Str("merkle_root") {
-			return fmt.Errorf("the readings held for the window of %s no longer match its commitment", id)
-		}
-		path, err := merkle.Path(leaves, index)
-		if err != nil {
-			return err
-		}
-		out.Leaf = base64.StdEncoding.EncodeToString(r.data)
-		out.Scheme = model.ReadingScheme
-		out.MonitorID, out.WindowStart, out.WindowWidth = s.MonitorID, start, width
-		out.Index, out.Count = uint64(index), uint64(len(leaves))
-		out.MerkleRoot = hex.EncodeToString(root[:])
-		for _, h := range path {
-			out.Path = append(out.Path, hex.EncodeToString(h[:]))
-		}
-		out.Window, err = m.evidence(tx, "reading_windows", []any{s.MonitorID, start},
-			fmt.Sprintf("the readings of %s over the %ds window beginning %d", s.MonitorID, width, start))
-		return err
-	})
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
 }
 
 // Lineage returns the current chain head with the proof that binds it
@@ -652,10 +427,3 @@ func (m *Monitor) RootsBetween(p *auth.Principal, from, to uint64) ([]model.Root
 	})
 	return out, err
 }
-
-// WindowSeconds is the readings commitment window.
-func (m *Monitor) WindowSeconds() int64 { return m.windowWidth() }
-
-// CommitLagSeconds is how long after its window closes a figure is due to be
-// committed: the lag, and the scheduler's fold tick.
-func (m *Monitor) CommitLagSeconds() int64 { return m.commitsBy(0) - m.windowWidth() }

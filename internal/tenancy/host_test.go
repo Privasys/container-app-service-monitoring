@@ -16,6 +16,7 @@ import (
 	"github.com/Privasys/container-app-service-monitoring/internal/auth"
 	"github.com/Privasys/container-app-service-monitoring/internal/core"
 	"github.com/Privasys/container-app-service-monitoring/internal/keys"
+	"github.com/Privasys/container-app-service-monitoring/internal/model"
 	"github.com/Privasys/container-app-service-monitoring/internal/store"
 )
 
@@ -26,40 +27,56 @@ const (
 
 func newHost(t *testing.T, dir string, mat *keys.Material) *Host {
 	t.Helper()
+	led := ledgerFor(t, dir)
 	h := New(Options{
-		Dir: filepath.Join(dir, "tenants"), Records: recordsFor(t, dir), Material: mat,
+		Dir: filepath.Join(dir, "tenants"), Ledger: led, Rounds: core.NewRounds(led, nil, nil), Material: mat,
 		Base: core.Options{Name: "test", Vantage: "test"},
 	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	return h
 }
 
 var (
-	recordsMu sync.Mutex
-	records   = map[string]*store.Shared{}
+	ledgersMu sync.Mutex
+	ledgers   = map[string]*store.Store{}
 )
 
-// recordsFor returns the record database of a test's data directory,
-// opened once and kept across the hosts the test opens on it, the way the
-// process keeps it across its tenants.
-func recordsFor(t *testing.T, dir string) *store.Shared {
+// ledgerFor returns the ledger of a test's data directory, opened once and
+// kept across the hosts the test opens on it, the way the process keeps it
+// across its tenants.
+func ledgerFor(t *testing.T, dir string) *store.Store {
 	t.Helper()
-	recordsMu.Lock()
-	defer recordsMu.Unlock()
-	if r := records[dir]; r != nil {
-		return r
+	ledgersMu.Lock()
+	defer ledgersMu.Unlock()
+	if l := ledgers[dir]; l != nil {
+		return l
 	}
 	r, err := store.OpenShared(filepath.Join(dir, "records"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	records[dir] = r
+	mat, err := keys.Load(filepath.Join(dir, "keys"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ck, _, err := mat.CommitmentKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := r.Open(store.LedgerSpace(), "", ck)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	ledgers[dir] = l
 	t.Cleanup(func() {
-		recordsMu.Lock()
-		delete(records, dir)
-		recordsMu.Unlock()
+		ledgersMu.Lock()
+		delete(ledgers, dir)
+		ledgersMu.Unlock()
 		r.Close(time.Time{})
 	})
-	return r
+	return l
 }
 
 func TestTenantsAreSeparateAndSurviveARestart(t *testing.T) {
@@ -98,8 +115,8 @@ func TestTenantsAreSeparateAndSurviveARestart(t *testing.T) {
 
 	// A credential given to one app is not in the other's vault.
 	admin := &auth.Identity{Sub: "ada", Roles: []string{auth.OIDCPlatformAdmin}}
-	model, _ := auth.NewAppModel()
-	pa, err := model.Resolve(admin, a.ID, "")
+	roles, _ := auth.NewAppModel()
+	pa, err := roles.Resolve(admin, a.ID, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,13 +130,23 @@ func TestTenantsAreSeparateAndSurviveARestart(t *testing.T) {
 		t.Fatalf("app B sees app A's credentials: %v", names)
 	}
 
-	// Each app's record is its own: different roots.
+	// Every app is in the one ledger: one root.
 	la, _ := a.Mon.Lineage(auth.System(a.ID))
 	lb, _ := b.Mon.Lineage(auth.System(b.ID))
-	if la == nil || lb == nil || la.Root == lb.Root {
-		t.Fatalf("two apps share a record: %+v %+v", la, lb)
+	if la == nil || lb == nil || la.Root != lb.Root {
+		t.Fatalf("two apps should share the ledger: %+v %+v", la, lb)
 	}
-	rootsBefore, err := h.Roots()
+	// Each app's rows are its own: B does not see A's service.
+	if svcs, err := b.Mon.Services(); err != nil || len(svcs) != 0 {
+		t.Fatalf("app B sees services that are not its own: %v %v", svcs, err)
+	}
+	if _, _, err := a.Mon.UpsertService(pa, model.Service{Name: "A's", Timezone: "UTC"}, "A service of A's"); err != nil {
+		t.Fatal(err)
+	}
+	if svcs, _ := b.Mon.Services(); len(svcs) != 0 {
+		t.Fatalf("app B sees app A's service: %v", svcs)
+	}
+	rootsBefore, _, err := h.Root()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +172,7 @@ func TestTenantsAreSeparateAndSurviveARestart(t *testing.T) {
 	if names := a2.Mon.Vault().Names(); len(names) != 1 {
 		t.Fatalf("app A lost its credential across a restart: %v", names)
 	}
-	rootsAfter, _ := h2.Roots()
+	rootsAfter, _, _ := h2.Root()
 	if rootsAfter == rootsBefore {
 		t.Fatal("the summary did not move although the shutdown and the boot were recorded")
 	}
@@ -157,13 +184,22 @@ func TestTenantsAreSeparateAndSurviveARestart(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "tenants", a.ID)); !os.IsNotExist(err) {
 		t.Fatalf("app A's directory survived its removal: %v", err)
 	}
-	spaceA, _ := store.AppSpace(a.ID)
-	spaceB, _ := store.AppSpace(b.ID)
-	if held, err := recordsFor(t, dir).Holds(spaceA); err != nil || held {
-		t.Fatalf("app A's record survived its removal: %v %v", held, err)
+	count := func(app string) int64 {
+		var n int64
+		if err := ledgerFor(t, dir).Do(func(tx *store.Tx) error {
+			var err error
+			n, err = tx.Count("SELECT COUNT(*) FROM `registry` WHERE app = " + store.Lit(app))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return n
 	}
-	if held, err := recordsFor(t, dir).Holds(spaceB); err != nil || !held {
-		t.Fatalf("removing app A removed app B's record: %v %v", held, err)
+	if n := count(a.ID); n != 0 {
+		t.Fatalf("app A's rows survived its removal: %d registry rows", n)
+	}
+	if n := count(b.ID); n == 0 {
+		t.Fatal("removing app A removed app B's rows")
 	}
 	if _, err := h2.Get(appA); err != ErrUnknownTenant {
 		t.Fatalf("a removed app was reopened: %v", err)

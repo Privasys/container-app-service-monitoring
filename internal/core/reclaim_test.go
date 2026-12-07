@@ -6,7 +6,6 @@ package core_test
 import (
 	"testing"
 
-	"github.com/Privasys/container-app-service-monitoring/internal/checkpoint"
 	"github.com/Privasys/container-app-service-monitoring/internal/core"
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
 	"github.com/Privasys/container-app-service-monitoring/internal/store"
@@ -15,8 +14,9 @@ import (
 // History is reclaimed only behind a checkpoint that has been published for
 // a full checkpoint interval, and what is reclaimed is said in the record.
 func TestReclaimRunsOnlyBehindACheckpointPublishedForAFullInterval(t *testing.T) {
-	h := newHarness(t)
+	h := newInstanceHarness(t)
 	p := h.reader()
+	start := h.now
 	h.record(130, model.VerdictUp)
 	h.fold()
 	anchor, err := h.mon.IssueCheckpoint(core.ReasonScheduled)
@@ -56,17 +56,11 @@ func TestReclaimRunsOnlyBehindACheckpointPublishedForAFullInterval(t *testing.T)
 	}); err != nil {
 		t.Fatalf("the lineage from the anchor no longer folds: %v", err)
 	}
-	readings, err := h.mon.Samples(p, h.monitor.ID, 0, 0, 200)
+	bundle, err := h.mon.BucketEvidence(p, h.monitor.ID, 300, start)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ev, err := h.mon.ReadingEvidence(p, readings[len(readings)-1].ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := checkpoint.VerifyReading(h.mon.PublicKey(), ev); err != nil {
-		t.Fatalf("a reading from before the anchor is no longer provable now: %v", err)
-	}
+	verifyBundle(t, h, bundle)
 	events, err := h.mon.RuntimeEvents(10)
 	if err != nil {
 		t.Fatal(err)

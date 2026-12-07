@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
 	"github.com/Privasys/container-app-service-monitoring/internal/store"
+	ledger "github.com/Privasys/immutable-ledger/ledger"
 )
 
 // The platform clock's record.
@@ -106,32 +108,90 @@ func (m *Monitor) AlertCallback(serviceID string) string {
 	return svc.CallbackURL
 }
 
-// RecordClockReadings writes one round of polls, and the fleet
-// positions they produced, as a single transaction.
+// RecordClockReadings hands one round of polls, and the fleet positions
+// they produced, to the round they were taken in: the round's commit records
+// them with everything else (see Rounds). The highest floor sequence number
+// and trusted time are kept at once, beside the ledger, so a restart never
+// reuses a number or believes an earlier time even if the round's commit
+// never came.
 func (m *Monitor) RecordClockReadings(readings []model.ClockReading, states []model.ClockEnclave, message string) (*model.Transaction, error) {
 	if len(readings) == 0 {
 		return nil, nil
 	}
+	var seq, monitorMs int64
+	for _, r := range readings {
+		seq = max(seq, r.Seq)
+		monitorMs = max(monitorMs, r.MonitorMs)
+	}
+	if err := m.st.Do(func(tx *store.Tx) error { return raiseHighWater(tx, seq, monitorMs) }); err != nil {
+		return nil, err
+	}
+	if m.opts.Rounds != nil {
+		m.opts.Rounds.ClockReadings(readings, states)
+		return nil, nil
+	}
+	// With no round to carry them (a monitor without the round committer),
+	// the fleet positions are committed at once; the readings themselves
+	// are not kept.
+	if len(states) == 0 {
+		return nil, nil
+	}
 	var tr *model.Transaction
-	now := m.Now()
 	err := m.st.Do(func(tx *store.Tx) error {
-		ops := make([]model.WriteOp, 0, len(readings)+len(states))
-		ids := make([]string, 0, len(readings))
-		for _, r := range readings {
-			ops = append(ops, clockReadingOp(r))
-			ids = append(ids, r.ID)
-		}
+		ops := make([]model.WriteOp, 0, len(states))
 		for _, st := range states {
 			ops = append(ops, clockEnclaveOp(st))
 		}
 		var err error
 		tr, err = m.commit(tx, model.Envelope{
-			Kind: model.KindClockReadings, Service: ClockServiceID, ObjectIDs: ids,
-			Author: model.SystemAuthor(), Timestamp: now, Message: summarise(message, 72),
+			Kind: model.KindClockReadings, Service: ClockServiceID,
+			Author: model.SystemAuthor(), Timestamp: m.Now(), Message: summarise(message, 72),
 		}, ops)
 		return err
 	})
 	return tr, err
+}
+
+// pendingClock is the fleet positions handed to the round in progress, which
+// are newer than the ledger's until the round commits.
+func (m *Monitor) pendingClock() map[string]model.ClockEnclave {
+	if m.opts.Rounds == nil {
+		return nil
+	}
+	states, _ := m.opts.Rounds.PendingClock()
+	return states
+}
+
+// highWaterKey is where the clock's high-water mark is kept, outside every
+// prefix the ledger, its SQL layer and the checkpoints use.
+var highWaterKey = []byte{'C', 'h'}
+
+type highWater struct {
+	Seq       int64 `json:"seq"`
+	MonitorMs int64 `json:"monitor_ms"`
+}
+
+func readHighWater(tx *store.Tx) (highWater, error) {
+	var hw highWater
+	raw, ok, err := tx.Ledger().Backend().Get(highWaterKey)
+	if err != nil || !ok {
+		return hw, err
+	}
+	err = json.Unmarshal(raw, &hw)
+	return hw, err
+}
+
+func raiseHighWater(tx *store.Tx, seq, monitorMs int64) error {
+	hw, err := readHighWater(tx)
+	if err != nil {
+		return err
+	}
+	if seq <= hw.Seq && monitorMs <= hw.MonitorMs {
+		return nil
+	}
+	hw.Seq, hw.MonitorMs = max(hw.Seq, seq), max(hw.MonitorMs, monitorMs)
+	raw, _ := json.Marshal(hw)
+	return tx.Ledger().Backend().WriteBatch([]ledger.BatchOp{{Key: highWaterKey, Value: raw}})
 }
 
 // RecordClockIncident writes an incident report as it was received.
@@ -217,6 +277,11 @@ func (m *Monitor) RecordClockAction(a model.ClockAction, st model.ClockEnclave, 
 	if err != nil {
 		return nil, err
 	}
+	// A position staged for the round is now older than the one just
+	// committed: the round carries this one instead.
+	if m.opts.Rounds != nil {
+		m.opts.Rounds.SetClockState(st)
+	}
 	if alert != nil && m.hooks.OnAlert != nil {
 		m.hooks.OnAlert(*alert)
 	}
@@ -258,13 +323,31 @@ func (m *Monitor) RaiseClockAlert(event, subject, message string, payload map[st
 func (m *Monitor) ClockEnclaves() ([]model.ClockEnclave, error) {
 	var out []model.ClockEnclave
 	err := m.st.Do(func(tx *store.Tx) error {
-		rows, err := tx.Query("SELECT * FROM `clock_enclaves` ORDER BY name, enclave_id")
+		rows, err := tx.Query("SELECT * FROM `clock_enclaves` WHERE " + tx.Mine() + " ORDER BY name, enclave_id")
 		if err != nil {
 			return err
 		}
+		pending := m.pendingClock()
+		seen := map[string]bool{}
 		for _, row := range rows {
-			out = append(out, rowToClockEnclave(row))
+			st := rowToClockEnclave(row)
+			if p, ok := pending[st.EnclaveID]; ok {
+				st = p
+			}
+			seen[st.EnclaveID] = true
+			out = append(out, st)
 		}
+		for id, p := range pending {
+			if !seen[id] {
+				out = append(out, p)
+			}
+		}
+		sort.SliceStable(out, func(i, j int) bool {
+			if out[i].Name != out[j].Name {
+				return out[i].Name < out[j].Name
+			}
+			return out[i].EnclaveID < out[j].EnclaveID
+		})
 		return nil
 	})
 	return out, err
@@ -273,9 +356,12 @@ func (m *Monitor) ClockEnclaves() ([]model.ClockEnclave, error) {
 // ClockEnclave returns the monitor's position on one enclave, or nil
 // when it has never polled it.
 func (m *Monitor) ClockEnclave(enclaveID string) (*model.ClockEnclave, error) {
+	if p, ok := m.pendingClock()[enclaveID]; ok {
+		return &p, nil
+	}
 	var out *model.ClockEnclave
 	err := m.st.Do(func(tx *store.Tx) error {
-		row, err := tx.QueryOne("SELECT * FROM `clock_enclaves` WHERE enclave_id = " + store.Lit(enclaveID))
+		row, err := tx.QueryOne("SELECT * FROM `clock_enclaves` WHERE " + tx.Mine() + " AND enclave_id = " + store.Lit(enclaveID))
 		if err != nil || row == nil {
 			return err
 		}
@@ -286,25 +372,51 @@ func (m *Monitor) ClockEnclave(enclaveID string) (*model.ClockEnclave, error) {
 	return out, err
 }
 
-// ClockReadings returns the latest readings, newest first, optionally
-// for one enclave.
+// ClockReadings returns the readings of the rounds still held one by one
+// (the current hour's), newest first, optionally for one enclave. Older
+// rounds keep a summary per enclave.
 func (m *Monitor) ClockReadings(enclaveID string, limit int) ([]model.ClockReading, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
-	where := ""
-	if enclaveID != "" {
-		where = " WHERE enclave_id = " + store.Lit(enclaveID)
-	}
 	var out []model.ClockReading
+	// The round in progress first: its readings are not committed yet.
+	if m.opts.Rounds != nil {
+		_, pending := m.opts.Rounds.PendingClock()
+		for i := len(pending) - 1; i >= 0 && len(out) < limit; i-- {
+			if enclaveID == "" || pending[i].EnclaveID == enclaveID {
+				out = append(out, pending[i])
+			}
+		}
+	}
 	err := m.st.Do(func(tx *store.Tx) error {
-		rows, err := tx.Query("SELECT * FROM `clock_readings`" + where +
-			fmt.Sprintf(" ORDER BY monitor_ms DESC, seq DESC LIMIT %d", limit))
+		if len(out) >= limit {
+			return nil
+		}
+		rows, err := tx.Query("SELECT period_start, clock FROM `rounds` WHERE " + tx.Mine() +
+			" AND width_seconds = " + store.Lit(WidthRound) + " ORDER BY period_start DESC LIMIT 24")
 		if err != nil {
 			return err
 		}
 		for _, row := range rows {
-			out = append(out, rowToClockReading(row))
+			var rc RoundClock
+			if err := json.Unmarshal(row.Bytes("clock"), &rc); err != nil {
+				return fmt.Errorf("core: the clock of the round at %d: %w", row.Int("period_start"), err)
+			}
+			for i := len(rc.Readings) - 1; i >= 0; i-- {
+				e := rc.Readings[i]
+				if enclaveID != "" && e.Enclave != enclaveID {
+					continue
+				}
+				out = append(out, model.ClockReading{
+					EnclaveID: e.Enclave, EnclaveName: e.Name, TeeType: e.TeeType, Cause: e.Cause, IncidentID: e.Incident,
+					Seq: e.Seq, MonitorMs: e.MonitorMs, Outcome: e.Outcome, Flagged: e.Flagged,
+					Reason: e.Reason, Verdict: e.Verdict, DriftMs: e.DriftMs,
+				})
+				if len(out) >= limit {
+					return nil
+				}
+			}
 		}
 		return nil
 	})
@@ -319,7 +431,7 @@ func (m *Monitor) ClockIncidents(limit int) ([]model.ClockIncident, error) {
 	var out []model.ClockIncident
 	err := m.st.Do(func(tx *store.Tx) error {
 		rows, err := tx.Query(fmt.Sprintf(
-			"SELECT * FROM `clock_incidents` ORDER BY received_ms DESC LIMIT %d", limit))
+			"SELECT * FROM `clock_incidents` WHERE "+tx.Mine()+" ORDER BY received_ms DESC LIMIT %d", limit))
 		if err != nil {
 			return err
 		}
@@ -345,7 +457,7 @@ func (m *Monitor) ClockActions(limit int) ([]model.ClockAction, error) {
 	var out []model.ClockAction
 	err := m.st.Do(func(tx *store.Tx) error {
 		rows, err := tx.Query(fmt.Sprintf(
-			"SELECT * FROM `clock_actions` ORDER BY at_ms DESC LIMIT %d", limit))
+			"SELECT * FROM `clock_actions` WHERE "+tx.Mine()+" ORDER BY at_ms DESC LIMIT %d", limit))
 		if err != nil {
 			return err
 		}
@@ -367,52 +479,31 @@ func (m *Monitor) ClockActions(limit int) ([]model.ClockAction, error) {
 }
 
 // ClockHighWater returns the highest floor sequence number and the
-// latest trusted time in the record, so a restarted instance never
-// reuses a sequence number and never believes a time earlier than one
-// it already signed.
+// latest trusted time the monitor has kept, so a restarted instance never
+// reuses a sequence number and never believes a time earlier than one it
+// already signed.
 func (m *Monitor) ClockHighWater() (seq, monitorMs int64, err error) {
 	err = m.st.Do(func(tx *store.Tx) error {
-		if seq, err = tx.Count("SELECT COALESCE(MAX(seq), 0) FROM `clock_readings`"); err != nil {
+		hw, err := readHighWater(tx)
+		if err != nil {
 			return err
 		}
-		monitorMs, err = tx.Count("SELECT COALESCE(MAX(monitor_ms), 0) FROM `clock_readings`")
-		return err
+		seq, monitorMs = hw.Seq, hw.MonitorMs
+		// The rounds committed say the same or less; they are read too, for
+		// a ledger converted from a record that kept its readings as rows.
+		rows, err := tx.Query("SELECT clock FROM `rounds` WHERE " + tx.Mine() + " ORDER BY period_start DESC LIMIT 2")
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			var rc RoundClock
+			if json.Unmarshal(row.Bytes("clock"), &rc) == nil {
+				seq, monitorMs = max(seq, rc.SeqMax), max(monitorMs, rc.MonitorMsMax)
+			}
+		}
+		return nil
 	})
 	return seq, monitorMs, err
-}
-
-func clockReadingOp(r model.ClockReading) model.WriteOp {
-	return model.WriteOp{
-		Table: "clock_readings", Key: map[string]any{"id": r.ID},
-		Values: map[string]any{
-			"enclave_id": r.EnclaveID, "enclave_name": clip(r.EnclaveName, 160),
-			"tee_type": clip(r.TeeType, 16), "cause": r.Cause, "incident_id": r.IncidentID,
-			"seq": r.Seq, "sent_ms": r.SentMs, "monitor_ms": r.MonitorMs, "rtt_ms": r.RTTMs,
-			"outcome": r.Outcome, "error_text": clip(r.Error, 512),
-			"http_status":  int64(r.HTTPStatus),
-			"runtime_kind": clip(r.Runtime, 16), "host_ms": r.HostMs, "trusted_ms": r.TrustedMs,
-			"floor_ms": r.FloorMs, "flagged": r.Flagged, "reason": clip(r.Reason, 64),
-			"verdict": clip(r.Verdict, 32), "nts_ms": r.NTSMs,
-			"nts_servers":   clip(csv(r.NTSServers), 512),
-			"config_key_id": clip(r.ConfigKeyID, 32), "platform_id": clip(r.PlatformID, 96),
-			"drift_ms": r.DriftMs,
-		},
-	}
-}
-
-func rowToClockReading(row store.Row) model.ClockReading {
-	return model.ClockReading{
-		ID: row.Str("id"), EnclaveID: row.Str("enclave_id"), EnclaveName: row.Str("enclave_name"),
-		TeeType: row.Str("tee_type"), Cause: row.Str("cause"), IncidentID: row.Str("incident_id"),
-		Seq: row.Int("seq"), SentMs: row.Int("sent_ms"), MonitorMs: row.Int("monitor_ms"),
-		RTTMs: row.Int("rtt_ms"), Outcome: row.Str("outcome"), Error: row.Str("error_text"),
-		HTTPStatus: int(row.Int("http_status")), Runtime: row.Str("runtime_kind"),
-		HostMs: row.Int("host_ms"), TrustedMs: row.Int("trusted_ms"), FloorMs: row.Int("floor_ms"),
-		Flagged: row.Bool("flagged"), Reason: row.Str("reason"), Verdict: row.Str("verdict"),
-		NTSMs: row.Int("nts_ms"), NTSServers: splitCSV(row.Str("nts_servers")),
-		ConfigKeyID: row.Str("config_key_id"), PlatformID: row.Str("platform_id"),
-		DriftMs: row.Int("drift_ms"),
-	}
 }
 
 func clockEnclaveOp(st model.ClockEnclave) model.WriteOp {
@@ -502,7 +593,7 @@ func (m *Monitor) RecordClockVaultAlert(st model.ClockVaultAlert, event string, 
 func (m *Monitor) ClockVaultAlert(enclaveID string) (*model.ClockVaultAlert, error) {
 	var out *model.ClockVaultAlert
 	err := m.st.Do(func(tx *store.Tx) error {
-		row, err := tx.QueryOne("SELECT * FROM `clock_vault_alerts` WHERE enclave_id = " + store.Lit(enclaveID))
+		row, err := tx.QueryOne("SELECT * FROM `clock_vault_alerts` WHERE " + tx.Mine() + " AND enclave_id = " + store.Lit(enclaveID))
 		if err != nil || row == nil {
 			return err
 		}
@@ -518,7 +609,7 @@ func (m *Monitor) ClockVaultAlert(enclaveID string) (*model.ClockVaultAlert, err
 func (m *Monitor) ClockVaultAlerts() ([]model.ClockVaultAlert, error) {
 	var out []model.ClockVaultAlert
 	err := m.st.Do(func(tx *store.Tx) error {
-		rows, err := tx.Query("SELECT * FROM `clock_vault_alerts` ORDER BY name, enclave_id")
+		rows, err := tx.Query("SELECT * FROM `clock_vault_alerts` WHERE " + tx.Mine() + " ORDER BY name, enclave_id")
 		if err != nil {
 			return err
 		}

@@ -8,7 +8,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"sort"
 	"time"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/auth"
@@ -262,87 +261,17 @@ func (m *Monitor) buildReport(tx *store.Tx, svc *model.Service, period model.Per
 	return report, buckets, nil
 }
 
-// evidenceBuckets reads the folded intervals a report rests on.
-//
-// Hours everywhere, minutes where it matters. A month of hour buckets
-// is a few hundred rows per monitor; a month of minutes is forty
-// thousand. So the report reads the hours, and then reads the minutes
-// of every hour that was not uniformly up, plus the hour the period
-// ends in, which may not be folded yet. The finest reading wins in the
-// arithmetic, so the result is exactly what a minute-by-minute
-// computation would give, over evidence a person can actually be handed.
+// evidenceBuckets reads the intervals a report rests on: every stretch of
+// rounds in the same state over the period, from the app's trace. The trace
+// keeps a bit for every round for a year, so this is the finest evidence
+// there is at any age, and it stays a few rows a day when the service was
+// up.
 func (m *Monitor) evidenceBuckets(tx *store.Tx, serviceID string, from, to int64) ([]model.Bucket, error) {
-	hourFrom := (from / WidthHour) * WidthHour
-	rows, err := tx.Query("SELECT * FROM `buckets` WHERE service_id = " + store.Lit(serviceID) +
-		" AND width_seconds = " + store.Lit(WidthHour) +
-		" AND bucket_start >= " + store.Lit(hourFrom) +
-		" AND bucket_start < " + store.Lit(to) + " ORDER BY bucket_start")
+	rows, err := traceRows(tx, serviceID, from, to)
 	if err != nil {
 		return nil, err
 	}
-
-	var out []model.Bucket
-	// Hours that need their minutes: the ones that were not uniformly
-	// up, and the ones with no hour bucket at all.
-	interesting := map[int64]bool{}
-	present := map[string]bool{}
-	for _, row := range rows {
-		b := bucketFromRow(row)
-		out = append(out, b)
-		present[fmt.Sprintf("%s|%d", b.MonitorID, b.Start)] = true
-		if b.Verdict != model.VerdictUp || b.Errors > 0 {
-			interesting[b.Start] = true
-		}
-	}
-	// The first and last hours of the period are always read at minute
-	// resolution: they are the two that the period boundary cuts, and the
-	// last one may not be folded to an hour yet.
-	interesting[hourFrom] = true
-	interesting[((to-1)/WidthHour)*WidthHour] = true
-
-	starts := make([]int64, 0, len(interesting))
-	for h := range interesting {
-		starts = append(starts, h)
-	}
-	sort.Slice(starts, func(i, j int) bool { return starts[i] < starts[j] })
-
-	// Where an hour's minutes are read, they are all the minutes there
-	// are, and the hour bucket is left out: under the finest-wins rule it
-	// would otherwise speak for the minutes nobody watched, and a gap
-	// inside the hour would read as observed.
-	withMinutes := map[foldKey]bool{}
-	for _, h := range starts {
-		minutes, err := m.minuteBuckets(tx, serviceID, h, h+WidthHour)
-		if err != nil {
-			return nil, err
-		}
-		for _, b := range minutes {
-			withMinutes[foldKey{monitor: b.MonitorID, start: h}] = true
-		}
-		out = append(out, minutes...)
-	}
-	kept := out[:0]
-	for _, b := range out {
-		if b.Width == WidthHour && withMinutes[foldKey{monitor: b.MonitorID, start: b.Start}] {
-			continue
-		}
-		kept = append(kept, b)
-	}
-	out = kept
-
-	// Hours with unfolded minutes at the end of the period are covered
-	// by the minute pass above; anything still missing is a coverage gap
-	// and is reported as one rather than assumed to have been up.
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].MonitorID != out[j].MonitorID {
-			return out[i].MonitorID < out[j].MonitorID
-		}
-		if out[i].Width != out[j].Width {
-			return out[i].Width < out[j].Width
-		}
-		return out[i].Start < out[j].Start
-	})
-	return out, nil
+	return bucketsOf(rows, from, to), nil
 }
 
 // outageProofs attaches inclusion proofs for the folded intervals
@@ -355,10 +284,10 @@ func (m *Monitor) outageProofs(tx *store.Tx, r *model.Report) ([]model.EvidenceB
 	var out []model.EvidenceBundle
 	for _, o := range r.Outages {
 		for _, b := range r.Evidence.Buckets {
-			if b.ComponentID != o.ComponentID || b.Width != WidthMinute {
+			if b.ComponentID != o.ComponentID {
 				continue
 			}
-			if b.Start < o.From || b.Start >= o.To || b.Verdict != model.VerdictDown {
+			if b.Start+b.Width <= o.From || b.Start >= o.To || b.Verdict != model.VerdictDown {
 				continue
 			}
 			bundle, err := m.bucketEvidence(tx, b.MonitorID, b.Width, b.Start, r.ID)
@@ -561,7 +490,7 @@ func (m *Monitor) Reports(p *auth.Principal, serviceID string, limit int) ([]mod
 	}
 	var out []model.Report
 	err := m.st.Do(func(tx *store.Tx) error {
-		rows, err := tx.Query("SELECT * FROM `reports` WHERE service_id = " + store.Lit(serviceID) +
+		rows, err := tx.Query("SELECT * FROM `reports` WHERE " + tx.Mine() + " AND service_id = " + store.Lit(serviceID) +
 			" ORDER BY period_from DESC LIMIT " + store.Lit(int64(limit)))
 		if err != nil {
 			return err
@@ -587,7 +516,7 @@ func (m *Monitor) Report(p *auth.Principal, id string) (*model.Report, error) {
 	}
 	var out *model.Report
 	err := m.st.Do(func(tx *store.Tx) error {
-		row, err := tx.QueryOne("SELECT * FROM `reports` WHERE id = " + store.Lit(id))
+		row, err := tx.QueryOne("SELECT * FROM `reports` WHERE " + tx.Mine() + " AND id = " + store.Lit(id))
 		if err != nil || row == nil {
 			return err
 		}

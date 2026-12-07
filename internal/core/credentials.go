@@ -114,7 +114,7 @@ func (m *Monitor) DestroySecret(p *auth.Principal, name, message string) (*model
 func (m *Monitor) Secrets() ([]model.SecretMeta, error) {
 	var out []model.SecretMeta
 	err := m.st.Do(func(tx *store.Tx) error {
-		rows, err := tx.Query("SELECT * FROM `secrets_meta` ORDER BY name")
+		rows, err := tx.Query("SELECT * FROM `secrets_meta` WHERE " + tx.Mine() + " ORDER BY name")
 		if err != nil {
 			return err
 		}
@@ -134,7 +134,7 @@ func (m *Monitor) Secrets() ([]model.SecretMeta, error) {
 }
 
 func readSecretMeta(tx *store.Tx, name string) (*model.SecretMeta, error) {
-	row, err := tx.QueryOne("SELECT * FROM `secrets_meta` WHERE name = " + store.Lit(name))
+	row, err := tx.QueryOne("SELECT * FROM `secrets_meta` WHERE " + tx.Mine() + " AND name = " + store.Lit(name))
 	if err != nil || row == nil {
 		return nil, err
 	}

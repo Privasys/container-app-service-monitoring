@@ -32,7 +32,7 @@ func travelledContinuity(t *testing.T, c *model.Continuity) *model.Continuity {
 // still proves the current checkpoint extends theirs after several
 // reclaims have removed the roots between them.
 func TestContinuitySurvivesReclaims(t *testing.T) {
-	h := newHarness(t)
+	h := newInstanceHarness(t)
 	p := h.reader()
 	h.record(90, model.VerdictUp)
 	h.fold()
@@ -129,7 +129,7 @@ func TestContinuitySurvivesReclaims(t *testing.T) {
 
 // If the continuity cannot be kept, nothing is reclaimed.
 func TestNothingIsReclaimedWithoutContinuity(t *testing.T) {
-	h := newHarness(t)
+	h := newInstanceHarness(t)
 	p := h.reader()
 	h.record(90, model.VerdictUp)
 	h.fold()

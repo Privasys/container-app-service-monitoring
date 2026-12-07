@@ -1,0 +1,1166 @@
+// Copyright (c) Privasys. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0. See LICENSE.
+
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/Privasys/container-app-service-monitoring/internal/canon"
+	"github.com/Privasys/container-app-service-monitoring/internal/hours"
+	"github.com/Privasys/container-app-service-monitoring/internal/model"
+	"github.com/Privasys/container-app-service-monitoring/internal/store"
+)
+
+// Rounds commits, once every five minutes, what the round saw: for every app
+// and every check at once, in one ledger commit.
+//
+// The commit updates each check's row for the current hour (its bits for the
+// round, its entry, its counts), closes the rows of an hour that has ended,
+// inserts the round's own row (when it was by the trusted clock, the
+// platform clock's reading of every enclave, and what the commit wrote), and
+// ages what is due: hour rows older than a day merged into four-hour rows,
+// four-hour rows older than a month into day rows, day rows older than a
+// year deleted. A merge inserts the merged row and deletes its sources in
+// the same commit, so the ledger records the merge itself.
+//
+// The round's commit carries no transaction envelope: it is the monitor's
+// own bookkeeping, its row in `rounds` says what it is, and every row it
+// writes is the attested monitor's word, under the next signed checkpoint.
+type Rounds struct {
+	st  *store.Store
+	log *slog.Logger
+	now func() time.Time
+
+	// Lag is how long after a round ends it is committed, so the readings
+	// of journeys still running at the end of the round land in it.
+	Lag time.Duration
+	// MaxMerges bounds the merges one commit does; the rest wait for the
+	// next round. A catch-up after a long stop, or after a conversion, is
+	// spread over rounds instead of holding the store for minutes.
+	MaxMerges int
+	// Trusted is the trusted clock's time in Unix milliseconds, or 0 when
+	// the instance does not run the platform clock.
+	Trusted func() int64
+
+	mu       sync.Mutex
+	sources  map[string]*Monitor
+	pending  map[attemptKey][]RoundAttempt
+	clock    map[int64]*clockRound
+	last     int64
+	loaded   bool
+	stopping bool
+
+	// commitMu makes commits one at a time; current is the rows of the
+	// current hour, as last committed.
+	commitMu sync.Mutex
+	current  map[rowKey]*hours.Row
+	stored   map[rowKey]bool
+	refused  map[string]bool
+	// swept is set once the rows a stop left open have been looked for.
+	swept bool
+}
+
+type attemptKey struct {
+	app, check string
+	round      int64
+}
+
+type rowKey struct{ app, check string }
+
+// clockRound is what the platform clock read in one round.
+type clockRound struct {
+	readings []model.ClockReading
+	states   map[string]model.ClockEnclave
+}
+
+// DefaultMaxMerges is how many merges one round's commit does at most.
+const DefaultMaxMerges = 200
+
+// NewRounds returns the committer for the ledger st is (a view of).
+func NewRounds(st *store.Store, now func() time.Time, log *slog.Logger) *Rounds {
+	if now == nil {
+		now = time.Now
+	}
+	if log == nil {
+		log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	return &Rounds{
+		st: st.Unscoped(), log: log, now: now,
+		Lag: DefaultCommitLag, MaxMerges: DefaultMaxMerges,
+		sources: map[string]*Monitor{}, pending: map[attemptKey][]RoundAttempt{},
+		clock: map[int64]*clockRound{}, current: map[rowKey]*hours.Row{},
+		stored: map[rowKey]bool{}, refused: map[string]bool{},
+	}
+}
+
+// Register adds an app's monitor to the rounds: its checks get a row every
+// round from now on.
+func (r *Rounds) Register(m *Monitor) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sources[m.opts.Tenant] = m
+}
+
+// Unregister takes an app out of the rounds.
+func (r *Rounds) Unregister(app string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.sources, app)
+	for k := range r.pending {
+		if k.app == app {
+			delete(r.pending, k)
+		}
+	}
+	r.commitMu.Lock()
+	for k := range r.current {
+		if k.app == app {
+			delete(r.current, k)
+			delete(r.stored, k)
+		}
+	}
+	r.commitMu.Unlock()
+}
+
+// Attempts implements RoundSink. An attempt whose round is already committed
+// arrived too late for it: it moved detection, and is left out of the trace.
+func (r *Rounds) Attempts(list []RoundAttempt) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, a := range list {
+		round := hours.Floor(a.At, hours.Round)
+		if r.loaded && round <= r.last {
+			r.log.Debug("a reading arrived after its round was committed", "app", a.App, "check", a.Check, "at", a.At)
+			continue
+		}
+		k := attemptKey{app: a.App, check: a.Check, round: round}
+		r.pending[k] = append(r.pending[k], a)
+	}
+}
+
+// ClockReadings implements RoundSink: the platform clock's polls of one
+// round, and the fleet positions they produced. Both are committed with the
+// round they were taken in.
+func (r *Rounds) ClockReadings(readings []model.ClockReading, states []model.ClockEnclave) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	round := hours.Floor(r.now().Unix(), hours.Round)
+	if len(readings) > 0 && readings[0].MonitorMs > 0 {
+		round = hours.Floor(readings[0].MonitorMs/1000, hours.Round)
+	}
+	if r.loaded && round <= r.last {
+		round = r.last + hours.Round
+	}
+	c := r.clock[round]
+	if c == nil {
+		c = &clockRound{states: map[string]model.ClockEnclave{}}
+		r.clock[round] = c
+	}
+	c.readings = append(c.readings, readings...)
+	for _, st := range states {
+		c.states[st.EnclaveID] = st
+	}
+}
+
+// PendingClock implements RoundSink.
+func (r *Rounds) PendingClock() (map[string]model.ClockEnclave, []model.ClockReading) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rounds := make([]int64, 0, len(r.clock))
+	for at := range r.clock {
+		rounds = append(rounds, at)
+	}
+	sort.Slice(rounds, func(i, j int) bool { return rounds[i] < rounds[j] })
+	out := map[string]model.ClockEnclave{}
+	var readings []model.ClockReading
+	for _, at := range rounds {
+		for id, st := range r.clock[at].states {
+			out[id] = st
+		}
+		readings = append(readings, r.clock[at].readings...)
+	}
+	return out, readings
+}
+
+// SetClockState implements RoundSink.
+func (r *Rounds) SetClockState(st model.ClockEnclave) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, c := range r.clock {
+		if _, ok := c.states[st.EnclaveID]; ok {
+			c.states[st.EnclaveID] = st
+		}
+	}
+}
+
+// Run commits each round once it is due, until ctx ends.
+func (r *Rounds) Run(ctx context.Context) {
+	tick := time.NewTicker(15 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			if _, err := r.CommitDue(); err != nil {
+				r.log.Error("could not commit the round", "error", err)
+			}
+		}
+	}
+}
+
+// RoundResult says what one round's commit did.
+type RoundResult struct {
+	Round   int64  `json:"round"`
+	Version uint64 `json:"version"`
+	Written int    `json:"written"`
+	Merged  int    `json:"merged"`
+	Deleted int    `json:"deleted"`
+}
+
+// Due is the latest round whose commit is due at now.
+func (r *Rounds) Due(now int64) int64 {
+	return hours.Floor(now-int64(r.Lag/time.Second)-hours.Round, hours.Round)
+}
+
+// CommitDue commits every round that is due and not committed yet, oldest
+// first. After a long stop only the latest is: the rounds in between were
+// not run, and their rows say so when they close.
+func (r *Rounds) CommitDue() ([]RoundResult, error) {
+	if err := r.load(); err != nil {
+		return nil, err
+	}
+	due := r.Due(r.now().Unix())
+	r.mu.Lock()
+	from := r.last + hours.Round
+	r.mu.Unlock()
+	if from <= 0 || due-from > hours.Hour {
+		from = due
+	}
+	var out []RoundResult
+	for round := from; round <= due; round += hours.Round {
+		res, err := r.Commit(round, false)
+		if err != nil {
+			return out, err
+		}
+		out = append(out, *res)
+	}
+	return out, nil
+}
+
+// CommitThrough commits every round that started before t and is not
+// committed yet, oldest first, whatever the lag: for tests and the cost
+// model, which drive the clock themselves. As with CommitDue, after a gap
+// of more than an hour only the rounds of the last hour are committed.
+func (r *Rounds) CommitThrough(t int64) ([]RoundResult, error) {
+	if err := r.load(); err != nil {
+		return nil, err
+	}
+	last := hours.Floor(t-1, hours.Round)
+	r.mu.Lock()
+	from := r.last + hours.Round
+	r.mu.Unlock()
+	if from <= hours.Round || last-from > hours.Hour {
+		from = last - hours.Hour + hours.Round
+	}
+	var out []RoundResult
+	for round := from; round <= last; round += hours.Round {
+		res, err := r.Commit(round, false)
+		if err != nil {
+			return out, err
+		}
+		out = append(out, *res)
+	}
+	return out, nil
+}
+
+// Flush commits the round in progress as the monitor stops: the checks that
+// have not run in it yet are recorded as not run because the monitor was
+// stopping.
+func (r *Rounds) Flush() (*RoundResult, error) {
+	if err := r.load(); err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	r.stopping = true
+	r.mu.Unlock()
+	if _, err := r.CommitDue(); err != nil {
+		return nil, err
+	}
+	round := hours.Floor(r.now().Unix(), hours.Round)
+	r.mu.Lock()
+	done := r.loaded && round <= r.last
+	r.mu.Unlock()
+	if done {
+		return nil, nil
+	}
+	return r.Commit(round, true)
+}
+
+// LastCommitted is the start of the last round committed, or 0.
+func (r *Rounds) LastCommitted() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.last
+}
+
+// load reads where the rounds stopped, once.
+func (r *Rounds) load() error {
+	r.mu.Lock()
+	loaded := r.loaded
+	r.mu.Unlock()
+	if loaded {
+		return nil
+	}
+	var last int64
+	err := r.st.Do(func(tx *store.Tx) error {
+		row, err := tx.QueryOne("SELECT period_start, width_seconds FROM `rounds` WHERE app = '' ORDER BY period_start DESC LIMIT 1")
+		if err != nil || row == nil {
+			return err
+		}
+		last = row.Int("period_start") + row.Int("width_seconds") - hours.Round
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.loaded {
+		r.last, r.loaded = last, true
+		for k := range r.pending {
+			if k.round <= last {
+				delete(r.pending, k)
+			}
+		}
+	}
+	return nil
+}
+
+// traced is a check the round writes a row for.
+type traced struct {
+	app       string
+	mon       model.Monitor
+	createdAt int64
+}
+
+// Commit commits one round. stopping marks the checks with no attempt yet as
+// not run because the monitor was stopping.
+func (r *Rounds) Commit(round int64, stopping bool) (*RoundResult, error) {
+	if round%hours.Round != 0 {
+		return nil, fmt.Errorf("core: %d is not the start of a round", round)
+	}
+	r.commitMu.Lock()
+	defer r.commitMu.Unlock()
+
+	r.mu.Lock()
+	if r.loaded && round <= r.last {
+		r.mu.Unlock()
+		return nil, fmt.Errorf("core: the round at %d is already committed", round)
+	}
+	apps := make([]string, 0, len(r.sources))
+	for app := range r.sources {
+		apps = append(apps, app)
+	}
+	attempts := map[rowKey][]hours.Attempt{}
+	versions := map[rowKey]uint64{}
+	for k, list := range r.pending {
+		if k.round != round {
+			continue
+		}
+		for _, a := range list {
+			attempts[rowKey{k.app, k.check}] = append(attempts[rowKey{k.app, k.check}], a.Attempt)
+			if a.ConfigVersion > versions[rowKey{k.app, k.check}] {
+				versions[rowKey{k.app, k.check}] = a.ConfigVersion
+			}
+		}
+	}
+	clk := r.clock[round]
+	stopping = stopping || r.stopping
+	r.mu.Unlock()
+	sort.Strings(apps)
+
+	now := r.now()
+	hourStart := hours.Floor(round, hours.Hour)
+	res := &RoundResult{Round: round}
+	var version uint64
+	// Rows changed by this commit, applied to the cache only once it lands.
+	changed := map[rowKey]*hours.Row{}
+	closed := map[rowKey]bool{}
+
+	err := r.st.Do(func(tx *store.Tx) error {
+		checks, err := tracedChecks(tx, apps)
+		if err != nil {
+			return err
+		}
+		if err := tx.Begin(); err != nil {
+			return err
+		}
+		committed := false
+		defer func() {
+			if !committed {
+				_ = tx.Rollback()
+			}
+		}()
+
+		// Rows of an hour that has ended are closed first, the ones in the
+		// cache and the ones a restart left open.
+		if err := r.closeEarlier(tx, hourStart, changed, closed, &res.Written); err != nil {
+			return err
+		}
+
+		for _, c := range checks {
+			k := rowKey{c.app, c.mon.ID}
+			row, stored, err := r.currentRow(tx, k, hourStart)
+			if err != nil {
+				return err
+			}
+			if row == nil {
+				row = hours.NewHour(c.app, c.mon.ID, c.mon.ComponentID, c.mon.ServiceID, round, c.mon.Version)
+				stored = false
+			}
+			if row.Recorded(round) {
+				continue
+			}
+			row = cloneRow(row)
+			row.Component, row.Service = c.mon.ComponentID, c.mon.ServiceID
+			if v := max(versions[k], c.mon.Version); v > row.ConfigVersion {
+				row.ConfigVersion = v
+			}
+			list := attempts[k]
+			reason := ""
+			if len(list) == 0 {
+				reason = skipReason(c.mon, round, stopping)
+			}
+			if err := row.Record(round, list, reason); err != nil {
+				return fmt.Errorf("core: record the round of %s/%s: %w", c.app, c.mon.ID, err)
+			}
+			if err := writeRow(tx, row, stored); err != nil {
+				return err
+			}
+			changed[k] = row
+			res.Written++
+		}
+		merged, deleted, err := r.age(tx, now.Unix(), round)
+		if err != nil {
+			return err
+		}
+		res.Merged, res.Deleted = merged, deleted
+
+		if err := insertRound(tx, round, r.trusted(), now.UnixMilli(), res, clk); err != nil {
+			return err
+		}
+		if clk != nil {
+			for _, st := range clk.states {
+				if err := upsertClockEnclave(tx, st); err != nil {
+					return err
+				}
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("core: commit the round: %w", err)
+		}
+		committed = true
+		_, version = tx.Root()
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	res.Version = version
+
+	for k, row := range changed {
+		if closed[k] {
+			delete(r.current, k)
+			delete(r.stored, k)
+			continue
+		}
+		r.current[k] = row
+		r.stored[k] = true
+	}
+	for k := range closed {
+		if _, still := changed[k]; !still {
+			delete(r.current, k)
+			delete(r.stored, k)
+		}
+	}
+	r.mu.Lock()
+	r.last, r.loaded = round, true
+	for k := range r.pending {
+		if k.round <= round {
+			delete(r.pending, k)
+		}
+	}
+	for at := range r.clock {
+		if at <= round {
+			delete(r.clock, at)
+		}
+	}
+	r.mu.Unlock()
+	return res, nil
+}
+
+func (r *Rounds) trusted() int64 {
+	if r.Trusted == nil {
+		return 0
+	}
+	return r.Trusted()
+}
+
+// skipReason says why a check has no reading in a round.
+func skipReason(mon model.Monitor, round int64, stopping bool) string {
+	switch {
+	case !mon.Enabled:
+		return hours.ReasonDisabled
+	case mon.IntervalSeconds > int(hours.Round) && !model.DueIn(mon.ID, int64(mon.IntervalSeconds), round, round+hours.Round):
+		return hours.ReasonNotDue
+	case stopping:
+		return hours.ReasonStopping
+	default:
+		return hours.ReasonNoReading
+	}
+}
+
+// tracedChecks lists the checks of the apps in the rounds: every check that
+// is not retired, switched on or not.
+func tracedChecks(tx *store.Tx, apps []string) ([]traced, error) {
+	want := map[string]bool{}
+	for _, a := range apps {
+		want[a] = true
+	}
+	rows, err := tx.Query("SELECT * FROM `monitors` WHERE retired = FALSE ORDER BY app, id")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]traced, 0, len(rows))
+	for _, row := range rows {
+		app := row.Str("app")
+		if !want[app] {
+			continue
+		}
+		mon, err := monitorFromRow(row)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, traced{app: app, mon: *mon, createdAt: mon.CreatedAt})
+	}
+	return out, nil
+}
+
+// currentRow returns a check's row for the hour, from the cache or the
+// ledger, and whether it is in the ledger.
+func (r *Rounds) currentRow(tx *store.Tx, k rowKey, hourStart int64) (*hours.Row, bool, error) {
+	if row := r.current[k]; row != nil && row.Start == hourStart {
+		return row, r.stored[k], nil
+	}
+	row, err := readHourRow(tx, k.app, k.check, hourStart)
+	if err != nil || row == nil {
+		return nil, false, err
+	}
+	return row, true, nil
+}
+
+// closeEarlier closes the hour rows that are still open from an hour before
+// hourStart: those the cache holds, and, once after a start, any the ledger
+// holds from the last two days.
+func (r *Rounds) closeEarlier(tx *store.Tx, hourStart int64, changed map[rowKey]*hours.Row, closed map[rowKey]bool, written *int) error {
+	open := map[rowKey]*hours.Row{}
+	for k, row := range r.current {
+		if row.Start < hourStart && len(row.Entries) > 0 {
+			open[k] = row
+		}
+	}
+	var rows []store.Row
+	if !r.swept {
+		var err error
+		rows, err = tx.Query("SELECT * FROM `app_hours` WHERE width_seconds = " + store.Lit(hours.Hour) +
+			" AND period_start >= " + store.Lit(hourStart-2*hours.Day) +
+			" AND period_start < " + store.Lit(hourStart))
+		if err != nil {
+			return err
+		}
+		r.swept = true
+	}
+	for _, raw := range rows {
+		if len(raw.Bytes("entries")) <= 2 {
+			continue
+		}
+		row, err := hours.FromColumns(raw)
+		if err != nil {
+			return err
+		}
+		k := rowKey{row.App, row.Check}
+		if cached := open[k]; cached == nil || cached.Start != row.Start {
+			open[k] = row
+		}
+	}
+	keys := make([]rowKey, 0, len(open))
+	for k := range open {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].app != keys[j].app {
+			return keys[i].app < keys[j].app
+		}
+		return keys[i].check < keys[j].check
+	})
+	for _, k := range keys {
+		row := cloneRow(open[k])
+		ran, err := roundsRan(tx, row.Start, row.End())
+		if err != nil {
+			return err
+		}
+		if err := row.Close(missingReason(ran)); err != nil {
+			return err
+		}
+		if err := writeRow(tx, row, true); err != nil {
+			return err
+		}
+		changed[k] = row
+		closed[k] = true
+		*written++
+	}
+	return nil
+}
+
+// missingReason says why a round of a closing hour has no entry: the
+// monitor did not commit it, or it did and the check was not in it yet.
+func missingReason(ran map[int64]bool) func(int64) string {
+	return func(t int64) string {
+		if ran[t] {
+			return hours.ReasonNotConfigured
+		}
+		return hours.ReasonMonitorStopped
+	}
+}
+
+func cloneRow(r *hours.Row) *hours.Row {
+	c := *r
+	c.Done, c.OK = r.Done.Clone(), r.OK.Clone()
+	c.Entries = append([]hours.Entry(nil), r.Entries...)
+	if r.Classes != nil {
+		c.Classes = map[string]int64{}
+		for k, v := range r.Classes {
+			c.Classes[k] = v
+		}
+	}
+	if r.Skipped != nil {
+		c.Skipped = map[string]int64{}
+		for k, v := range r.Skipped {
+			c.Skipped[k] = v
+		}
+	}
+	return &c
+}
+
+func readHourRow(tx *store.Tx, app, check string, start int64) (*hours.Row, error) {
+	row, err := tx.QueryOne("SELECT * FROM `app_hours` WHERE app = " + store.Lit(app) +
+		" AND check_id = " + store.Lit(check) + " AND period_start = " + store.Lit(start))
+	if err != nil || row == nil {
+		return nil, err
+	}
+	return hours.FromColumns(row)
+}
+
+func appHoursKey(row *hours.Row) string {
+	return "app = " + store.Lit(row.App) + " AND check_id = " + store.Lit(row.Check) +
+		" AND period_start = " + store.Lit(row.Start)
+}
+
+// writeRow writes a row: an update when it is in the ledger already.
+func writeRow(tx *store.Tx, row *hours.Row, stored bool) error {
+	values := row.Values()
+	if stored {
+		for _, k := range []string{"app", "check_id", "period_start"} {
+			delete(values, k)
+		}
+		return tx.Exec(store.Update("app_hours", values, appHoursKey(row)))
+	}
+	return tx.Exec(store.Insert("app_hours", values))
+}
+
+// roundsRan reads which rounds of [from, to) the monitor committed, from the
+// rounds' own rows at whatever width they have aged to.
+func roundsRan(tx *store.Tx, from, to int64) (map[int64]bool, error) {
+	rows, err := tx.Query("SELECT period_start, width_seconds, ran_bits FROM `rounds` WHERE app = ''" +
+		" AND period_start >= " + store.Lit(from-hours.Day) + " AND period_start < " + store.Lit(to))
+	if err != nil {
+		return nil, err
+	}
+	out := map[int64]bool{}
+	for _, row := range rows {
+		start, width := row.Int("period_start"), row.Int("width_seconds")
+		bits := hours.Bitmap(row.Bytes("ran_bits"))
+		for i := 0; i < int(width/hours.Round); i++ {
+			t := start + int64(i)*hours.Round
+			if t >= from && t < to && bits.Get(i) {
+				out[t] = true
+			}
+		}
+	}
+	return out, nil
+}
+
+// -- the round's own row ----------------------------------------------------
+
+// RoundClock is the platform clock's part of a round's row. A round's own
+// row holds every reading of the round; a merged row holds a summary per
+// enclave.
+type RoundClock struct {
+	Readings []ClockEntry            `json:"readings,omitempty"`
+	Enclaves map[string]*ClockTotals `json:"enclaves,omitempty"`
+	// SeqMax and MonitorMsMax are the highest floor sequence number and
+	// trusted time the clock signed by the end of the period.
+	SeqMax       int64 `json:"seq_max,omitempty"`
+	MonitorMsMax int64 `json:"monitor_ms_max,omitempty"`
+}
+
+// ClockEntry is one reading of an enclave or a vault in a round: what the
+// monitor concluded, not what the runtime's report said.
+type ClockEntry struct {
+	Enclave   string `json:"enclave"`
+	Name      string `json:"name,omitempty"`
+	TeeType   string `json:"tee,omitempty"`
+	Cause     string `json:"cause,omitempty"`
+	Incident  string `json:"incident,omitempty"`
+	Outcome   string `json:"outcome"`
+	Verdict   string `json:"verdict,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+	Flagged   bool   `json:"flagged,omitempty"`
+	DriftMs   int64  `json:"drift_ms"`
+	Seq       int64  `json:"seq,omitempty"`
+	MonitorMs int64  `json:"monitor_ms,omitempty"`
+}
+
+// ClockTotals sums an enclave's readings over a merged period.
+type ClockTotals struct {
+	Name          string           `json:"name,omitempty"`
+	Readings      int64            `json:"readings"`
+	Answered      int64            `json:"answered"`
+	Flagged       int64            `json:"flagged"`
+	MaxAbsDriftMs int64            `json:"max_abs_drift_ms"`
+	Verdicts      map[string]int64 `json:"verdicts,omitempty"`
+}
+
+func clockEntryOf(r model.ClockReading) ClockEntry {
+	return ClockEntry{
+		Enclave: r.EnclaveID, Name: clip(r.EnclaveName, 160), TeeType: r.TeeType, Cause: r.Cause, Incident: r.IncidentID,
+		Outcome: r.Outcome, Verdict: r.Verdict, Reason: r.Reason, Flagged: r.Flagged,
+		DriftMs: r.DriftMs, Seq: r.Seq, MonitorMs: r.MonitorMs,
+	}
+}
+
+func insertRound(tx *store.Tx, round, trustedMs, committedMs int64, res *RoundResult, clk *clockRound) error {
+	rc := RoundClock{}
+	if clk != nil {
+		for _, rd := range clk.readings {
+			rc.Readings = append(rc.Readings, clockEntryOf(rd))
+			rc.SeqMax = max(rc.SeqMax, rd.Seq)
+			rc.MonitorMsMax = max(rc.MonitorMsMax, rd.MonitorMs)
+		}
+	}
+	ran := hours.NewBitmap(1)
+	ran.Set(0)
+	return tx.Exec(store.Insert("rounds", map[string]any{
+		"app": "", "period_start": round, "width_seconds": hours.Round, "ran_bits": []byte(ran),
+		"trusted_ms": trustedMs, "committed_ms": committedMs,
+		"rows_written": int64(res.Written), "rows_merged": int64(res.Merged), "rows_deleted": int64(res.Deleted),
+		"clock": canon.MustMarshal(rc),
+	}))
+}
+
+func upsertClockEnclave(tx *store.Tx, st model.ClockEnclave) error {
+	op := clockEnclaveOp(st)
+	values := map[string]any{}
+	for k, v := range op.Values {
+		values[k] = v
+	}
+	where := "app = '' AND enclave_id = " + store.Lit(st.EnclaveID)
+	n, err := tx.Count("SELECT COUNT(*) FROM `clock_enclaves` WHERE " + where)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		return tx.Exec(store.Update("clock_enclaves", values, where))
+	}
+	values["app"], values["enclave_id"] = "", st.EnclaveID
+	return tx.Exec(store.Insert("clock_enclaves", values))
+}
+
+// -- ageing -----------------------------------------------------------------
+
+// age does the merges and deletions that are due, up to MaxMerges, oldest
+// first. A merge that its sources refuse (a gap nobody can explain) is
+// logged once and left: the rows stay as they are, and nothing is guessed.
+func (r *Rounds) age(tx *store.Tx, now, round int64) (merged, deleted int, err error) {
+	budget := r.MaxMerges
+	if budget <= 0 {
+		budget = DefaultMaxMerges
+	}
+	steps := []struct {
+		from, to int64
+		cutoff   int64
+	}{
+		{hours.Hour, hours.FourHours, hours.Floor(now-hours.HourRowsFor, hours.FourHours)},
+		{hours.FourHours, hours.Day, hours.Floor(now-hours.FourHourRowsFor, hours.Day)},
+	}
+	for _, step := range steps {
+		if budget <= 0 {
+			break
+		}
+		n, d, err := r.mergeTrace(tx, step.from, step.to, step.cutoff, now, budget)
+		if err != nil {
+			return merged, deleted, err
+		}
+		merged += n
+		deleted += d
+		budget -= n
+	}
+	// A year on, a day row goes.
+	if budget > 0 {
+		rows, err := tx.Query("SELECT app, check_id, period_start FROM `app_hours` WHERE width_seconds = " + store.Lit(hours.Day) +
+			" AND period_start < " + store.Lit(now-hours.DayRowsFor-hours.Day+1) +
+			" ORDER BY period_start LIMIT " + store.Lit(int64(budget)))
+		if err != nil {
+			return merged, deleted, err
+		}
+		for _, row := range rows {
+			if !hours.Expired(row.Int("period_start"), hours.Day, now) {
+				continue
+			}
+			if err := tx.Exec("DELETE FROM `app_hours` WHERE app = " + store.Lit(row.Str("app")) +
+				" AND check_id = " + store.Lit(row.Str("check_id")) +
+				" AND period_start = " + store.Lit(row.Int("period_start"))); err != nil {
+				return merged, deleted, err
+			}
+			deleted++
+		}
+	}
+	n, d, err := r.ageRounds(tx, now, round)
+	return merged + n, deleted + d, err
+}
+
+// mergeTrace merges rows of one width into the next, for every period that
+// is due.
+func (r *Rounds) mergeTrace(tx *store.Tx, from, to, cutoff, now int64, budget int) (merged, deleted int, err error) {
+	rows, err := tx.Query("SELECT app, check_id, period_start FROM `app_hours` WHERE width_seconds = " + store.Lit(from) +
+		" AND period_start < " + store.Lit(cutoff) + " ORDER BY period_start LIMIT " + store.Lit(int64(budget*int(to/from))))
+	if err != nil {
+		return 0, 0, err
+	}
+	type target struct {
+		app, check string
+		start      int64
+	}
+	seen := map[target]bool{}
+	var targets []target
+	for _, row := range rows {
+		t := target{row.Str("app"), row.Str("check_id"), hours.Floor(row.Int("period_start"), to)}
+		if seen[t] || !hours.Due(t.start, to, now) {
+			continue
+		}
+		seen[t] = true
+		targets = append(targets, t)
+	}
+	for _, t := range targets {
+		if merged >= budget {
+			break
+		}
+		key := fmt.Sprintf("%s/%s/%d/%d", t.app, t.check, t.start, to)
+		if r.refused[key] {
+			continue
+		}
+		srcRows, err := tx.Query("SELECT * FROM `app_hours` WHERE app = " + store.Lit(t.app) +
+			" AND check_id = " + store.Lit(t.check) + " AND period_start >= " + store.Lit(t.start) +
+			" AND period_start < " + store.Lit(t.start+to) + " ORDER BY period_start")
+		if err != nil {
+			return merged, deleted, err
+		}
+		var sources []*hours.Row
+		for _, raw := range srcRows {
+			src, err := hours.FromColumns(raw)
+			if err != nil {
+				return merged, deleted, err
+			}
+			if len(src.Entries) > 0 {
+				// An hour a stop left open: closed now, before it is merged.
+				ran, err := roundsRan(tx, src.Start, src.End())
+				if err != nil {
+					return merged, deleted, err
+				}
+				if err := src.Close(missingReason(ran)); err != nil {
+					return merged, deleted, err
+				}
+			}
+			sources = append(sources, src)
+		}
+		if len(sources) == 0 {
+			continue
+		}
+		created, err := checkCreated(tx, t.app, t.check)
+		if err != nil {
+			return merged, deleted, err
+		}
+		out, err := hours.Merge(t.start, to, sources, r.explainer(tx, created))
+		if err != nil {
+			r.refused[key] = true
+			r.log.Error("REFUSED a merge of a check's trace: its rows leave a gap nothing explains, and they are kept as they are",
+				"app", t.app, "check", t.check, "period_start", t.start, "width", to, "error", err)
+			continue
+		}
+		for _, src := range sources {
+			if err := tx.Exec("DELETE FROM `app_hours` WHERE " + appHoursKey(src)); err != nil {
+				return merged, deleted, err
+			}
+			deleted++
+		}
+		if err := writeRow(tx, out, false); err != nil {
+			return merged, deleted, err
+		}
+		merged++
+	}
+	return merged, deleted, nil
+}
+
+// explainer accounts for the rounds of a gap in a check's trace: a round the
+// monitor did not commit was not run, and a round before the check existed
+// was not configured. Anything else is unexplained.
+func (r *Rounds) explainer(tx *store.Tx, created int64) hours.Explain {
+	return func(from, to int64) (map[string]int64, bool) {
+		ran, err := roundsRan(tx, from, to)
+		if err != nil {
+			return nil, false
+		}
+		out := map[string]int64{}
+		for t := from; t < to; t += hours.Round {
+			switch {
+			case !ran[t]:
+				out[hours.ReasonMonitorStopped]++
+			case created > 0 && t < hours.Floor(created, hours.Hour)+hours.Hour:
+				out[hours.ReasonNotConfigured]++
+			default:
+				return nil, false
+			}
+		}
+		return out, true
+	}
+}
+
+// checkCreated is when a check was first configured, from its first
+// version, or 0 when the record has none.
+func checkCreated(tx *store.Tx, app, check string) (int64, error) {
+	row, err := tx.QueryOne("SELECT created_at FROM `monitor_versions` WHERE app = " + store.Lit(app) +
+		" AND monitor_id = " + store.Lit(check) + " ORDER BY version LIMIT 1")
+	if err != nil || row == nil {
+		if err == nil {
+			row, err = tx.QueryOne("SELECT created_at FROM `monitors` WHERE app = " + store.Lit(app) + " AND id = " + store.Lit(check))
+			if err != nil || row == nil {
+				return 0, err
+			}
+			return row.Int("created_at"), nil
+		}
+		return 0, err
+	}
+	return row.Int("created_at"), nil
+}
+
+// ageRounds merges the rounds' own rows as they age, like the trace: a
+// closed hour's rounds into an hour row (never the hour of the round being
+// committed, whose own row is not in yet), then four hours, then a day, and
+// a year-old day goes.
+func (r *Rounds) ageRounds(tx *store.Tx, now, round int64) (merged, deleted int, err error) {
+	steps := []struct {
+		from, to, cutoff int64
+	}{
+		{hours.Round, hours.Hour, min64(hours.Floor(now, hours.Hour), hours.Floor(round, hours.Hour))},
+		{hours.Hour, hours.FourHours, hours.Floor(now-hours.HourRowsFor, hours.FourHours)},
+		{hours.FourHours, hours.Day, hours.Floor(now-hours.FourHourRowsFor, hours.Day)},
+	}
+	for _, step := range steps {
+		rows, err := tx.Query("SELECT period_start FROM `rounds` WHERE app = '' AND width_seconds = " + store.Lit(step.from) +
+			" AND period_start < " + store.Lit(step.cutoff) + " ORDER BY period_start LIMIT 1000")
+		if err != nil {
+			return merged, deleted, err
+		}
+		seen := map[int64]bool{}
+		var targets []int64
+		for _, row := range rows {
+			t := hours.Floor(row.Int("period_start"), step.to)
+			if !seen[t] {
+				seen[t] = true
+				targets = append(targets, t)
+			}
+		}
+		for _, t := range targets {
+			sources, err := tx.Query("SELECT * FROM `rounds` WHERE app = '' AND period_start >= " + store.Lit(t) +
+				" AND period_start < " + store.Lit(t+step.to) + " ORDER BY period_start")
+			if err != nil {
+				return merged, deleted, err
+			}
+			out, err := mergeRounds(t, step.to, sources)
+			if err != nil {
+				return merged, deleted, err
+			}
+			for _, src := range sources {
+				if err := tx.Exec("DELETE FROM `rounds` WHERE app = '' AND period_start = " + store.Lit(src.Int("period_start"))); err != nil {
+					return merged, deleted, err
+				}
+				deleted++
+			}
+			if err := tx.Exec(store.Insert("rounds", out)); err != nil {
+				return merged, deleted, err
+			}
+			merged++
+		}
+	}
+	rows, err := tx.Query("SELECT period_start FROM `rounds` WHERE app = '' AND width_seconds = " + store.Lit(hours.Day) +
+		" AND period_start < " + store.Lit(now-hours.DayRowsFor-hours.Day+1) + " LIMIT 100")
+	if err != nil {
+		return merged, deleted, err
+	}
+	for _, row := range rows {
+		if err := tx.Exec("DELETE FROM `rounds` WHERE app = '' AND period_start = " + store.Lit(row.Int("period_start"))); err != nil {
+			return merged, deleted, err
+		}
+		deleted++
+	}
+	return merged, deleted, nil
+}
+
+// mergeRounds folds the rounds' rows of one period into one: the bits of
+// the rounds that ran, the counts of what the commits wrote, and per enclave
+// the totals of the clock's readings.
+func mergeRounds(start, width int64, sources []store.Row) (map[string]any, error) {
+	ran := hours.NewBitmap(hours.Rounds(width))
+	out := RoundClock{Enclaves: map[string]*ClockTotals{}}
+	var written, mergedN, deletedN, trusted, committed int64
+	for _, src := range sources {
+		s, w := src.Int("period_start"), src.Int("width_seconds")
+		if s < start || s+w > start+width {
+			return nil, fmt.Errorf("core: a round row at %d does not fit the period at %d", s, start)
+		}
+		bits := hours.Bitmap(src.Bytes("ran_bits"))
+		offset := int((s - start) / hours.Round)
+		for i := 0; i < int(w/hours.Round); i++ {
+			if bits.Get(i) {
+				ran.Set(offset + i)
+			}
+		}
+		written += src.Int("rows_written")
+		mergedN += src.Int("rows_merged")
+		deletedN += src.Int("rows_deleted")
+		trusted = max(trusted, src.Int("trusted_ms"))
+		committed = max(committed, src.Int("committed_ms"))
+		var rc RoundClock
+		if raw := src.Bytes("clock"); len(raw) > 0 {
+			if err := json.Unmarshal(raw, &rc); err != nil {
+				return nil, fmt.Errorf("core: the clock of the round at %d: %w", s, err)
+			}
+		}
+		out.SeqMax = max(out.SeqMax, rc.SeqMax)
+		out.MonitorMsMax = max(out.MonitorMsMax, rc.MonitorMsMax)
+		for _, e := range rc.Readings {
+			t := out.Enclaves[e.Enclave]
+			if t == nil {
+				t = &ClockTotals{Name: e.Name, Verdicts: map[string]int64{}}
+				out.Enclaves[e.Enclave] = t
+			}
+			t.Readings++
+			if e.Outcome == "ok" || e.Outcome == "answered" {
+				t.Answered++
+			}
+			if e.Flagged {
+				t.Flagged++
+			}
+			if d := abs64(e.DriftMs); d > t.MaxAbsDriftMs {
+				t.MaxAbsDriftMs = d
+			}
+			if e.Verdict != "" {
+				t.Verdicts[e.Verdict]++
+			}
+		}
+		for id, src := range rc.Enclaves {
+			t := out.Enclaves[id]
+			if t == nil {
+				t = &ClockTotals{Name: src.Name, Verdicts: map[string]int64{}}
+				out.Enclaves[id] = t
+			}
+			t.Readings += src.Readings
+			t.Answered += src.Answered
+			t.Flagged += src.Flagged
+			t.MaxAbsDriftMs = max(t.MaxAbsDriftMs, src.MaxAbsDriftMs)
+			for v, n := range src.Verdicts {
+				t.Verdicts[v] += n
+			}
+		}
+	}
+	return map[string]any{
+		"app": "", "period_start": start, "width_seconds": width, "ran_bits": []byte(ran),
+		"trusted_ms": trusted, "committed_ms": committed,
+		"rows_written": written, "rows_merged": mergedN, "rows_deleted": deletedN,
+		"clock": canon.MustMarshal(out),
+	}, nil
+}
+
+func abs64(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+// Purge deletes every row of the monitor's app from the ledger, in one
+// commit, and its detection counters: what happens when the app is deleted
+// from the platform. The instance's own rows are never purged.
+func (m *Monitor) Purge() (int64, error) {
+	if m.opts.Tenant == "" {
+		return 0, fmt.Errorf("core: the instance's own rows are not purged")
+	}
+	var removed int64
+	err := m.st.Do(func(tx *store.Tx) error {
+		tables, err := tx.Tables()
+		if err != nil {
+			return err
+		}
+		names := make([]string, 0, len(tables))
+		for t := range tables {
+			names = append(names, t)
+		}
+		sort.Strings(names)
+		if err := tx.Begin(); err != nil {
+			return err
+		}
+		committed := false
+		defer func() {
+			if !committed {
+				_ = tx.Rollback()
+			}
+		}()
+		for _, t := range names {
+			n, err := tx.Count("SELECT COUNT(*) FROM " + store.Ident(t) + " WHERE " + tx.Mine())
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				continue
+			}
+			if err := tx.Exec("DELETE FROM " + store.Ident(t) + " WHERE " + tx.Mine()); err != nil {
+				return err
+			}
+			removed += n
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		committed = true
+		return dropWorking(tx, tx.App())
+	})
+	return removed, err
+}

@@ -42,14 +42,29 @@ import (
 // DBName is the SQL database the register serves.
 const DBName = "monitoring"
 
-// Store is the register's handle on the ledger and its SQL layer.
+// Store is a handle on the ledger and its SQL layer.
 //
-// Access is serialised through one mutex. The ledger core is
-// single-writer by design, and serialising reads alongside writes is
+// There is one ledger for the instance and every app it watches. Each app
+// works through a scoped view of it (see Scoped): every row an app reads or
+// writes carries its app id in the `app` column, and a scoped view refuses
+// any statement that does not name its app, so a query that forgot to
+// filter by app fails rather than reading another app's rows.
+//
+// Access is serialised through one mutex, shared by every view. The ledger
+// core is single-writer by design, and serialising reads alongside writes is
 // also what gives a governance action one unambiguous position in the
-// transaction log: while an action holds the store, no other statement
-// can slip between its write-set and the commit that marks it applied.
+// transaction log: while an action holds the store, no other statement can
+// slip between its write-set and the commit that marks it applied.
 type Store struct {
+	h *handle
+	// app is the app a scoped view serves; the instance's own rows have
+	// the empty app.
+	app    string
+	scoped bool
+}
+
+// handle is the one open ledger every view of it shares.
+type handle struct {
 	mu     sync.Mutex
 	led    *ledger.Store
 	sql    *sqlledger.Store
@@ -62,6 +77,20 @@ type Store struct {
 	closed  bool
 	ck      [32]byte
 }
+
+// Scoped returns a view of the ledger for one app's rows. The instance's
+// own rows are the app "". Closing a view does nothing: the ledger closes
+// once, through the store it was opened as.
+func (s *Store) Scoped(app string) *Store { return &Store{h: s.h, app: app, scoped: true} }
+
+// App is the app a scoped view serves.
+func (s *Store) App() string { return s.app }
+
+// IsScoped reports whether the store is an app's view.
+func (s *Store) IsScoped() bool { return s.scoped }
+
+// Unscoped returns the ledger-wide store a scoped view is a view of.
+func (s *Store) Unscoped() *Store { return &Store{h: s.h} }
 
 // ErrClosed is returned for work asked of a store after it was closed.
 var ErrClosed = errors.New("store: the record is closed")
@@ -115,14 +144,14 @@ func openOn(backend ledger.Backend, dir string, ck [32]byte, release func() erro
 	if err != nil {
 		return nil, fmt.Errorf("store: open sql layer: %w", err)
 	}
-	return &Store{
+	return &Store{h: &handle{
 		led:     led,
 		sql:     sqlStore,
 		engine:  sqlledger.NewEngine(sqlStore),
 		release: release,
 		dir:     dir,
 		ck:      ck,
-	}, nil
+	}}, nil
 }
 
 // Prove returns the leaf position of a ledger key together with its
@@ -136,19 +165,19 @@ func openOn(backend ledger.Backend, dir string, ck [32]byte, release func() erro
 // against the ledger's own answer on every present key, and the store
 // tests fail loudly if the two ever diverge.
 func (t *Tx) Prove(key []byte) (path [32]byte, proof *ledger.Proof, err error) {
-	mac := hmac.New(sha256.New, t.s.ck[:])
+	mac := hmac.New(sha256.New, t.h.ck[:])
 	mac.Write([]byte("p"))
 	mac.Write(key)
 	copy(path[:], mac.Sum(nil))
 
-	proof, err = t.s.led.Prove(key)
+	proof, err = t.h.led.Prove(key)
 	if err != nil {
 		return path, nil, err
 	}
 	if leaf := proof.Leaf; leaf != nil && leaf.Path != path {
 		// Present keys must agree. A mismatch would mean the ledger's
 		// path commitment has changed under us.
-		if _, ok, gErr := t.s.led.Get(key); gErr == nil && ok {
+		if _, ok, gErr := t.h.led.Get(key); gErr == nil && ok {
 			return path, nil, fmt.Errorf("store: leaf position disagrees with the ledger for key %q", key)
 		}
 	}
@@ -168,25 +197,30 @@ func (quietLogger) Fatalf(format string, args ...any) {
 // shutdown paths overlap, and a double close should not be a panic.
 // Work asked of the store afterwards fails with ErrClosed.
 func (s *Store) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
+	if s.scoped {
 		return nil
 	}
-	s.closed = true
-	return s.release()
+	h := s.h
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return nil
+	}
+	h.closed = true
+	return h.release()
 }
 
 // Dir is the record's directory: where a record opened with Open lives,
 // and where one in the shared database lived before it moved there.
-func (s *Store) Dir() string { return s.dir }
+func (s *Store) Dir() string { return s.h.dir }
 
 // Do runs fn with exclusive access to the store. Everything that
 // touches the ledger goes through it.
 func (s *Store) Do(fn func(*Tx) error) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
+	h := s.h
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
 		// The storage under a closed record may be gone (the shared
 		// database closes after every record), so nothing reaches it.
 		return ErrClosed
@@ -194,7 +228,7 @@ func (s *Store) Do(fn func(*Tx) error) error {
 	// One session for the whole block. A SQL transaction is session
 	// state, so a fresh context per statement would silently discard
 	// BEGIN and commit each statement on its own.
-	return fn(&Tx{s: s, ctx: s.engine.NewContext(context.Background())})
+	return fn(&Tx{h: h, app: s.app, scoped: s.scoped, ctx: h.engine.NewContext(context.Background())})
 }
 
 // Tx is exclusive access to the store, handed to a Do callback, and one
@@ -202,36 +236,80 @@ func (s *Store) Do(fn func(*Tx) error) error {
 // ledger commit each; between Begin and Commit they buffer and land as a
 // single commit, so a governance action occupies exactly one version.
 type Tx struct {
-	s   *Store
-	ctx *gms.Context
+	h      *handle
+	app    string
+	scoped bool
+	ctx    *gms.Context
+}
+
+// App is the app a scoped transaction serves.
+func (t *Tx) App() string { return t.app }
+
+// Scoped reports whether the transaction is an app's.
+func (t *Tx) Scoped() bool { return t.scoped }
+
+// Mine is the condition that selects the transaction's app's rows. Every
+// statement of a scoped transaction must contain it, or, for an INSERT,
+// the app's id as the `app` value.
+func (t *Tx) Mine() string { return "`app` = " + Lit(t.app) }
+
+// Unscoped is the same session without the app's scope, for the
+// ledger-wide reads that show no app's rows (the transaction sequence, the
+// checkpoint summary), and for the round committer.
+func (t *Tx) Unscoped() *Tx { return &Tx{h: t.h, ctx: t.ctx} }
+
+// ErrUnscopedStatement is returned when a scoped transaction is asked to
+// run a statement that does not name its app.
+var ErrUnscopedStatement = errors.New("store: the statement does not name its app")
+
+// guard refuses a statement of a scoped transaction that does not name its
+// app. It is a tripwire, not a parser: a query that forgot its app fails
+// loudly instead of reading every app's rows.
+func (t *Tx) guard(stmt string) error {
+	if !t.scoped {
+		return nil
+	}
+	head := strings.ToUpper(strings.TrimSpace(stmt))
+	for _, free := range []string{"BEGIN", "COMMIT", "ROLLBACK", "SHOW "} {
+		if strings.HasPrefix(head, free) {
+			return nil
+		}
+	}
+	if strings.Contains(stmt, t.Mine()) {
+		return nil
+	}
+	if strings.HasPrefix(head, "INSERT") && strings.Contains(stmt, "`app`") && strings.Contains(stmt, Lit(t.app)) {
+		return nil
+	}
+	return fmt.Errorf("%w %q (%s)", ErrUnscopedStatement, t.app, truncate(stmt, 160))
 }
 
 // Ledger exposes the authenticated core for proofs, history and
 // pruning.
-func (t *Tx) Ledger() *ledger.Store { return t.s.led }
+func (t *Tx) Ledger() *ledger.Store { return t.h.led }
 
 // SQL exposes the SQL layer (verified reads, catalogue).
-func (t *Tx) SQL() *sqlledger.Store { return t.s.sql }
+func (t *Tx) SQL() *sqlledger.Store { return t.h.sql }
 
 // Root returns the current authenticated state as (hex root, version).
 func (t *Tx) Root() (string, uint64) {
-	root, version := t.s.led.Root()
+	root, version := t.h.led.Root()
 	return hex.EncodeToString(root[:]), version
 }
 
 // HistoryEnabled reports whether this store maintains the lineage
 // chain. Stores created before the chain existed do not, and cannot be
 // converted.
-func (t *Tx) HistoryEnabled() bool { return t.s.led.HistoryEnabled() }
+func (t *Tx) HistoryEnabled() bool { return t.h.led.HistoryEnabled() }
 
 // HistoryHead returns the current chain head and the version it covers.
 // Anchoring (root, version, head) together is what lets a later audit
 // verify the lineage back to this point and prune everything before it.
 func (t *Tx) HistoryHead() (string, uint64, error) {
-	if !t.s.led.HistoryEnabled() {
+	if !t.h.led.HistoryEnabled() {
 		return "", 0, nil
 	}
-	head, version, err := t.s.led.HistoryHead()
+	head, version, err := t.h.led.HistoryHead()
 	if err != nil {
 		return "", 0, err
 	}
@@ -242,7 +320,7 @@ func (t *Tx) HistoryHead() (string, uint64, error) {
 // previously anchored (version, head) is the unique lineage the live
 // root commits to.
 func (t *Tx) VerifyHistory(fromVersion uint64, fromHead string) error {
-	if !t.s.led.HistoryEnabled() {
+	if !t.h.led.HistoryEnabled() {
 		return fmt.Errorf("store: this register has no lineage chain")
 	}
 	var head [32]byte
@@ -258,14 +336,14 @@ func (t *Tx) VerifyHistory(fromVersion uint64, fromHead string) error {
 	} else if fromVersion != 0 {
 		return fmt.Errorf("store: an anchor at version %d needs its head", fromVersion)
 	}
-	return t.s.led.VerifyHistory(fromVersion, head)
+	return t.h.led.VerifyHistory(fromVersion, head)
 }
 
 // RootAt returns the root recorded for a historical version. Roots and
 // chain heads are not secret: an auditor recomputes the lineage from
 // them with the pure link function, needing no commitment key.
 func (t *Tx) RootAt(version uint64) (string, error) {
-	root, err := t.s.led.RootAt(version)
+	root, err := t.h.led.RootAt(version)
 	if err != nil {
 		return "", err
 	}
@@ -276,7 +354,7 @@ func (t *Tx) RootAt(version uint64) (string, error) {
 // Paths are keyed hashes, so logical keys are not recoverable from
 // them.
 func (t *Tx) ChangesAt(version uint64) ([]ledger.Change, error) {
-	return t.s.led.ChangesAt(version)
+	return t.h.led.ChangesAt(version)
 }
 
 // HistoryKeyProof proves the chain head is the value the live root
@@ -310,7 +388,10 @@ func (t *Tx) Exec(stmt string) error {
 // Query runs one statement and materialises its rows as maps keyed by
 // column name, with values normalised to plain Go types.
 func (t *Tx) Query(stmt string) ([]Row, error) {
-	schema, iter, _, err := t.s.engine.Query(t.ctx, stmt)
+	if err := t.guard(stmt); err != nil {
+		return nil, err
+	}
+	schema, iter, _, err := t.h.engine.Query(t.ctx, stmt)
 	if err != nil {
 		return nil, fmt.Errorf("sql: %w (%s)", err, truncate(stmt, 240))
 	}

@@ -5,7 +5,6 @@ package core
 
 import (
 	"fmt"
-	"sort"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/auth"
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
@@ -20,7 +19,7 @@ import (
 func (m *Monitor) Services() ([]model.Service, error) {
 	var out []model.Service
 	err := m.st.Do(func(tx *store.Tx) error {
-		rows, err := tx.Query("SELECT * FROM `services` ORDER BY name")
+		rows, err := tx.Query("SELECT * FROM `services` WHERE " + tx.Mine() + " ORDER BY name")
 		if err != nil {
 			return err
 		}
@@ -36,7 +35,7 @@ func (m *Monitor) Services() ([]model.Service, error) {
 func (m *Monitor) ServiceBySlug(slug string) (*model.Service, error) {
 	var out *model.Service
 	err := m.st.Do(func(tx *store.Tx) error {
-		row, err := tx.QueryOne("SELECT * FROM `services` WHERE slug = " + store.Lit(slug))
+		row, err := tx.QueryOne("SELECT * FROM `services` WHERE " + tx.Mine() + " AND slug = " + store.Lit(slug))
 		if err != nil || row == nil {
 			return err
 		}
@@ -112,109 +111,6 @@ func (m *Monitor) Schedule(id string) (*model.Schedule, error) {
 	return out, err
 }
 
-// Buckets reads folded intervals for a service over a range, at one
-// width. The status page's uptime bars are hour buckets; a report's
-// evidence is both widths. Hours are ledger rows; minutes are computed
-// from the readings, or read from the rows written before v0.1.41.
-func (m *Monitor) Buckets(serviceID string, width, from, to int64) ([]model.Bucket, error) {
-	var out []model.Bucket
-	err := m.st.Do(func(tx *store.Tx) error {
-		if width == WidthMinute {
-			var err error
-			out, err = m.minuteBuckets(tx, serviceID, from, to)
-			return err
-		}
-		rows, err := tx.Query("SELECT * FROM `buckets` WHERE service_id = " + store.Lit(serviceID) +
-			" AND width_seconds = " + store.Lit(width) +
-			" AND bucket_start >= " + store.Lit(from) +
-			" AND bucket_start < " + store.Lit(to) + " ORDER BY bucket_start")
-		if err != nil {
-			return err
-		}
-		for _, row := range rows {
-			out = append(out, bucketFromRow(row))
-		}
-		return nil
-	})
-	return out, err
-}
-
-// Samples lists readings, newest first.
-func (m *Monitor) Samples(p *auth.Principal, monitorID string, from, to int64, limit int) ([]model.Sample, error) {
-	if !p.Can(auth.PermExplorer) {
-		return nil, fmt.Errorf("%s may not read the readings", p.Acting)
-	}
-	if limit <= 0 || limit > 500 {
-		limit = 100
-	}
-	var out []model.Sample
-	err := m.st.Do(func(tx *store.Tx) error {
-		var err error
-		out, err = m.recentReadings(tx, monitorID, from, to, limit)
-		return err
-	})
-	return out, err
-}
-
-// recentReadings lists readings newest first, from the raw log and from the
-// ledger rows written before it.
-func (m *Monitor) recentReadings(tx *store.Tx, monitorID string, from, to int64, limit int) ([]model.Sample, error) {
-	var out []model.Sample
-	oldest, ok, err := nextReadingAt(tx, max(from, 0))
-	if err != nil {
-		return nil, err
-	}
-	if ok {
-		upper := to
-		if upper <= 0 {
-			upper = m.Now() + WidthHour
-		}
-		// The log is read an hour at a time, newest hour first, until the
-		// limit is met.
-		for h := ((upper - 1) / WidthHour) * WidthHour; h >= (oldest/WidthHour)*WidthHour && len(out) < limit; h -= WidthHour {
-			raws, err := readingsBetween(tx, max(h, from), min64(h+WidthHour, upper))
-			if err != nil {
-				return nil, err
-			}
-			for i := len(raws) - 1; i >= 0; i-- {
-				if monitorID == "" || raws[i].sample.MonitorID == monitorID {
-					out = append(out, raws[i].sample)
-				}
-			}
-		}
-	}
-
-	legacyEnd, err := m.readLegacyEnd(tx)
-	if err != nil {
-		return nil, err
-	}
-	if from < legacyEnd {
-		where := "pruned = FALSE"
-		if monitorID != "" {
-			where += " AND monitor_id = " + store.Lit(monitorID)
-		}
-		if from > 0 {
-			where += " AND started_at >= " + store.Lit(from)
-		}
-		if to > 0 {
-			where += " AND started_at < " + store.Lit(to)
-		}
-		rows, err := tx.Query("SELECT * FROM `samples` WHERE " + where +
-			" ORDER BY started_at DESC LIMIT " + store.Lit(int64(limit)))
-		if err != nil {
-			return nil, err
-		}
-		for _, row := range rows {
-			out = append(out, sampleFromRow(row))
-		}
-	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].StartedAt > out[j].StartedAt })
-	if len(out) > limit {
-		out = out[:limit]
-	}
-	return out, nil
-}
-
 // Log returns the transaction log, newest first: who changed what, when
 // and why, with the roots either side.
 func (m *Monitor) Log(p *auth.Principal, kind string, limit int) ([]model.Transaction, error) {
@@ -230,7 +126,7 @@ func (m *Monitor) Log(p *auth.Principal, kind string, limit int) ([]model.Transa
 		if kind != "" {
 			where = "kind = " + store.Lit(kind)
 		}
-		rows, err := tx.Query("SELECT * FROM `transactions` WHERE " + where +
+		rows, err := tx.Query("SELECT * FROM `transactions` WHERE " + tx.Mine() + " AND " + where +
 			" ORDER BY seq DESC LIMIT " + store.Lit(int64(limit)))
 		if err != nil {
 			return err
@@ -275,7 +171,7 @@ func (m *Monitor) Alerts(p *auth.Principal, serviceID string, limit int) ([]Aler
 		if serviceID != "" {
 			where = "service_id = " + store.Lit(serviceID)
 		}
-		rows, err := tx.Query("SELECT * FROM `alerts` WHERE " + where +
+		rows, err := tx.Query("SELECT * FROM `alerts` WHERE " + tx.Mine() + " AND " + where +
 			" ORDER BY created_at DESC LIMIT " + store.Lit(int64(limit)))
 		if err != nil {
 			return err
@@ -292,7 +188,7 @@ func (m *Monitor) Alerts(p *auth.Principal, serviceID string, limit int) ([]Aler
 			if raw := row.Bytes("payload"); len(raw) > 0 {
 				_ = jsonUnmarshal(raw, &rec.Alert.Payload)
 			}
-			deliveries, err := tx.Query("SELECT * FROM `alert_deliveries` WHERE alert_id = " +
+			deliveries, err := tx.Query("SELECT * FROM `alert_deliveries` WHERE " + tx.Mine() + " AND alert_id = " +
 				store.Lit(rec.Alert.ID) + " ORDER BY attempt")
 			if err != nil {
 				return err
@@ -338,7 +234,7 @@ func (m *Monitor) RuntimeEvents(limit int) ([]model.RuntimeEvent, error) {
 	}
 	var out []model.RuntimeEvent
 	err := m.st.Do(func(tx *store.Tx) error {
-		rows, err := tx.Query("SELECT * FROM `runtime_events` ORDER BY at_time DESC LIMIT " +
+		rows, err := tx.Query("SELECT * FROM `runtime_events` WHERE " + tx.Mine() + " ORDER BY at_time DESC LIMIT " +
 			store.Lit(int64(limit)))
 		if err != nil {
 			return err
@@ -357,7 +253,7 @@ func (m *Monitor) RuntimeEvents(limit int) ([]model.RuntimeEvent, error) {
 // -- shared row helpers ----------------------------------------------------
 
 func listComponents(tx *store.Tx, serviceID string) ([]model.Component, error) {
-	rows, err := tx.Query("SELECT * FROM `components` WHERE service_id = " + store.Lit(serviceID) +
+	rows, err := tx.Query("SELECT * FROM `components` WHERE " + tx.Mine() + " AND service_id = " + store.Lit(serviceID) +
 		" ORDER BY sort_order, name")
 	if err != nil {
 		return nil, err
@@ -374,7 +270,7 @@ func listMonitors(tx *store.Tx, serviceID string) ([]model.Monitor, error) {
 	if serviceID != "" {
 		where = "service_id = " + store.Lit(serviceID)
 	}
-	rows, err := tx.Query("SELECT * FROM `monitors` WHERE " + where + " ORDER BY name")
+	rows, err := tx.Query("SELECT * FROM `monitors` WHERE " + tx.Mine() + " AND " + where + " ORDER BY name")
 	if err != nil {
 		return nil, err
 	}
@@ -390,7 +286,7 @@ func listMonitors(tx *store.Tx, serviceID string) ([]model.Monitor, error) {
 }
 
 func listObjectives(tx *store.Tx, serviceID string) ([]model.Objective, error) {
-	rows, err := tx.Query("SELECT * FROM `objectives` WHERE service_id = " + store.Lit(serviceID) +
+	rows, err := tx.Query("SELECT * FROM `objectives` WHERE " + tx.Mine() + " AND service_id = " + store.Lit(serviceID) +
 		" ORDER BY name")
 	if err != nil {
 		return nil, err
@@ -407,7 +303,7 @@ func listObjectives(tx *store.Tx, serviceID string) ([]model.Objective, error) {
 }
 
 func maintenanceBetween(tx *store.Tx, serviceID string, from, to int64) ([]model.MaintenanceWindow, error) {
-	rows, err := tx.Query("SELECT * FROM `maintenance_windows` WHERE service_id = " + store.Lit(serviceID) +
+	rows, err := tx.Query("SELECT * FROM `maintenance_windows` WHERE " + tx.Mine() + " AND service_id = " + store.Lit(serviceID) +
 		" AND cancelled = FALSE AND starts_at < " + store.Lit(to) +
 		" AND ends_at > " + store.Lit(from) + " ORDER BY starts_at")
 	if err != nil {
@@ -421,7 +317,7 @@ func maintenanceBetween(tx *store.Tx, serviceID string, from, to int64) ([]model
 }
 
 func incidentsBetween(tx *store.Tx, serviceID string, from, to int64) ([]model.Incident, error) {
-	rows, err := tx.Query("SELECT * FROM `incidents` WHERE service_id = " + store.Lit(serviceID) +
+	rows, err := tx.Query("SELECT * FROM `incidents` WHERE " + tx.Mine() + " AND service_id = " + store.Lit(serviceID) +
 		" AND opened_at < " + store.Lit(to) +
 		" AND (resolved_at = 0 OR resolved_at > " + store.Lit(from) + ")" +
 		" ORDER BY opened_at")
@@ -439,10 +335,6 @@ func incidentsBetween(tx *store.Tx, serviceID string, from, to int64) ([]model.I
 	}
 	return out, nil
 }
-
-// sampleFromRow derives a reading recorded up to v0.1.40 from its row, the
-// same way a verifier does (model.SampleFromRow).
-func sampleFromRow(row store.Row) model.Sample { return model.SampleFromRow(row) }
 
 // Component reads one component.
 func (m *Monitor) Component(id string) (*model.Component, error) {

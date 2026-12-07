@@ -24,6 +24,8 @@ import (
 type harness struct {
 	t       *testing.T
 	mon     *core.Monitor
+	rounds  *core.Rounds
+	st      *store.Store
 	now     int64
 	service *model.Service
 	api     *model.Component
@@ -31,11 +33,15 @@ type harness struct {
 	owner   *auth.Principal
 }
 
-func newHarness(t *testing.T) *harness { return newHarnessWindow(t, 0) }
+// newHarness is a monitor of one app, "tenant", in a ledger of its own,
+// with the round committer the process runs.
+func newHarness(t *testing.T) *harness { return newHarnessFor(t, "tenant") }
 
-// newHarnessWindow is a harness whose readings are committed in windows of
-// the given width; zero is the default.
-func newHarnessWindow(t *testing.T, window time.Duration) *harness {
+// newInstanceHarness is the instance's own monitor, the one that anchors
+// and reclaims the ledger.
+func newInstanceHarness(t *testing.T) *harness { return newHarnessFor(t, "") }
+
+func newHarnessFor(t *testing.T, tenant string) *harness {
 	t.Helper()
 	dir := t.TempDir()
 
@@ -60,16 +66,22 @@ func newHarnessWindow(t *testing.T, window time.Duration) *harness {
 		t.Fatal(err)
 	}
 
-	h := &harness{t: t, now: time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC).Unix()}
+	h := &harness{t: t, st: st, now: time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC).Unix()}
+	clock := func() time.Time { return time.Unix(h.now, 0) }
+	h.rounds = core.NewRounds(st, clock, nil)
 	egress := journey.NewAllowlist()
 	egress.Open()
 	h.mon = core.New(st, material, vault, egress, core.Options{
-		Name: "test", Vantage: "test", Tenant: "tenant", CommitmentSource: source,
-		Now:           func() time.Time { return time.Unix(h.now, 0) },
-		ReadingWindow: window,
+		Name: "test", Vantage: "test", Tenant: tenant, CommitmentSource: source,
+		Now: clock, Rounds: h.rounds,
 	})
+	h.rounds.Register(h.mon)
+	// The monitor was running the round before the test starts.
+	if _, err := h.rounds.Commit(h.now-300, false); err != nil {
+		t.Fatal(err)
+	}
 
-	h.owner = auth.System("tenant")
+	h.owner = auth.System(tenant)
 	h.owner.Grant(auth.PermModel, auth.PermSecrets, auth.PermMaintenance)
 
 	svc, _, err := h.mon.UpsertService(h.owner, model.Service{
@@ -118,14 +130,24 @@ func (h *harness) record(minutes int, verdict string) {
 			h.t.Fatal(err)
 		}
 		h.now += 60
+		h.commitRounds((h.now / 300) * 300)
 	}
 }
 
-func (h *harness) fold() {
+// commitRounds commits every round that started before t, as the process
+// does once each is over.
+func (h *harness) commitRounds(t int64) {
 	h.t.Helper()
-	if _, err := h.mon.Fold(h.now); err != nil {
+	if _, err := h.rounds.CommitThrough(t); err != nil {
 		h.t.Fatal(err)
 	}
+}
+
+// fold commits every round that has started, the one in progress too, so
+// what was just recorded is in the ledger.
+func (h *harness) fold() {
+	h.t.Helper()
+	h.commitRounds(((h.now + 299) / 300) * 300)
 }
 
 // The whole chain: readings, folding, an outage, a report, and the

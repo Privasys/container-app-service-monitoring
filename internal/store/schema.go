@@ -19,10 +19,17 @@ import "fmt"
 // in BLOB columns, timestamps as Unix seconds, and every ratio as an
 // integer in parts per million. A contractual threshold is the last
 // place to accept binary floating point rounding.
+//
+// One ledger holds the instance and every app it watches. Every table's
+// first column is `app`, and it leads every primary key and index: an app's
+// rows are its own, a scoped view of the store only ever reaches them (see
+// Store.Scoped), and an inclusion proof for one of them shows nothing of
+// another app's. The instance's own rows have the empty app.
 var baseTables = []tableDDL{
 	{
 		name: "transactions",
 		ddl: `CREATE TABLE ` + "`transactions`" + ` (
+			app VARCHAR(64) NOT NULL,
 			seq BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
 			txid CHAR(64) NOT NULL,
 			tenant VARCHAR(64) NOT NULL,
@@ -41,30 +48,32 @@ var baseTables = []tableDDL{
 			write_set BLOB NOT NULL
 		)`,
 		indexes: []string{
-			"CREATE UNIQUE INDEX `tx_txid` ON `transactions` (txid)",
-			"CREATE INDEX `tx_time` ON `transactions` (created_at)",
-			"CREATE INDEX `tx_kind` ON `transactions` (kind, seq)",
-			"CREATE INDEX `tx_object` ON `transactions` (object_id, seq)",
-			"CREATE INDEX `tx_author` ON `transactions` (author_sub)",
+			"CREATE UNIQUE INDEX `tx_txid` ON `transactions` (app, txid)",
+			"CREATE INDEX `tx_time` ON `transactions` (app, created_at)",
+			"CREATE INDEX `tx_kind` ON `transactions` (app, kind, seq)",
+			"CREATE INDEX `tx_object` ON `transactions` (app, object_id, seq)",
+			"CREATE INDEX `tx_author` ON `transactions` (app, author_sub)",
 		},
 	},
 	{
 		name: "tx_refs",
 		ddl: `CREATE TABLE ` + "`tx_refs`" + ` (
+			app VARCHAR(64) NOT NULL,
 			txid CHAR(64) NOT NULL,
 			idx INT UNSIGNED NOT NULL,
 			ref_type VARCHAR(24) NOT NULL,
 			target VARCHAR(160) NOT NULL,
-			PRIMARY KEY (txid, idx)
+			PRIMARY KEY (app, txid, idx)
 		)`,
 		indexes: []string{
-			"CREATE INDEX `ref_target` ON `tx_refs` (target)",
+			"CREATE INDEX `ref_target` ON `tx_refs` (app, target)",
 		},
 	},
 	{
 		name: "services",
 		ddl: `CREATE TABLE ` + "`services`" + ` (
-			id VARCHAR(96) PRIMARY KEY,
+			app VARCHAR(64) NOT NULL,
+			id VARCHAR(96) NOT NULL,
 			tenant VARCHAR(64) NOT NULL,
 			name VARCHAR(160) NOT NULL,
 			slug VARCHAR(96) NOT NULL,
@@ -76,16 +85,18 @@ var baseTables = []tableDDL{
 			coverage_floor_ppm BIGINT NOT NULL,
 			callback_url VARCHAR(512) NOT NULL,
 			created_at BIGINT NOT NULL,
-			updated_at BIGINT NOT NULL
+			updated_at BIGINT NOT NULL,
+			PRIMARY KEY (app, id)
 		)`,
 		indexes: []string{
-			"CREATE UNIQUE INDEX `svc_slug` ON `services` (tenant, slug)",
+			"CREATE UNIQUE INDEX `svc_slug` ON `services` (app, tenant, slug)",
 		},
 	},
 	{
 		name: "components",
 		ddl: `CREATE TABLE ` + "`components`" + ` (
-			id VARCHAR(96) PRIMARY KEY,
+			app VARCHAR(64) NOT NULL,
+			id VARCHAR(96) NOT NULL,
 			service_id VARCHAR(96) NOT NULL,
 			parent_id VARCHAR(96) NOT NULL,
 			name VARCHAR(160) NOT NULL,
@@ -95,10 +106,11 @@ var baseTables = []tableDDL{
 			sort_order BIGINT NOT NULL,
 			showcase BOOLEAN NOT NULL,
 			created_at BIGINT NOT NULL,
-			updated_at BIGINT NOT NULL
+			updated_at BIGINT NOT NULL,
+			PRIMARY KEY (app, id)
 		)`,
 		indexes: []string{
-			"CREATE INDEX `cmp_service` ON `components` (service_id, sort_order)",
+			"CREATE INDEX `cmp_service` ON `components` (app, service_id, sort_order)",
 		},
 	},
 	{
@@ -108,7 +120,8 @@ var baseTables = []tableDDL{
 		// the answer was.
 		name: "monitors",
 		ddl: `CREATE TABLE ` + "`monitors`" + ` (
-			id VARCHAR(96) PRIMARY KEY,
+			app VARCHAR(64) NOT NULL,
+			id VARCHAR(96) NOT NULL,
 			service_id VARCHAR(96) NOT NULL,
 			component_id VARCHAR(96) NOT NULL,
 			name VARCHAR(160) NOT NULL,
@@ -124,41 +137,46 @@ var baseTables = []tableDDL{
 			viewport BLOB NOT NULL,
 			retired BOOLEAN NOT NULL,
 			created_at BIGINT NOT NULL,
-			updated_at BIGINT NOT NULL
+			updated_at BIGINT NOT NULL,
+			PRIMARY KEY (app, id)
 		)`,
 		indexes: []string{
-			"CREATE INDEX `mon_service` ON `monitors` (service_id, name)",
-			"CREATE INDEX `mon_component` ON `monitors` (component_id)",
+			"CREATE INDEX `mon_service` ON `monitors` (app, service_id, name)",
+			"CREATE INDEX `mon_component` ON `monitors` (app, component_id)",
 		},
 	},
 	{
 		name: "monitor_versions",
 		ddl: `CREATE TABLE ` + "`monitor_versions`" + ` (
+			app VARCHAR(64) NOT NULL,
 			monitor_id VARCHAR(96) NOT NULL,
 			version BIGINT UNSIGNED NOT NULL,
 			txid CHAR(64) NOT NULL,
 			definition BLOB NOT NULL,
 			created_at BIGINT NOT NULL,
-			PRIMARY KEY (monitor_id, version)
+			PRIMARY KEY (app, monitor_id, version)
 		)`,
 	},
 	{
 		name: "schedules",
 		ddl: `CREATE TABLE ` + "`schedules`" + ` (
-			id VARCHAR(96) PRIMARY KEY,
+			app VARCHAR(64) NOT NULL,
+			id VARCHAR(96) NOT NULL,
 			service_id VARCHAR(96) NOT NULL,
 			name VARCHAR(96) NOT NULL,
 			timezone VARCHAR(64) NOT NULL,
 			version BIGINT UNSIGNED NOT NULL,
 			definition BLOB NOT NULL,
 			created_at BIGINT NOT NULL,
-			updated_at BIGINT NOT NULL
+			updated_at BIGINT NOT NULL,
+			PRIMARY KEY (app, id)
 		)`,
 	},
 	{
 		name: "objectives",
 		ddl: `CREATE TABLE ` + "`objectives`" + ` (
-			id VARCHAR(96) PRIMARY KEY,
+			app VARCHAR(64) NOT NULL,
+			id VARCHAR(96) NOT NULL,
 			service_id VARCHAR(96) NOT NULL,
 			name VARCHAR(160) NOT NULL,
 			metric VARCHAR(32) NOT NULL,
@@ -167,101 +185,18 @@ var baseTables = []tableDDL{
 			latency_budget_ms INT NOT NULL,
 			credits BLOB NOT NULL,
 			created_at BIGINT NOT NULL,
-			updated_at BIGINT NOT NULL
+			updated_at BIGINT NOT NULL,
+			PRIMARY KEY (app, id)
 		)`,
 		indexes: []string{
-			"CREATE INDEX `obj_service` ON `objectives` (service_id)",
-		},
-	},
-	{
-		// One row per journey execution. The atom of the record: pruned
-		// on a retention policy, folded into buckets before that, and
-		// individually provable while it is here.
-		name: "samples",
-		ddl: `CREATE TABLE ` + "`samples`" + ` (
-			id VARCHAR(96) PRIMARY KEY,
-			monitor_id VARCHAR(96) NOT NULL,
-			monitor_version BIGINT UNSIGNED NOT NULL,
-			component_id VARCHAR(96) NOT NULL,
-			service_id VARCHAR(96) NOT NULL,
-			vantage VARCHAR(64) NOT NULL,
-			started_at BIGINT NOT NULL,
-			duration_ms INT NOT NULL,
-			verdict VARCHAR(16) NOT NULL,
-			failed_step VARCHAR(96) NOT NULL,
-			error_class VARCHAR(24) NOT NULL,
-			detail VARCHAR(1024) NOT NULL,
-			steps BLOB NOT NULL,
-			captures BLOB NOT NULL,
-			manual BOOLEAN NOT NULL,
-			in_maintenance BOOLEAN NOT NULL,
-			pruned BOOLEAN NOT NULL
-		)`,
-		indexes: []string{
-			"CREATE INDEX `smp_monitor_time` ON `samples` (monitor_id, started_at)",
-			"CREATE INDEX `smp_service_time` ON `samples` (service_id, started_at)",
-			"CREATE INDEX `smp_verdict` ON `samples` (verdict, started_at)",
-		},
-	},
-	{
-		// Folded readings. The primary key is (monitor, width, start) so
-		// a range scan over a period is a primary-key scan, and the
-		// evidence a report bundles is a contiguous run of rows.
-		name: "buckets",
-		ddl: `CREATE TABLE ` + "`buckets`" + ` (
-			monitor_id VARCHAR(96) NOT NULL,
-			width_seconds BIGINT NOT NULL,
-			bucket_start BIGINT NOT NULL,
-			component_id VARCHAR(96) NOT NULL,
-			service_id VARCHAR(96) NOT NULL,
-			up_count INT NOT NULL,
-			degraded_count INT NOT NULL,
-			down_count INT NOT NULL,
-			error_count INT NOT NULL,
-			maint_count INT NOT NULL,
-			latency_p50 INT NOT NULL,
-			latency_p95 INT NOT NULL,
-			latency_max INT NOT NULL,
-			verdict VARCHAR(16) NOT NULL,
-			PRIMARY KEY (monitor_id, width_seconds, bucket_start)
-		)`,
-		indexes: []string{
-			"CREATE INDEX `bkt_service` ON `buckets` (service_id, width_seconds, bucket_start)",
-			"CREATE INDEX `bkt_component` ON `buckets` (component_id, width_seconds, bucket_start)",
-		},
-	},
-	{
-		// One row per check per window (five minutes by default): the
-		// commitment to that window's raw readings, which live beside the
-		// ledger rather than in it. The root is an RFC 9162 Merkle root over
-		// the readings' canonical encodings, so any one of them is provable
-		// through this row. minutes holds the window's minute buckets, so
-		// every minute the status page draws or a report cites is provable
-		// once its window is committed, and stays so after the readings
-		// have passed their retention.
-		name: "reading_windows",
-		ddl: `CREATE TABLE ` + "`reading_windows`" + ` (
-			monitor_id VARCHAR(96) NOT NULL,
-			window_start BIGINT NOT NULL,
-			width_seconds BIGINT NOT NULL,
-			component_id VARCHAR(96) NOT NULL,
-			service_id VARCHAR(96) NOT NULL,
-			reading_count BIGINT NOT NULL,
-			merkle_root CHAR(64) NOT NULL,
-			scheme VARCHAR(48) NOT NULL,
-			minutes BLOB NOT NULL,
-			created_at BIGINT NOT NULL,
-			txid CHAR(64) NOT NULL,
-			PRIMARY KEY (monitor_id, window_start)
-		)`,
-		indexes: []string{
-			"CREATE INDEX `rw_service` ON `reading_windows` (service_id, window_start)",
+			"CREATE INDEX `obj_service` ON `objectives` (app, service_id)",
 		},
 	},
 	{
 		name: "incidents",
 		ddl: `CREATE TABLE ` + "`incidents`" + ` (
-			id VARCHAR(96) PRIMARY KEY,
+			app VARCHAR(64) NOT NULL,
+			id VARCHAR(96) NOT NULL,
 			service_id VARCHAR(96) NOT NULL,
 			title VARCHAR(255) NOT NULL,
 			impact VARCHAR(16) NOT NULL,
@@ -271,17 +206,19 @@ var baseTables = []tableDDL{
 			resolved_at BIGINT NOT NULL,
 			auto BOOLEAN NOT NULL,
 			trigger_samples VARCHAR(1024) NOT NULL,
-			txid CHAR(64) NOT NULL
+			txid CHAR(64) NOT NULL,
+			PRIMARY KEY (app, id)
 		)`,
 		indexes: []string{
-			"CREATE INDEX `inc_service_time` ON `incidents` (service_id, opened_at)",
-			"CREATE INDEX `inc_status` ON `incidents` (status, opened_at)",
+			"CREATE INDEX `inc_service_time` ON `incidents` (app, service_id, opened_at)",
+			"CREATE INDEX `inc_status` ON `incidents` (app, status, opened_at)",
 		},
 	},
 	{
 		name: "incident_updates",
 		ddl: `CREATE TABLE ` + "`incident_updates`" + ` (
-			id VARCHAR(96) PRIMARY KEY,
+			app VARCHAR(64) NOT NULL,
+			id VARCHAR(96) NOT NULL,
 			incident_id VARCHAR(96) NOT NULL,
 			status VARCHAR(24) NOT NULL,
 			body VARCHAR(4096) NOT NULL,
@@ -289,10 +226,11 @@ var baseTables = []tableDDL{
 			author_display VARCHAR(160) NOT NULL,
 			author_role VARCHAR(64) NOT NULL,
 			created_at BIGINT NOT NULL,
-			txid CHAR(64) NOT NULL
+			txid CHAR(64) NOT NULL,
+			PRIMARY KEY (app, id)
 		)`,
 		indexes: []string{
-			"CREATE INDEX `iu_incident` ON `incident_updates` (incident_id, created_at)",
+			"CREATE INDEX `iu_incident` ON `incident_updates` (app, incident_id, created_at)",
 		},
 	},
 	{
@@ -301,7 +239,8 @@ var baseTables = []tableDDL{
 		// time, and a report states it either way.
 		name: "maintenance_windows",
 		ddl: `CREATE TABLE ` + "`maintenance_windows`" + ` (
-			id VARCHAR(96) PRIMARY KEY,
+			app VARCHAR(64) NOT NULL,
+			id VARCHAR(96) NOT NULL,
 			service_id VARCHAR(96) NOT NULL,
 			components VARCHAR(1024) NOT NULL,
 			class VARCHAR(32) NOT NULL,
@@ -314,10 +253,11 @@ var baseTables = []tableDDL{
 			lead_time BIGINT NOT NULL,
 			published BOOLEAN NOT NULL,
 			cancelled BOOLEAN NOT NULL,
-			txid CHAR(64) NOT NULL
+			txid CHAR(64) NOT NULL,
+			PRIMARY KEY (app, id)
 		)`,
 		indexes: []string{
-			"CREATE INDEX `mw_service_time` ON `maintenance_windows` (service_id, starts_at)",
+			"CREATE INDEX `mw_service_time` ON `maintenance_windows` (app, service_id, starts_at)",
 		},
 	},
 	{
@@ -327,20 +267,23 @@ var baseTables = []tableDDL{
 		// rotation changed something.
 		name: "secrets_meta",
 		ddl: `CREATE TABLE ` + "`secrets_meta`" + ` (
-			name VARCHAR(96) PRIMARY KEY,
+			app VARCHAR(64) NOT NULL,
+			name VARCHAR(96) NOT NULL,
 			hosts VARCHAR(1024) NOT NULL,
 			description VARCHAR(512) NOT NULL,
 			fingerprint CHAR(64) NOT NULL,
 			created_at BIGINT NOT NULL,
 			rotated_at BIGINT NOT NULL,
 			destroyed_at BIGINT NOT NULL,
-			used_at BIGINT NOT NULL
+			used_at BIGINT NOT NULL,
+			PRIMARY KEY (app, name)
 		)`,
 	},
 	{
 		name: "alerts",
 		ddl: `CREATE TABLE ` + "`alerts`" + ` (
-			id VARCHAR(96) PRIMARY KEY,
+			app VARCHAR(64) NOT NULL,
+			id VARCHAR(96) NOT NULL,
 			service_id VARCHAR(96) NOT NULL,
 			event_type VARCHAR(48) NOT NULL,
 			subject VARCHAR(96) NOT NULL,
@@ -348,11 +291,12 @@ var baseTables = []tableDDL{
 			payload BLOB NOT NULL,
 			created_at BIGINT NOT NULL,
 			ledger_root CHAR(64) NOT NULL,
-			ledger_version BIGINT UNSIGNED NOT NULL
+			ledger_version BIGINT UNSIGNED NOT NULL,
+			PRIMARY KEY (app, id)
 		)`,
 		indexes: []string{
-			"CREATE INDEX `alert_service_time` ON `alerts` (service_id, created_at)",
-			"CREATE INDEX `alert_dedup` ON `alerts` (dedup_key)",
+			"CREATE INDEX `alert_service_time` ON `alerts` (app, service_id, created_at)",
+			"CREATE INDEX `alert_dedup` ON `alerts` (app, dedup_key)",
 		},
 	},
 	{
@@ -360,7 +304,8 @@ var baseTables = []tableDDL{
 		// is then a question with an answer.
 		name: "alert_deliveries",
 		ddl: `CREATE TABLE ` + "`alert_deliveries`" + ` (
-			id VARCHAR(96) PRIMARY KEY,
+			app VARCHAR(64) NOT NULL,
+			id VARCHAR(96) NOT NULL,
 			alert_id VARCHAR(96) NOT NULL,
 			attempt INT NOT NULL,
 			url VARCHAR(512) NOT NULL,
@@ -368,10 +313,11 @@ var baseTables = []tableDDL{
 			duration_ms INT NOT NULL,
 			error VARCHAR(512) NOT NULL,
 			delivered BOOLEAN NOT NULL,
-			created_at BIGINT NOT NULL
+			created_at BIGINT NOT NULL,
+			PRIMARY KEY (app, id)
 		)`,
 		indexes: []string{
-			"CREATE INDEX `del_alert` ON `alert_deliveries` (alert_id, attempt)",
+			"CREATE INDEX `del_alert` ON `alert_deliveries` (app, alert_id, attempt)",
 		},
 	},
 	{
@@ -380,7 +326,8 @@ var baseTables = []tableDDL{
 		// document.
 		name: "reports",
 		ddl: `CREATE TABLE ` + "`reports`" + ` (
-			id VARCHAR(96) PRIMARY KEY,
+			app VARCHAR(64) NOT NULL,
+			id VARCHAR(96) NOT NULL,
 			service_id VARCHAR(96) NOT NULL,
 			period_from BIGINT NOT NULL,
 			period_to BIGINT NOT NULL,
@@ -394,10 +341,11 @@ var baseTables = []tableDDL{
 			evidence BLOB NOT NULL,
 			document BLOB NOT NULL,
 			generated_at BIGINT NOT NULL,
-			txid CHAR(64) NOT NULL
+			txid CHAR(64) NOT NULL,
+			PRIMARY KEY (app, id)
 		)`,
 		indexes: []string{
-			"CREATE INDEX `rep_service_period` ON `reports` (service_id, period_from)",
+			"CREATE INDEX `rep_service_period` ON `reports` (app, service_id, period_from)",
 		},
 	},
 	{
@@ -405,20 +353,23 @@ var baseTables = []tableDDL{
 		// period. A restart is written down.
 		name: "runtime_events",
 		ddl: `CREATE TABLE ` + "`runtime_events`" + ` (
-			id VARCHAR(96) PRIMARY KEY,
+			app VARCHAR(64) NOT NULL,
+			id VARCHAR(96) NOT NULL,
 			kind VARCHAR(32) NOT NULL,
 			at_time BIGINT NOT NULL,
 			detail VARCHAR(1024) NOT NULL,
-			image_digest VARCHAR(160) NOT NULL
+			image_digest VARCHAR(160) NOT NULL,
+			PRIMARY KEY (app, id)
 		)`,
 		indexes: []string{
-			"CREATE INDEX `rt_kind_time` ON `runtime_events` (kind, at_time)",
+			"CREATE INDEX `rt_kind_time` ON `runtime_events` (app, kind, at_time)",
 		},
 	},
 	{
 		name: "states",
 		ddl: `CREATE TABLE ` + "`states`" + ` (
-			subject VARCHAR(96) PRIMARY KEY,
+			app VARCHAR(64) NOT NULL,
+			subject VARCHAR(96) NOT NULL,
 			kind VARCHAR(16) NOT NULL,
 			verdict VARCHAR(16) NOT NULL,
 			raw VARCHAR(16) NOT NULL,
@@ -427,12 +378,14 @@ var baseTables = []tableDDL{
 			flaps INT NOT NULL,
 			flaps_since BIGINT NOT NULL,
 			incident_id VARCHAR(96) NOT NULL,
-			updated_at BIGINT NOT NULL
+			updated_at BIGINT NOT NULL,
+			PRIMARY KEY (app, subject)
 		)`,
 	},
 	{
 		name: "prune_marks",
 		ddl: `CREATE TABLE ` + "`prune_marks`" + ` (
+			app VARCHAR(64) NOT NULL,
 			txid CHAR(64) NOT NULL,
 			idx INT UNSIGNED NOT NULL,
 			scope VARCHAR(32) NOT NULL,
@@ -441,62 +394,30 @@ var baseTables = []tableDDL{
 			rows_removed BIGINT NOT NULL,
 			policy VARCHAR(64) NOT NULL,
 			created_at BIGINT NOT NULL,
-			PRIMARY KEY (txid, idx)
+			PRIMARY KEY (app, txid, idx)
 		)`,
 	},
 	{
 		name: "registry",
 		ddl: `CREATE TABLE ` + "`registry`" + ` (
-			k VARCHAR(96) PRIMARY KEY,
+			app VARCHAR(64) NOT NULL,
+			k VARCHAR(96) NOT NULL,
 			v VARBINARY(8192) NOT NULL,
-			updated_at BIGINT NOT NULL
+			updated_at BIGINT NOT NULL,
+			PRIMARY KEY (app, k)
 		)`,
 	},
 
 	// The platform clock. Empty on every instance that does not run it.
 	// Times here are Unix milliseconds, the unit the runtimes speak.
 	{
-		// One row per poll of an enclave runtime, answered or not.
-		name: "clock_readings",
-		ddl: `CREATE TABLE ` + "`clock_readings`" + ` (
-			id VARCHAR(96) PRIMARY KEY,
-			enclave_id VARCHAR(96) NOT NULL,
-			enclave_name VARCHAR(160) NOT NULL,
-			tee_type VARCHAR(16) NOT NULL,
-			cause VARCHAR(16) NOT NULL,
-			incident_id VARCHAR(96) NOT NULL,
-			seq BIGINT NOT NULL,
-			sent_ms BIGINT NOT NULL,
-			monitor_ms BIGINT NOT NULL,
-			rtt_ms BIGINT NOT NULL,
-			outcome VARCHAR(16) NOT NULL,
-			error_text VARCHAR(512) NOT NULL,
-			http_status INT NOT NULL,
-			runtime_kind VARCHAR(16) NOT NULL,
-			host_ms BIGINT NOT NULL,
-			trusted_ms BIGINT NOT NULL,
-			floor_ms BIGINT NOT NULL,
-			flagged BOOLEAN NOT NULL,
-			reason VARCHAR(64) NOT NULL,
-			verdict VARCHAR(32) NOT NULL,
-			nts_ms BIGINT NOT NULL,
-			nts_servers VARCHAR(512) NOT NULL,
-			config_key_id VARCHAR(32) NOT NULL,
-			platform_id VARCHAR(96) NOT NULL,
-			drift_ms BIGINT NOT NULL
-		)`,
-		indexes: []string{
-			"CREATE INDEX `clk_enclave_time` ON `clock_readings` (enclave_id, monitor_ms)",
-			"CREATE INDEX `clk_seq` ON `clock_readings` (seq)",
-		},
-	},
-	{
 		// Incident reports as received. A report is a claim; what the
 		// monitor did about it is in the reading and the action that
 		// followed.
 		name: "clock_incidents",
 		ddl: `CREATE TABLE ` + "`clock_incidents`" + ` (
-			id VARCHAR(96) PRIMARY KEY,
+			app VARCHAR(64) NOT NULL,
+			id VARCHAR(96) NOT NULL,
 			enclave_id VARCHAR(96) NOT NULL,
 			reason VARCHAR(64) NOT NULL,
 			host_ms BIGINT NOT NULL,
@@ -505,10 +426,11 @@ var baseTables = []tableDDL{
 			nonce VARCHAR(64) NOT NULL,
 			received_ms BIGINT NOT NULL,
 			known_enclave BOOLEAN NOT NULL,
-			remote_addr VARCHAR(96) NOT NULL
+			remote_addr VARCHAR(96) NOT NULL,
+			PRIMARY KEY (app, id)
 		)`,
 		indexes: []string{
-			"CREATE INDEX `clki_enclave_time` ON `clock_incidents` (enclave_id, received_ms)",
+			"CREATE INDEX `clki_enclave_time` ON `clock_incidents` (app, enclave_id, received_ms)",
 		},
 	},
 	{
@@ -516,7 +438,8 @@ var baseTables = []tableDDL{
 		// the ones the platform refused.
 		name: "clock_actions",
 		ddl: `CREATE TABLE ` + "`clock_actions`" + ` (
-			id VARCHAR(96) PRIMARY KEY,
+			app VARCHAR(64) NOT NULL,
+			id VARCHAR(96) NOT NULL,
 			enclave_id VARCHAR(96) NOT NULL,
 			op_kind VARCHAR(16) NOT NULL,
 			reason VARCHAR(255) NOT NULL,
@@ -525,17 +448,19 @@ var baseTables = []tableDDL{
 			applied BOOLEAN NOT NULL,
 			http_status INT NOT NULL,
 			error_text VARCHAR(512) NOT NULL,
-			at_ms BIGINT NOT NULL
+			at_ms BIGINT NOT NULL,
+			PRIMARY KEY (app, id)
 		)`,
 		indexes: []string{
-			"CREATE INDEX `clka_enclave_time` ON `clock_actions` (enclave_id, at_ms)",
+			"CREATE INDEX `clka_enclave_time` ON `clock_actions` (app, enclave_id, at_ms)",
 		},
 	},
 	{
 		// The current position on each enclave: the fleet view.
 		name: "clock_enclaves",
 		ddl: `CREATE TABLE ` + "`clock_enclaves`" + ` (
-			enclave_id VARCHAR(96) PRIMARY KEY,
+			app VARCHAR(64) NOT NULL,
+			enclave_id VARCHAR(96) NOT NULL,
 			name VARCHAR(160) NOT NULL,
 			tee_type VARCHAR(16) NOT NULL,
 			mgr_hostname VARCHAR(255) NOT NULL,
@@ -554,7 +479,8 @@ var baseTables = []tableDDL{
 			quarantined BOOLEAN NOT NULL,
 			quarantined_ms BIGINT NOT NULL,
 			quarantine_reason VARCHAR(255) NOT NULL,
-			updated_ms BIGINT NOT NULL
+			updated_ms BIGINT NOT NULL,
+			PRIMARY KEY (app, enclave_id)
 		)`,
 	},
 	{
@@ -563,13 +489,103 @@ var baseTables = []tableDDL{
 		// one is an alert, and the next clean poll a recovered alert.
 		name: "clock_vault_alerts",
 		ddl: `CREATE TABLE ` + "`clock_vault_alerts`" + ` (
-			enclave_id VARCHAR(96) PRIMARY KEY,
+			app VARCHAR(64) NOT NULL,
+			enclave_id VARCHAR(96) NOT NULL,
 			name VARCHAR(160) NOT NULL,
 			alert_event VARCHAR(48) NOT NULL,
 			reason VARCHAR(255) NOT NULL,
 			reading_id VARCHAR(96) NOT NULL,
 			raised_ms BIGINT NOT NULL,
-			updated_ms BIGINT NOT NULL
+			updated_ms BIGINT NOT NULL,
+			PRIMARY KEY (app, enclave_id)
+		)`,
+	},
+
+	// The trace. One commit a round writes it, for every app at once.
+	{
+		// One row per app, per check, per period: an hour, four hours or a
+		// day as the row ages (see internal/hours). done_bits and ok_bits
+		// hold one bit per five-minute round of the period; entries holds
+		// the rounds of the current hour only, and is empty once the hour
+		// has closed. source is empty for a row this monitor recorded, and
+		// names the version a converted row came from.
+		name: "app_hours",
+		ddl: `CREATE TABLE ` + "`app_hours`" + ` (
+			app VARCHAR(64) NOT NULL,
+			check_id VARCHAR(96) NOT NULL,
+			period_start BIGINT NOT NULL,
+			width_seconds BIGINT NOT NULL,
+			component_id VARCHAR(96) NOT NULL,
+			service_id VARCHAR(96) NOT NULL,
+			done_bits VARBINARY(64) NOT NULL,
+			ok_bits VARBINARY(64) NOT NULL,
+			attempts BIGINT NOT NULL,
+			up_count BIGINT NOT NULL,
+			degraded_count BIGINT NOT NULL,
+			down_count BIGINT NOT NULL,
+			error_count BIGINT NOT NULL,
+			maint_count BIGINT NOT NULL,
+			classes BLOB NOT NULL,
+			skipped BLOB NOT NULL,
+			latency_p50 BIGINT NOT NULL,
+			latency_p95 BIGINT NOT NULL,
+			latency_max BIGINT NOT NULL,
+			entries BLOB NOT NULL,
+			config_version BIGINT UNSIGNED NOT NULL,
+			source VARCHAR(32) NOT NULL,
+			PRIMARY KEY (app, check_id, period_start)
+		)`,
+		indexes: []string{
+			"CREATE INDEX `ah_service` ON `app_hours` (app, service_id, period_start)",
+			"CREATE INDEX `ah_age` ON `app_hours` (width_seconds, period_start)",
+		},
+	},
+	{
+		// One row per round for the current hour, then one per period as it
+		// ages, like app_hours. A round's row is its commit's description:
+		// when the round was, by the trusted clock, what the commit wrote,
+		// and the platform clock's reading of every enclave and vault in that
+		// round. ran_bits has one bit per round of the period: the rounds the
+		// monitor committed, which is what explains a gap in app_hours.
+		// Clock data is platform data, so every row is the instance's (app
+		// is empty).
+		name: "rounds",
+		ddl: `CREATE TABLE ` + "`rounds`" + ` (
+			app VARCHAR(64) NOT NULL,
+			period_start BIGINT NOT NULL,
+			width_seconds BIGINT NOT NULL,
+			ran_bits VARBINARY(64) NOT NULL,
+			trusted_ms BIGINT NOT NULL,
+			committed_ms BIGINT NOT NULL,
+			rows_written BIGINT NOT NULL,
+			rows_merged BIGINT NOT NULL,
+			rows_deleted BIGINT NOT NULL,
+			clock BLOB NOT NULL,
+			PRIMARY KEY (app, period_start)
+		)`,
+		indexes: []string{
+			"CREATE INDEX `rd_age` ON `rounds` (width_seconds, period_start)",
+		},
+	},
+	{
+		// The records this ledger was converted from: for each, its final
+		// root and version and the checkpoint signed over them when it was
+		// converted, so anyone holding evidence from the old record can check
+		// it, and the conversion, against that checkpoint.
+		name: "predecessors",
+		ddl: `CREATE TABLE ` + "`predecessors`" + ` (
+			app VARCHAR(64) NOT NULL,
+			record VARCHAR(160) NOT NULL,
+			source VARCHAR(32) NOT NULL,
+			final_root CHAR(64) NOT NULL,
+			final_version BIGINT UNSIGNED NOT NULL,
+			checkpoint BLOB NOT NULL,
+			converted_from BIGINT NOT NULL,
+			converted_to BIGINT NOT NULL,
+			rows_converted BIGINT NOT NULL,
+			digest CHAR(64) NOT NULL,
+			converted_at BIGINT NOT NULL,
+			PRIMARY KEY (app, record)
 		)`,
 	},
 }
@@ -584,7 +600,7 @@ type tableDDL struct {
 // table is itself a ledger commit, so a fresh monitor's first
 // transactions are the ones that bring its own catalogue into being.
 func (s *Store) Migrate() error {
-	return s.Do(func(tx *Tx) error {
+	return s.Unscoped().Do(func(tx *Tx) error {
 		existing, err := tx.Tables()
 		if err != nil {
 			return err
@@ -611,21 +627,21 @@ func (s *Store) Migrate() error {
 // as positional values, and a bundle that mislabels them is a bundle
 // nobody can check.
 var VerifiedColumns = map[string][]string{
-	"buckets": {"monitor_id", "width_seconds", "bucket_start", "component_id", "service_id",
-		"up_count", "degraded_count", "down_count", "error_count", "maint_count",
-		"latency_p50", "latency_p95", "latency_max", "verdict"},
-	"samples": {"id", "monitor_id", "monitor_version", "component_id", "service_id",
-		"vantage", "started_at", "duration_ms", "verdict", "failed_step",
-		"error_class", "detail", "steps", "captures", "manual", "in_maintenance", "pruned"},
-	"reading_windows": {"monitor_id", "window_start", "width_seconds", "component_id", "service_id",
-		"reading_count", "merkle_root", "scheme", "minutes", "created_at", "txid"},
-	"reports": {"id", "service_id", "period_from", "period_to", "label",
+	"app_hours": {"app", "check_id", "period_start", "width_seconds", "component_id", "service_id",
+		"done_bits", "ok_bits", "attempts", "up_count", "degraded_count", "down_count",
+		"error_count", "maint_count", "classes", "skipped", "latency_p50", "latency_p95",
+		"latency_max", "entries", "config_version", "source"},
+	"rounds": {"app", "period_start", "width_seconds", "ran_bits", "trusted_ms", "committed_ms",
+		"rows_written", "rows_merged", "rows_deleted", "clock"},
+	"predecessors": {"app", "record", "source", "final_root", "final_version", "checkpoint",
+		"converted_from", "converted_to", "rows_converted", "digest", "converted_at"},
+	"reports": {"app", "id", "service_id", "period_from", "period_to", "label",
 		"availability_ppm", "user_availability_ppm", "coverage_ppm",
 		"downtime_seconds", "outages", "evidence_hash", "evidence", "document",
 		"generated_at", "txid"},
-	"maintenance_windows": {"id", "service_id", "components", "class", "title",
+	"maintenance_windows": {"app", "id", "service_id", "components", "class", "title",
 		"description", "declared_at", "starts_at", "ends_at", "excluded",
 		"lead_time", "published", "cancelled", "txid"},
-	"incidents": {"id", "service_id", "title", "impact", "status", "components",
+	"incidents": {"app", "id", "service_id", "title", "impact", "status", "components",
 		"opened_at", "resolved_at", "auto", "trigger_samples", "txid"},
 }

@@ -4,10 +4,9 @@
 // Package probe runs the monitors on their schedule.
 //
 // The loop ticks once a second, works out which journeys are due, runs
-// them concurrently, and writes the tick's readings as one transaction.
-// One commit a second keeps the record's version count proportional to
-// time rather than to how many things are being watched, and it means a
-// reading and the state change it caused land together.
+// them concurrently, and hands the tick's readings to detection and to the
+// round they were taken in. Only a state change is a commit of its own; the
+// round's commit records the readings (see core.Rounds).
 //
 // Each monitor gets a deterministic phase offset from its own
 // identifier, so a hundred monitors on the same interval spread across
@@ -17,8 +16,6 @@ package probe
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/binary"
 	"log/slog"
 	"sync"
 	"time"
@@ -43,18 +40,21 @@ type Scheduler struct {
 	// Changes made through the API do not wait for it: the surface calls
 	// Reload directly.
 	ReloadInterval time.Duration
-	// RollupLag is how far behind the present the folder works, so it
-	// only folds intervals that are closed.
-	RollupLag time.Duration
-	// CheckpointInterval is how often a quiet monitor anchors itself.
+	// CheckpointInterval is how often the ledger is anchored.
 	CheckpointInterval time.Duration
-	// RetentionInterval is how often the retention policy runs.
-	RetentionInterval time.Duration
+	// Anchors makes this scheduler the one that signs the ledger's
+	// scheduled checkpoints and reclaims its history behind them. The ledger
+	// is the instance's, so only the instance's scheduler does; an app's
+	// scheduler runs its checks.
+	Anchors bool
 	// Shared, when set, is a limit every scheduler of the instance draws
 	// from as well as its own Workers. On the shared platform instance
 	// each app has a scheduler of its own; this keeps one app with many
 	// slow journeys from taking every slot the machine has.
 	Shared chan struct{}
+
+	// AfterCheckpoint runs after each scheduled checkpoint, to publish it.
+	AfterCheckpoint func()
 
 	mu       sync.Mutex
 	monitors []model.Monitor
@@ -66,9 +66,8 @@ func New(mon *core.Monitor, log *slog.Logger) *Scheduler {
 	return &Scheduler{
 		mon: mon, engine: mon.Engine(), log: log,
 		Workers: 16, Tick: time.Second, ReloadInterval: 30 * time.Second,
-		RollupLag: core.DefaultCommitLag, CheckpointInterval: 6 * time.Hour,
-		RetentionInterval: 6 * time.Hour,
-		lastRun:           map[string]int64{},
+		CheckpointInterval: 6 * time.Hour, Anchors: true,
+		lastRun: map[string]int64{},
 	}
 }
 
@@ -80,13 +79,8 @@ func (s *Scheduler) Run(ctx context.Context) {
 	defer ticker.Stop()
 	reload := time.NewTicker(s.ReloadInterval)
 	defer reload.Stop()
-	// A window is committed within this tick of its lag running out.
-	fold := time.NewTicker(15 * time.Second)
-	defer fold.Stop()
 	anchor := time.NewTicker(s.CheckpointInterval)
 	defer anchor.Stop()
-	retain := time.NewTicker(s.RetentionInterval)
-	defer retain.Stop()
 
 	for {
 		select {
@@ -94,16 +88,18 @@ func (s *Scheduler) Run(ctx context.Context) {
 			return
 		case <-reload.C:
 			s.reload()
-		case <-fold.C:
-			s.fold()
 		case <-anchor.C:
+			if !s.Anchors {
+				continue
+			}
 			if _, err := s.mon.IssueCheckpoint(core.ReasonScheduled); err != nil {
 				s.log.Error("could not anchor the state", "error", err)
 				continue
 			}
 			s.reclaim()
-		case <-retain.C:
-			s.prune()
+			if s.AfterCheckpoint != nil {
+				s.AfterCheckpoint()
+			}
 		case now := <-ticker.C:
 			s.tick(ctx, now.Unix())
 		}
@@ -242,10 +238,7 @@ func (s *Scheduler) due(now int64) []model.Monitor {
 	return out
 }
 
-func offsetOf(id string, interval int64) int64 {
-	sum := sha256.Sum256([]byte(id))
-	return int64(binary.BigEndian.Uint64(sum[:8])%uint64(interval)) % interval
-}
+func offsetOf(id string, interval int64) int64 { return model.PhaseOffset(id, interval) }
 
 // Reload re-reads the monitor definitions.
 //
@@ -264,20 +257,6 @@ func (s *Scheduler) reload() {
 	s.mu.Lock()
 	s.monitors = monitors
 	s.mu.Unlock()
-}
-
-func (s *Scheduler) fold() {
-	before := time.Now().Add(-s.RollupLag).Unix()
-	if _, err := s.mon.Fold(before); err != nil {
-		s.log.Error("could not fold the readings", "error", err)
-	}
-}
-
-func (s *Scheduler) prune() {
-	p := systemPrincipal(s.mon)
-	if _, err := s.mon.PruneSamples(p, 0); err != nil {
-		s.log.Error("could not apply the retention policy", "error", err)
-	}
 }
 
 // reclaim lets go of the ledger history behind the newest checkpoint that

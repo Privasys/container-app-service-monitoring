@@ -45,13 +45,12 @@ type Options struct {
 	DataDir string
 	// CheckpointInterval is how often a quiet monitor anchors itself.
 	CheckpointInterval time.Duration
-	// ReadingWindow is how much of the readings one ledger transaction
-	// commits. It divides an hour into whole minutes; five minutes when
-	// unset.
-	ReadingWindow time.Duration
-	// CommitLag is how long after a window closes the scheduler commits it,
-	// so a page can say when a figure becomes checkable.
+	// CommitLag is how long after a round closes it is committed, so a page
+	// can say when a figure becomes checkable.
 	CommitLag time.Duration
+	// Rounds receives the readings for the round's commit. Nil records
+	// none (a monitor with nothing to trace).
+	Rounds RoundSink
 	// CommitmentSource records whether the ledger key was delivered or
 	// derived, for the health document.
 	CommitmentSource string
@@ -78,9 +77,10 @@ type Monitor struct {
 	// depend on the transport.
 	hooks Hooks
 
-	// rawSince is when the raw log received its first reading, once known.
-	// Guarded by the store's lock, like everything read inside Do.
-	rawSince int64
+	// recent is the last few readings of each check, with their detail,
+	// for the explorer. It is memory only.
+	recentMu sync.Mutex
+	recent   map[string][]model.Sample
 }
 
 // Hooks lets the surrounding process observe what the core decides
@@ -140,22 +140,27 @@ type PlatformClock struct {
 	AllowDebugImages bool `json:"allow_debug_images,omitempty"`
 }
 
+// InstanceTenant names the instance's own rows in an envelope when it has
+// not been configured for a tenant yet.
+const InstanceTenant = "instance"
+
 // Defaults for a configuration that did not say.
 const (
 	DefaultRawRetentionDays    = 90
-	DefaultReadingWindow       = 5 * time.Minute
 	DefaultCommitLag           = 45 * time.Second
 	DefaultMaintenanceLeadTime = int64(24 * 60 * 60)
 	DefaultCoverageFloorPPM    = int64(990_000)
 )
 
-// New builds a monitor over an open store.
+// New builds a monitor over an open store. The monitor works through the
+// store's view for its tenant (the app it watches, or "" for the
+// instance's own), so it reads and writes that app's rows only.
 func New(st *store.Store, mat *keys.Material, vault *secrets.Vault, egress *journey.Allowlist, opts Options) *Monitor {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	if opts.ReadingWindow < time.Minute || opts.ReadingWindow%time.Minute != 0 || time.Hour%opts.ReadingWindow != 0 {
-		opts.ReadingWindow = DefaultReadingWindow
+	if !st.IsScoped() || st.App() != opts.Tenant {
+		st = st.Scoped(opts.Tenant)
 	}
 	if opts.CommitLag <= 0 {
 		opts.CommitLag = DefaultCommitLag
@@ -222,8 +227,6 @@ var pkColumns = map[string][]string{
 	"monitor_versions":    {"monitor_id", "version"},
 	"schedules":           {"id"},
 	"objectives":          {"id"},
-	"samples":             {"id"},
-	"buckets":             {"monitor_id", "width_seconds", "bucket_start"},
 	"incidents":           {"id"},
 	"incident_updates":    {"id"},
 	"maintenance_windows": {"id"},
@@ -231,13 +234,11 @@ var pkColumns = map[string][]string{
 	"alerts":              {"id"},
 	"alert_deliveries":    {"id"},
 	"reports":             {"id"},
-	"reading_windows":     {"monitor_id", "window_start"},
 	"runtime_events":      {"id"},
 	"states":              {"subject"},
 	"prune_marks":         {"txid", "idx"},
 	"registry":            {"k"},
 	"tx_refs":             {"txid", "idx"},
-	"clock_readings":      {"id"},
 	"clock_incidents":     {"id"},
 	"clock_actions":       {"id"},
 	"clock_enclaves":      {"enclave_id"},
@@ -250,6 +251,14 @@ var pkColumns = map[string][]string{
 func (m *Monitor) commit(tx *store.Tx, env model.Envelope, ops []model.WriteOp) (*model.Transaction, error) {
 	if env.Tenant == "" {
 		env.Tenant = m.opts.Tenant
+	}
+	if env.Tenant == "" {
+		// The instance's own rows: the tenant it was configured for, or the
+		// instance itself before that.
+		env.Tenant = m.Config().Tenant
+		if env.Tenant == "" {
+			env.Tenant = InstanceTenant
+		}
 	}
 	if env.Timestamp == 0 {
 		env.Timestamp = m.Now()
@@ -300,7 +309,7 @@ func (m *Monitor) commit(tx *store.Tx, env model.Envelope, ops []model.WriteOp) 
 		objectID = env.ObjectIDs[0]
 	}
 	if err := tx.Exec(store.Insert("transactions", map[string]any{
-		"txid": txid, "tenant": env.Tenant, "kind": env.Kind,
+		"app": tx.App(), "txid": txid, "tenant": env.Tenant, "kind": env.Kind,
 		"service_id": env.Service, "object_id": objectID,
 		"author_sub": env.Author.Sub, "author_display": env.Author.Display,
 		"author_role": env.Author.Role, "summary": clip(env.Summary(), 255),
@@ -356,7 +365,11 @@ func (m *Monitor) applyOne(tx *store.Tx, txid string, op model.WriteOp) error {
 			return fmt.Errorf("key column %q is missing", col)
 		}
 	}
-	clauses := make([]string, 0, len(keyCols))
+	// Every row is the app's: the key is the app's, whatever the write set
+	// says, so an action can only ever touch its own app's rows.
+	key["app"] = tx.App()
+	clauses := make([]string, 0, len(keyCols)+1)
+	clauses = append(clauses, tx.Mine())
 	for _, col := range keyCols {
 		clauses = append(clauses, store.Ident(col)+" = "+store.Lit(key[col]))
 	}
@@ -420,7 +433,7 @@ func substitute(v any, txid string) any {
 }
 
 func (m *Monitor) transactionByID(tx *store.Tx, txid string) (*model.Transaction, error) {
-	row, err := tx.QueryOne("SELECT * FROM `transactions` WHERE txid = " + store.Lit(txid))
+	row, err := tx.QueryOne("SELECT * FROM `transactions` WHERE " + tx.Mine() + " AND txid = " + store.Lit(txid))
 	if err != nil || row == nil {
 		return nil, err
 	}
