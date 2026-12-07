@@ -111,7 +111,7 @@ func (m *Monitor) RecordSamples(samples []model.Sample) (*model.Transaction, []A
 				continue
 			}
 			attempts = append(attempts, RoundAttempt{
-				App: m.opts.Tenant, Check: s.MonitorID, Component: s.ComponentID, Service: s.ServiceID,
+				App: m.App(), Check: s.MonitorID, Component: s.ComponentID, Service: s.ServiceID,
 				ConfigVersion: s.MonitorVersion,
 				Attempt: hours.Attempt{
 					At: s.StartedAt, Verdict: s.Verdict, LatencyMs: int64(s.DurationMs),

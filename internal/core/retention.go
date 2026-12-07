@@ -62,7 +62,7 @@ func (m *Monitor) ReclaimStorage(p *auth.Principal, beforeVersion uint64) (int64
 	if !p.Can(auth.PermRetention) {
 		return 0, fmt.Errorf("%s may not reclaim storage", p.Acting)
 	}
-	if m.opts.Tenant != "" {
+	if m.App() != "" {
 		return 0, errNotTheInstance
 	}
 	var removed int64
@@ -115,7 +115,7 @@ func (m *Monitor) ReclaimBehindPublished(p *auth.Principal) (*ReclaimResult, err
 	if !p.Can(auth.PermRetention) {
 		return nil, fmt.Errorf("%s may not reclaim storage", p.Acting)
 	}
-	if m.opts.Tenant != "" {
+	if m.App() != "" {
 		return nil, errNotTheInstance
 	}
 	horizon := m.Now() - int64(m.opts.CheckpointInterval/time.Second)

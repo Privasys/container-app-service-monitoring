@@ -115,7 +115,7 @@ func NewRounds(st *store.Store, now func() time.Time, log *slog.Logger) *Rounds 
 func (r *Rounds) Register(m *Monitor) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.sources[m.opts.Tenant] = m
+	r.sources[m.App()] = m
 }
 
 // Unregister takes an app out of the rounds.
@@ -1209,7 +1209,7 @@ func abs64(v int64) int64 {
 // commit, and its detection counters: what happens when the app is deleted
 // from the platform. The instance's own rows are never purged.
 func (m *Monitor) Purge() (int64, error) {
-	if m.opts.Tenant == "" {
+	if m.App() == "" {
 		return 0, fmt.Errorf("core: the instance's own rows are not purged")
 	}
 	var removed int64

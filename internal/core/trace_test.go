@@ -303,3 +303,27 @@ func TestAMergeWithAnUnexplainedGapIsRefused(t *testing.T) {
 		t.Fatalf("the next four hours, with no gap, should merge, got %d four-hour rows", four)
 	}
 }
+
+// Configuring the instance for a tenant name does not move its rows: what it
+// records is still the instance's, and it still anchors the ledger.
+func TestTheInstanceKeepsItsRowsWhenConfiguredForATenant(t *testing.T) {
+	h := newInstanceHarness(t)
+	if _, err := h.mon.Configure(auth.System("dev"), core.ConfigureRequest{Tenant: "dev"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	h.record(10, model.VerdictUp)
+	h.fold()
+	got, err := h.mon.Buckets(h.service.ID, core.WidthHour, h.now-3600, h.now)
+	if err != nil || len(got) == 0 {
+		t.Fatalf("the configured instance recorded nothing: %v %v", got, err)
+	}
+	cp, err := h.mon.IssueCheckpoint(core.ReasonManual)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := auth.System("dev")
+	p.Grant(auth.PermRetention)
+	if _, err := h.mon.ReclaimStorage(p, cp.Checkpoint.Version); err != nil {
+		t.Fatalf("the configured instance may not reclaim its ledger: %v", err)
+	}
+}

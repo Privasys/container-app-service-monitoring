@@ -178,6 +178,11 @@ func New(st *store.Store, mat *keys.Material, vault *secrets.Vault, egress *jour
 	return m
 }
 
+// App is the app whose rows this monitor reads and writes: the tenant it
+// was built for, or "" for the instance's own. It is fixed when the monitor
+// is built; configuring the instance for a tenant name does not change it.
+func (m *Monitor) App() string { return m.st.App() }
+
 // SetHooks installs the notification hooks.
 func (m *Monitor) SetHooks(h Hooks) { m.hooks = h }
 
