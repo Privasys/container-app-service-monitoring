@@ -189,6 +189,18 @@ func (s *Server) publicBucketEvidence(w http.ResponseWriter, r *http.Request) {
 	// The evidence surface is anonymous by design, and it is a proof
 	// about a public figure. It carries no personal data: a folded
 	// interval is counts and latencies.
+	// Only a check of a public service is proven to anyone who asks.
+	mon, err := s.pmon(r).Monitor(monitorID)
+	if err == nil && mon != nil {
+		var svc *model.Service
+		if svc, err = s.pmon(r).Service(mon.ServiceID); err == nil && (svc == nil || svc.Visibility != model.VisibilityPublic) {
+			mon = nil
+		}
+	}
+	if err != nil || mon == nil {
+		writePublicJSON(w, http.StatusNotFound, map[string]any{"error": "no public check by that id"})
+		return
+	}
 	p := auth.Anonymous(s.pmon(r).Config().Tenant)
 	p.Grant(auth.PermProofs, auth.PermCheckpoints)
 	bundle, err := s.pmon(r).BucketEvidence(p, monitorID, width, start)

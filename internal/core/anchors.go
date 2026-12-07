@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	ledger "github.com/Privasys/immutable-ledger/ledger"
@@ -171,6 +172,38 @@ func (m *Monitor) anchorCurrentState(tx *store.Tx) (*model.SignedCheckpoint, err
 	return latestCheckpoint(tx)
 }
 
+// evidenceCheckpointEvery bounds how often evidence asked for, by anyone,
+// anonymous readers of a status page included, makes the monitor sign a
+// checkpoint: at most once a round, ledger-wide.
+const evidenceCheckpointEvery = int64(300)
+
+// anchorForEvidence is the checkpoint a bundle carries: the latest one when
+// it covers the current state or is less than a round old, and otherwise a
+// new one. A bundle read at a later version than its checkpoint says so, and
+// its reader compares it with a checkpoint they hold. While signing is
+// halted, the latest one is used.
+func (m *Monitor) anchorForEvidence(tx *store.Tx) (*model.SignedCheckpoint, error) {
+	latest, err := latestCheckpoint(tx)
+	if err != nil {
+		return nil, err
+	}
+	_, version := tx.Root()
+	if latest != nil && (latest.Checkpoint.Version == version || m.Now()-latest.Checkpoint.IssuedAt < evidenceCheckpointEvery) {
+		return latest, nil
+	}
+	signed, err := m.issueCheckpoint(tx, ReasonEvent)
+	if errors.Is(err, ErrSigningHalted) {
+		return latest, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if signed != nil {
+		return signed, nil
+	}
+	return latest, nil
+}
+
 // checkpointSummary describes the state a checkpoint covers. The ledger
 // holds every app, and a checkpoint is the instance's, so the summary says
 // nothing about any app: the last transaction's number across the ledger,
@@ -297,11 +330,11 @@ func (m *Monitor) evidence(tx *store.Tx, table string, pk []any, statement strin
 // evidenceOf is evidence for a row that holds the interval named, which the
 // bundle carries and its signature covers.
 func (m *Monitor) evidenceOf(tx *store.Tx, table string, pk []any, statement string, interval *model.Bucket) (*model.EvidenceBundle, error) {
-	// Anchor first. Issuing a checkpoint moves no version, so after this
-	// the state the row is read at is exactly the state the checkpoint
-	// attests, and the bundle verifies end to end without asking the
-	// monitor for anything else.
-	anchor, err := m.anchorCurrentState(tx)
+	// Anchor first. Issuing a checkpoint moves no version, so when one is
+	// issued the state the row is read at is exactly the state it attests.
+	// A request signs at most one checkpoint a round (anchorForEvidence), so
+	// an anonymous reader cannot make the monitor sign at will.
+	anchor, err := m.anchorForEvidence(tx)
 	if err != nil {
 		return nil, err
 	}

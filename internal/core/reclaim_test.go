@@ -56,6 +56,8 @@ func TestReclaimRunsOnlyBehindACheckpointPublishedForAFullInterval(t *testing.T)
 	}); err != nil {
 		t.Fatalf("the lineage from the anchor no longer folds: %v", err)
 	}
+	// A round later, the evidence signs a checkpoint of its own state.
+	h.now += 301
 	bundle, err := h.mon.BucketEvidence(p, h.monitor.ID, 300, start)
 	if err != nil {
 		t.Fatal(err)
