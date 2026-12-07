@@ -57,11 +57,24 @@ type Store struct {
 	dir     string
 	closed  bool
 	ck      [32]byte
+
+	// compacting counts the compactions running outside mu (see
+	// compactHistory); Close waits for them, and cancels the ones not yet
+	// started through closing.
+	compacting sync.WaitGroup
+	closing    context.Context
+	cancel     context.CancelFunc
 }
 
 // Open opens (or creates) the register's store under dir with the given
 // commitment key.
 func Open(dir string, ck [32]byte) (*Store, error) {
+	return open(dir, ck, false)
+}
+
+// open is Open, and lets the tests that build a long history skip the
+// per-commit sync.
+func open(dir string, ck [32]byte, noSync bool) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("store: data directory: %w", err)
 	}
@@ -72,6 +85,7 @@ func Open(dir string, ck [32]byte) (*Store, error) {
 		// engineers, so the engine's chatter is discarded and only its
 		// failures reach the caller as errors.
 		Pebble: &pebble.Options{Logger: quietLogger{}, FileCache: sharedFileCache()},
+		NoSync: noSync,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("store: open backend: %w", err)
@@ -95,6 +109,7 @@ func Open(dir string, ck [32]byte) (*Store, error) {
 		backend.Close()
 		return nil, fmt.Errorf("store: open sql layer: %w", err)
 	}
+	closing, cancel := context.WithCancel(context.Background())
 	return &Store{
 		led:     led,
 		sql:     sqlStore,
@@ -102,6 +117,8 @@ func Open(dir string, ck [32]byte) (*Store, error) {
 		backend: backend,
 		dir:     dir,
 		ck:      ck,
+		closing: closing,
+		cancel:  cancel,
 	}, nil
 }
 
@@ -153,6 +170,10 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.closed = true
+	// A reclaim compacts outside the lock; the ones not started yet are
+	// cancelled, and the backend closes once the running one is done.
+	s.cancel()
+	s.compacting.Wait()
 	return s.backend.Close()
 }
 
@@ -164,6 +185,12 @@ func (s *Store) Dir() string { return s.dir }
 func (s *Store) Do(fn func(*Tx) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// A reclaim runs beside the loop and may still be finishing when the
+	// store closes at shutdown; it gets an error rather than a storage
+	// engine that panics on a closed database.
+	if s.closed {
+		return ErrClosed
+	}
 	// One session for the whole block. A SQL transaction is session
 	// state, so a fresh context per statement would silently discard
 	// BEGIN and commit each statement on its own.
