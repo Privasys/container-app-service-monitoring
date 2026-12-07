@@ -52,6 +52,10 @@ const (
 	// check that neither passed nor failed, which the reader settles with
 	// a checkpoint they hold. --allow-open turns it into exitPass.
 	exitOpen = 2
+	// exitUsage is a command line the tool could not run: no command or
+	// file, an unknown command, or a flag it could not read. It verified
+	// nothing, so it must never be mistaken for a result (EX_USAGE).
+	exitUsage = 64
 )
 
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
@@ -61,9 +65,15 @@ func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) < 2 {
 		usage()
-		return exitOpen
+		return exitUsage
 	}
 	command, path := args[0], args[1]
+	switch command {
+	case "bundle", "reading", "chain", "lineage", "continuity", "report":
+	default:
+		usage()
+		return exitUsage
+	}
 
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -83,7 +93,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	unconfirmed := flags.Bool("unconfirmed-key", false, "use the key without confirming it, and say so")
 	allowOpen := flags.Bool("allow-open", false, "exit 0, not 2, when no check failed and some are OPEN; they are still printed as OPEN")
 	if err := flags.Parse(args[2:]); err != nil {
-		return exitOpen
+		return exitUsage
 	}
 	fail := func(err error) int {
 		if !*quiet {
@@ -124,7 +134,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		checks, err = verifyReport(path, pub)
 	default:
 		usage()
-		return exitOpen
+		return exitUsage
 	}
 	if err != nil {
 		return fail(err)

@@ -88,3 +88,19 @@ func TestAnOpenCheckIsNotAPass(t *testing.T) {
 		t.Fatalf("the bundle's anchor is not OPEN: %s", out.String())
 	}
 }
+
+// A command line the tool could not run verified nothing, so it has its own
+// code, never the one an open result gets.
+func TestAUsageErrorIsNotAnOpenResult(t *testing.T) {
+	for _, args := range [][]string{
+		{},
+		{"bundle"},
+		{"bunlde", "file.json"},
+		{"bundle", "file.json", "--no-such-flag"},
+	} {
+		var out, errOut bytes.Buffer
+		if code := run(args, &out, &errOut); code != exitUsage {
+			t.Fatalf("%v: exit %d, want %d", args, code, exitUsage)
+		}
+	}
+}

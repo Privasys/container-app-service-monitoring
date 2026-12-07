@@ -16,6 +16,7 @@ Every check `monitor-verify` runs is printed as PASS, FAIL or OPEN, followed by 
 - FAIL: refuted. The run exits 1, whatever else it found.
 - OPEN: neither established nor refuted by the file alone. Today the one OPEN check is a bundle read at a later version than the checkpoint it carries (the monitor signs at most one checkpoint a round): you settle it with a checkpoint you hold for that version. A run with no failure and at least one OPEN check exits 2. With `--allow-open` it exits 0, and still prints OPEN: an OPEN check is never shown or counted as a pass.
 - A run where everything passed exits 0.
+- A command line the tool could not run (no command or file, an unknown command, or a flag it could not read) exits 64. It verified nothing, so it is never confused with a result, OPEN included.
 
 ## Getting the key
 
