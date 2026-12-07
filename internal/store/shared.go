@@ -669,3 +669,49 @@ func hashKV(h io.Writer, k, v []byte) {
 	h.Write(n[:])
 	h.Write(v)
 }
+
+// Metrics returns the storage engine's own figures: bytes written through
+// the write-ahead log, live table bytes and so on, for the cost model and
+// the census.
+func (sh *Shared) Metrics() *pebble.Metrics { return sh.db.Metrics() }
+
+// SpaceBytes adds up the keys and values a space holds: what the record
+// keeps, before the engine's compression.
+func (sh *Shared) SpaceBytes(sp Space) (keys, bytes int64, err error) {
+	keys, bytes, _, err = digestOf(sh.db, sp.prefix, sp.upper(), len(sp.prefix))
+	return keys, bytes, err
+}
+
+// CompactAll compacts the whole database, so its size on disk is what it
+// keeps rather than what it wrote.
+func (sh *Shared) CompactAll() error {
+	return sh.db.Compact(context.Background(), []byte{0}, []byte{0xff, 0xff}, true)
+}
+
+// SpaceBreakdown adds up a space's keys and bytes by the first byte of the
+// key: the ledger's records, the SQL layer's scan keyspace and indexes, the
+// checkpoints, and so on.
+func (sh *Shared) SpaceBreakdown(sp Space) (map[byte][2]int64, error) {
+	it, err := sh.db.NewIter(&pebble.IterOptions{LowerBound: sp.prefix, UpperBound: sp.upper()})
+	if err != nil {
+		return nil, err
+	}
+	defer it.Close()
+	out := map[byte][2]int64{}
+	for valid := it.First(); valid; valid = it.Next() {
+		k := it.Key()[len(sp.prefix):]
+		v, err := it.ValueAndErr()
+		if err != nil {
+			return nil, err
+		}
+		var tag byte
+		if len(k) > 0 {
+			tag = k[0]
+		}
+		c := out[tag]
+		c[0]++
+		c[1] += int64(len(k) + len(v))
+		out[tag] = c
+	}
+	return out, it.Error()
+}

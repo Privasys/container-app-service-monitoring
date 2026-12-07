@@ -508,7 +508,10 @@ var baseTables = []tableDDL{
 		// hold one bit per five-minute round of the period; entries holds
 		// the rounds of the current hour only, and is empty once the hour
 		// has closed. source is empty for a row this monitor recorded, and
-		// names the version a converted row came from.
+		// names the version a converted row came from. The table has no
+		// index besides its key: an index entry costs about as much as the
+		// row's tree nodes, and every read is of one app's rows, which the
+		// key already orders.
 		name: "app_hours",
 		ddl: `CREATE TABLE ` + "`app_hours`" + ` (
 			app VARCHAR(64) NOT NULL,
@@ -535,10 +538,6 @@ var baseTables = []tableDDL{
 			source VARCHAR(32) NOT NULL,
 			PRIMARY KEY (app, check_id, period_start)
 		)`,
-		indexes: []string{
-			"CREATE INDEX `ah_service` ON `app_hours` (app, service_id, period_start)",
-			"CREATE INDEX `ah_age` ON `app_hours` (width_seconds, period_start)",
-		},
 	},
 	{
 		// One row per round for the current hour, then one per period as it
@@ -563,9 +562,6 @@ var baseTables = []tableDDL{
 			clock BLOB NOT NULL,
 			PRIMARY KEY (app, period_start)
 		)`,
-		indexes: []string{
-			"CREATE INDEX `rd_age` ON `rounds` (width_seconds, period_start)",
-		},
 	},
 	{
 		// The records this ledger was converted from: for each, its final

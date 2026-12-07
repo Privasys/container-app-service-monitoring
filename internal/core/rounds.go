@@ -66,7 +66,16 @@ type Rounds struct {
 	refused  map[string]bool
 	// swept is set once the rows a stop left open have been looked for.
 	swept bool
+	// layout is, per check, the start and width of each of its rows in time
+	// order, read once from the ledger and then kept in step: what the
+	// ageing looks at to find what is due without an index.
+	layout map[rowKey][]span
+	// ageFrom is where the next commit's ageing starts in the list of
+	// checks, so a budget that runs out is shared fairly.
+	ageFrom int
 }
+
+type span struct{ start, width int64 }
 
 type attemptKey struct {
 	app, check string
@@ -96,7 +105,7 @@ func NewRounds(st *store.Store, now func() time.Time, log *slog.Logger) *Rounds 
 		st: st.Unscoped(), log: log, now: now,
 		Lag: DefaultCommitLag, MaxMerges: DefaultMaxMerges,
 		sources: map[string]*Monitor{}, pending: map[attemptKey][]RoundAttempt{},
-		clock: map[int64]*clockRound{}, current: map[rowKey]*hours.Row{},
+		clock: map[int64]*clockRound{}, current: map[rowKey]*hours.Row{}, layout: map[rowKey][]span{},
 		stored: map[rowKey]bool{}, refused: map[string]bool{},
 	}
 }
@@ -124,6 +133,11 @@ func (r *Rounds) Unregister(app string) {
 		if k.app == app {
 			delete(r.current, k)
 			delete(r.stored, k)
+		}
+	}
+	for k := range r.layout {
+		if k.app == app {
+			delete(r.layout, k)
 		}
 	}
 	r.commitMu.Unlock()
@@ -412,7 +426,7 @@ func (r *Rounds) Commit(round int64, stopping bool) (*RoundResult, error) {
 
 		// Rows of an hour that has ended are closed first, the ones in the
 		// cache and the ones a restart left open.
-		if err := r.closeEarlier(tx, hourStart, changed, closed, &res.Written); err != nil {
+		if err := r.closeEarlier(tx, checks, hourStart, closed, &res.Written); err != nil {
 			return err
 		}
 
@@ -445,6 +459,9 @@ func (r *Rounds) Commit(round int64, stopping bool) (*RoundResult, error) {
 			if err := writeRow(tx, row, stored); err != nil {
 				return err
 			}
+			if !stored {
+				r.layoutAdd(k, row.Start, row.Width)
+			}
 			changed[k] = row
 			res.Written++
 		}
@@ -472,24 +489,22 @@ func (r *Rounds) Commit(round int64, stopping bool) (*RoundResult, error) {
 		return nil
 	})
 	if err != nil {
+		// What the cache says of the rows' layout may now be ahead of the
+		// ledger: it is read again when next needed.
+		r.layout = map[rowKey][]span{}
 		return nil, err
 	}
 	res.Version = version
 
-	for k, row := range changed {
-		if closed[k] {
-			delete(r.current, k)
-			delete(r.stored, k)
-			continue
-		}
-		r.current[k] = row
-		r.stored[k] = true
-	}
 	for k := range closed {
 		if _, still := changed[k]; !still {
 			delete(r.current, k)
 			delete(r.stored, k)
 		}
+	}
+	for k, row := range changed {
+		r.current[k] = row
+		r.stored[k] = true
 	}
 	r.mu.Lock()
 	r.last, r.loaded = round, true
@@ -570,7 +585,7 @@ func (r *Rounds) currentRow(tx *store.Tx, k rowKey, hourStart int64) (*hours.Row
 // closeEarlier closes the hour rows that are still open from an hour before
 // hourStart: those the cache holds, and, once after a start, any the ledger
 // holds from the last two days.
-func (r *Rounds) closeEarlier(tx *store.Tx, hourStart int64, changed map[rowKey]*hours.Row, closed map[rowKey]bool, written *int) error {
+func (r *Rounds) closeEarlier(tx *store.Tx, checks []traced, hourStart int64, closed map[rowKey]bool, written *int) error {
 	open := map[rowKey]*hours.Row{}
 	for k, row := range r.current {
 		if row.Start < hourStart && len(row.Entries) > 0 {
@@ -579,12 +594,21 @@ func (r *Rounds) closeEarlier(tx *store.Tx, hourStart int64, changed map[rowKey]
 	}
 	var rows []store.Row
 	if !r.swept {
-		var err error
-		rows, err = tx.Query("SELECT * FROM `app_hours` WHERE width_seconds = " + store.Lit(hours.Hour) +
-			" AND period_start >= " + store.Lit(hourStart-2*hours.Day) +
-			" AND period_start < " + store.Lit(hourStart))
-		if err != nil {
-			return err
+		// Once after a start: each check's last two days, a range of the
+		// key, for hours a stop left open.
+		for _, c := range checks {
+			found, err := tx.Query("SELECT * FROM `app_hours` WHERE app = " + store.Lit(c.app) +
+				" AND check_id = " + store.Lit(c.mon.ID) +
+				" AND period_start >= " + store.Lit(hourStart-2*hours.Day) +
+				" AND period_start < " + store.Lit(hourStart))
+			if err != nil {
+				return err
+			}
+			for _, f := range found {
+				if f.Int("width_seconds") == hours.Hour {
+					rows = append(rows, f)
+				}
+			}
 		}
 		r.swept = true
 	}
@@ -623,7 +647,6 @@ func (r *Rounds) closeEarlier(tx *store.Tx, hourStart int64, changed map[rowKey]
 		if err := writeRow(tx, row, true); err != nil {
 			return err
 		}
-		changed[k] = row
 		closed[k] = true
 		*written++
 	}
@@ -796,137 +819,203 @@ func upsertClockEnclave(tx *store.Tx, st model.ClockEnclave) error {
 
 // -- ageing -----------------------------------------------------------------
 
+// layoutOf returns a check's rows in time order, read from the ledger on
+// first need. The table has no index besides its key: a check's rows are a
+// range of the key, and what is due is always at the start of that range
+// (day rows, then four-hour rows, then hour rows, oldest first).
+func (r *Rounds) layoutOf(tx *store.Tx, k rowKey) ([]span, error) {
+	if l, ok := r.layout[k]; ok {
+		return l, nil
+	}
+	rows, err := tx.Query("SELECT period_start, width_seconds FROM `app_hours` WHERE app = " + store.Lit(k.app) +
+		" AND check_id = " + store.Lit(k.check) + " ORDER BY period_start")
+	if err != nil {
+		return nil, err
+	}
+	l := make([]span, 0, len(rows))
+	for _, row := range rows {
+		l = append(l, span{row.Int("period_start"), row.Int("width_seconds")})
+	}
+	r.layout[k] = l
+	return l, nil
+}
+
+func (r *Rounds) layoutAdd(k rowKey, start, width int64) {
+	l, ok := r.layout[k]
+	if !ok {
+		return
+	}
+	i := sort.Search(len(l), func(i int) bool { return l[i].start >= start })
+	if i < len(l) && l[i].start == start {
+		l[i].width = width
+		return
+	}
+	l = append(l, span{})
+	copy(l[i+1:], l[i:])
+	l[i] = span{start, width}
+	r.layout[k] = l
+}
+
+func (r *Rounds) layoutRemove(k rowKey, from, to int64) {
+	l, ok := r.layout[k]
+	if !ok {
+		return
+	}
+	out := l[:0]
+	for _, sp := range l {
+		if sp.start < from || sp.start >= to {
+			out = append(out, sp)
+		}
+	}
+	r.layout[k] = out
+}
+
 // age does the merges and deletions that are due, up to MaxMerges, oldest
-// first. A merge that its sources refuse (a gap nobody can explain) is
-// logged once and left: the rows stay as they are, and nothing is guessed.
+// first within each check. A merge its sources refuse (a gap nobody can
+// explain) is logged once and left: the rows stay as they are, and nothing
+// is guessed.
 func (r *Rounds) age(tx *store.Tx, now, round int64) (merged, deleted int, err error) {
 	budget := r.MaxMerges
 	if budget <= 0 {
 		budget = DefaultMaxMerges
 	}
-	steps := []struct {
-		from, to int64
-		cutoff   int64
-	}{
-		{hours.Hour, hours.FourHours, hours.Floor(now-hours.HourRowsFor, hours.FourHours)},
-		{hours.FourHours, hours.Day, hours.Floor(now-hours.FourHourRowsFor, hours.Day)},
+	// Every check ages, a retired one too: its rows are history.
+	rows, err := tx.Query("SELECT app, id FROM `monitors` ORDER BY app, id")
+	if err != nil {
+		return 0, 0, err
 	}
-	for _, step := range steps {
-		if budget <= 0 {
-			break
-		}
-		n, d, err := r.mergeTrace(tx, step.from, step.to, step.cutoff, now, budget)
+	if r.ageFrom >= len(rows) {
+		r.ageFrom = 0
+	}
+	for i := 0; i < len(rows) && budget > 0; i++ {
+		row := rows[(r.ageFrom+i)%len(rows)]
+		k := rowKey{row.Str("app"), row.Str("id")}
+		n, d, err := r.ageCheck(tx, k, now, &budget)
 		if err != nil {
 			return merged, deleted, err
 		}
 		merged += n
 		deleted += d
-		budget -= n
-	}
-	// A year on, a day row goes.
-	if budget > 0 {
-		rows, err := tx.Query("SELECT app, check_id, period_start FROM `app_hours` WHERE width_seconds = " + store.Lit(hours.Day) +
-			" AND period_start < " + store.Lit(now-hours.DayRowsFor-hours.Day+1) +
-			" ORDER BY period_start LIMIT " + store.Lit(int64(budget)))
-		if err != nil {
-			return merged, deleted, err
-		}
-		for _, row := range rows {
-			if !hours.Expired(row.Int("period_start"), hours.Day, now) {
-				continue
-			}
-			if err := tx.Exec("DELETE FROM `app_hours` WHERE app = " + store.Lit(row.Str("app")) +
-				" AND check_id = " + store.Lit(row.Str("check_id")) +
-				" AND period_start = " + store.Lit(row.Int("period_start"))); err != nil {
-				return merged, deleted, err
-			}
-			deleted++
+		if budget <= 0 {
+			r.ageFrom = (r.ageFrom + i + 1) % len(rows)
 		}
 	}
 	n, d, err := r.ageRounds(tx, now, round)
 	return merged + n, deleted + d, err
 }
 
-// mergeTrace merges rows of one width into the next, for every period that
-// is due.
-func (r *Rounds) mergeTrace(tx *store.Tx, from, to, cutoff, now int64, budget int) (merged, deleted int, err error) {
-	rows, err := tx.Query("SELECT app, check_id, period_start FROM `app_hours` WHERE width_seconds = " + store.Lit(from) +
-		" AND period_start < " + store.Lit(cutoff) + " ORDER BY period_start LIMIT " + store.Lit(int64(budget*int(to/from))))
-	if err != nil {
-		return 0, 0, err
-	}
-	type target struct {
-		app, check string
-		start      int64
-	}
-	seen := map[target]bool{}
-	var targets []target
-	for _, row := range rows {
-		t := target{row.Str("app"), row.Str("check_id"), hours.Floor(row.Int("period_start"), to)}
-		if seen[t] || !hours.Due(t.start, to, now) {
-			continue
-		}
-		seen[t] = true
-		targets = append(targets, t)
-	}
-	for _, t := range targets {
-		if merged >= budget {
-			break
-		}
-		key := fmt.Sprintf("%s/%s/%d/%d", t.app, t.check, t.start, to)
-		if r.refused[key] {
-			continue
-		}
-		srcRows, err := tx.Query("SELECT * FROM `app_hours` WHERE app = " + store.Lit(t.app) +
-			" AND check_id = " + store.Lit(t.check) + " AND period_start >= " + store.Lit(t.start) +
-			" AND period_start < " + store.Lit(t.start+to) + " ORDER BY period_start")
-		if err != nil {
+// ageCheck does what is due for one check: merge its oldest hour rows into
+// four hours, its oldest four-hour rows into a day, and delete a year-old
+// day, as long as the budget lasts.
+func (r *Rounds) ageCheck(tx *store.Tx, k rowKey, now int64, budget *int) (merged, deleted int, err error) {
+	for *budget > 0 {
+		l, err := r.layoutOf(tx, k)
+		if err != nil || len(l) == 0 {
 			return merged, deleted, err
 		}
-		var sources []*hours.Row
-		for _, raw := range srcRows {
-			src, err := hours.FromColumns(raw)
+		did := false
+		// A year-old day goes.
+		if first := l[0]; first.width == hours.Day && hours.Expired(first.start, first.width, now) {
+			if err := tx.Exec("DELETE FROM `app_hours` WHERE app = " + store.Lit(k.app) + " AND check_id = " + store.Lit(k.check) +
+				" AND period_start = " + store.Lit(first.start)); err != nil {
+				return merged, deleted, err
+			}
+			r.layoutRemove(k, first.start, first.start+1)
+			deleted++
+			*budget--
+			continue
+		}
+		for _, step := range []struct{ from, to int64 }{{hours.FourHours, hours.Day}, {hours.Hour, hours.FourHours}} {
+			// The oldest period of the width that is not refused already: a
+			// refused one stays as it is, and the ones after it still age.
+			target, key := int64(-1), ""
+			for i := range l {
+				if l[i].width != step.from {
+					continue
+				}
+				t := hours.Floor(l[i].start, step.to)
+				kk := fmt.Sprintf("%s/%s/%d/%d", k.app, k.check, t, step.to)
+				if !r.refused[kk] {
+					target, key = t, kk
+					break
+				}
+			}
+			if target < 0 || !hours.Due(target, step.to, now) {
+				continue
+			}
+			n, d, err := r.mergeOne(tx, k, target, step.to)
 			if err != nil {
 				return merged, deleted, err
 			}
-			if len(src.Entries) > 0 {
-				// An hour a stop left open: closed now, before it is merged.
-				ran, err := roundsRan(tx, src.Start, src.End())
-				if err != nil {
-					return merged, deleted, err
-				}
-				if err := src.Close(missingReason(ran)); err != nil {
-					return merged, deleted, err
-				}
+			*budget--
+			if n == 0 {
+				r.refused[key] = true
+				continue
 			}
-			sources = append(sources, src)
+			merged += n
+			deleted += d
+			did = true
+			break
 		}
-		if len(sources) == 0 {
-			continue
+		if !did {
+			return merged, deleted, nil
 		}
-		created, err := checkCreated(tx, t.app, t.check)
-		if err != nil {
-			return merged, deleted, err
-		}
-		out, err := hours.Merge(t.start, to, sources, r.explainer(tx, created))
-		if err != nil {
-			r.refused[key] = true
-			r.log.Error("REFUSED a merge of a check's trace: its rows leave a gap nothing explains, and they are kept as they are",
-				"app", t.app, "check", t.check, "period_start", t.start, "width", to, "error", err)
-			continue
-		}
-		for _, src := range sources {
-			if err := tx.Exec("DELETE FROM `app_hours` WHERE " + appHoursKey(src)); err != nil {
-				return merged, deleted, err
-			}
-			deleted++
-		}
-		if err := writeRow(tx, out, false); err != nil {
-			return merged, deleted, err
-		}
-		merged++
 	}
 	return merged, deleted, nil
+}
+
+// mergeOne merges a check's rows inside one target period. It returns no
+// merge when the sources leave a gap nothing explains.
+func (r *Rounds) mergeOne(tx *store.Tx, k rowKey, start, width int64) (merged, deleted int, err error) {
+	srcRows, err := tx.Query("SELECT * FROM `app_hours` WHERE app = " + store.Lit(k.app) +
+		" AND check_id = " + store.Lit(k.check) + " AND period_start >= " + store.Lit(start) +
+		" AND period_start < " + store.Lit(start+width) + " ORDER BY period_start")
+	if err != nil {
+		return 0, 0, err
+	}
+	var sources []*hours.Row
+	for _, raw := range srcRows {
+		src, err := hours.FromColumns(raw)
+		if err != nil {
+			return 0, 0, err
+		}
+		if len(src.Entries) > 0 {
+			// An hour a stop left open: closed now, before it is merged.
+			ran, err := roundsRan(tx, src.Start, src.End())
+			if err != nil {
+				return 0, 0, err
+			}
+			if err := src.Close(missingReason(ran)); err != nil {
+				return 0, 0, err
+			}
+		}
+		sources = append(sources, src)
+	}
+	if len(sources) == 0 {
+		return 0, 0, nil
+	}
+	created, err := checkCreated(tx, k.app, k.check)
+	if err != nil {
+		return 0, 0, err
+	}
+	out, err := hours.Merge(start, width, sources, r.explainer(tx, created))
+	if err != nil {
+		r.log.Error("REFUSED a merge of a check's trace: its rows leave a gap nothing explains, and they are kept as they are",
+			"app", k.app, "check", k.check, "period_start", start, "width", width, "error", err)
+		return 0, 0, nil
+	}
+	for _, src := range sources {
+		if err := tx.Exec("DELETE FROM `app_hours` WHERE " + appHoursKey(src)); err != nil {
+			return merged, deleted, err
+		}
+		deleted++
+	}
+	if err := writeRow(tx, out, false); err != nil {
+		return merged, deleted, err
+	}
+	r.layoutRemove(k, start, start+width)
+	r.layoutAdd(k, start, width)
+	return 1, deleted, nil
 }
 
 // explainer accounts for the rounds of a gap in a check's trace: a round the
