@@ -145,6 +145,9 @@ const (
 	SourceRecorded = ""
 	SourceV040     = "v0.1.40"
 	SourceV043     = "v0.1.43"
+	// SourcePartSuffix follows the version of a row only part of which was
+	// converted from it.
+	SourcePartSuffix = ", in part"
 )
 
 // Row is one check's trace over one period.
@@ -488,6 +491,7 @@ func Merge(start, width int64, sources []*Row, explain Explain) (*Row, error) {
 	}
 	cursor := start
 	var p50s, p95s []weighted
+	recorded, converted := false, ""
 	for _, src := range ordered {
 		if src.App != first.App || src.Check != first.Check {
 			return nil, fmt.Errorf("%w: rows of %s/%s and %s/%s", ErrSourceShape, first.App, first.Check, src.App, src.Check)
@@ -542,8 +546,11 @@ func Merge(start, width int64, sources []*Row, explain Explain) (*Row, error) {
 			out.ConfigVersion = src.ConfigVersion
 		}
 		out.Component, out.Service = src.Component, src.Service
-		if src.Source != SourceRecorded {
-			out.Source = src.Source
+		switch {
+		case src.Source == SourceRecorded:
+			recorded = true
+		case converted == "":
+			converted = src.Source
 		}
 		cursor = src.End()
 	}
@@ -551,6 +558,14 @@ func Merge(start, width int64, sources []*Row, explain Explain) (*Row, error) {
 		if err := out.explainGap(cursor, start+width, explain); err != nil {
 			return nil, err
 		}
+	}
+	// A row converted in part says so: its source names the version, and
+	// that only part of the period came from it.
+	switch {
+	case converted != "" && recorded:
+		out.Source = converted + SourcePartSuffix
+	case converted != "":
+		out.Source = converted
 	}
 	out.LatencyP50 = weightedQuantile(p50s, 0.5)
 	out.LatencyP95 = weightedQuantile(p95s, 0.95)
@@ -675,6 +690,9 @@ func (r *Row) Intervals() []Interval {
 // bitmaps say: every round in it done, and OK as stated. A verifier uses it
 // to check an interval a bundle claims against the row that proves it.
 func (r *Row) Covers(iv Interval) bool {
+	if r.Validate() != nil {
+		return false
+	}
 	if iv.Start < r.Start || iv.End > r.End() || iv.End <= iv.Start ||
 		(iv.Start-r.Start)%Round != 0 || (iv.End-r.Start)%Round != 0 {
 		return false

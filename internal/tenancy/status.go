@@ -249,12 +249,17 @@ func (h *Host) Resolve(idOrName string) (string, bool) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	found := ""
 	for id, a := range h.apps {
 		if a.Name != "" && a.Name == idOrName {
-			return id, true
+			if found != "" {
+				// Two apps by one name: neither is picked.
+				return "", false
+			}
+			found = id
 		}
 	}
-	return "", false
+	return found, found != ""
 }
 
 // syncRetry is how soon a failed listing is tried again. The first one

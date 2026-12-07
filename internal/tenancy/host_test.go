@@ -225,3 +225,16 @@ func TestAnAppsAttestedCheckIsItsOwn(t *testing.T) {
 		t.Fatalf("an app's check of itself was refused: %v", err)
 	}
 }
+
+// Two apps by one name: an address by name picks neither.
+func TestANameTwoAppsShareResolvesToNeither(t *testing.T) {
+	h := New(Options{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h.apps = map[string]App{appA: {ID: appA, Name: "shop"}, appB: {ID: appB, Name: "shop"}}
+	if id, ok := h.Resolve("shop"); ok {
+		t.Fatalf("an ambiguous name resolved to %s", id)
+	}
+	h.apps = map[string]App{appA: {ID: appA, Name: "shop"}}
+	if id, ok := h.Resolve("shop"); !ok || id != appA {
+		t.Fatal("a name one app has did not resolve to it")
+	}
+}

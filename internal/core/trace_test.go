@@ -8,6 +8,7 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/auth"
 	"github.com/Privasys/container-app-service-monitoring/internal/checkpoint"
@@ -356,5 +357,40 @@ func TestAnAppReadsNoClockData(t *testing.T) {
 	}
 	if _, err := h.mon.ClockEnclaves(); err == nil {
 		t.Fatal("an app read the fleet")
+	}
+}
+
+// After a restart, the rounds the monitor missed while it was down are not
+// committed as rounds with no reading: their hour says the monitor was not
+// running.
+func TestTheRoundsMissedWhileStoppedSayTheMonitorWasNotRunning(t *testing.T) {
+	h := newHarness(t)
+	h.record(10, model.VerdictUp)
+	h.fold()
+	// Down for twenty minutes, then a new process: a new committer.
+	h.now += 1200
+	restarted := core.NewRounds(h.st, func() time.Time { return time.Unix(h.now, 0) }, nil)
+	restarted.Lag = 0
+	restarted.Register(h.mon)
+	h.rounds = restarted
+	h.now += 600
+	if _, err := restarted.CommitDue(); err != nil {
+		t.Fatal(err)
+	}
+	h.now += 3600
+	if _, err := restarted.CommitDue(); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := h.mon.TraceRows(h.service.ID, h.now-3*3600, h.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stopped, noReading int64
+	for _, r := range rows {
+		stopped += r.Skipped[hours.ReasonMonitorStopped]
+		noReading += r.Skipped[hours.ReasonNoReading]
+	}
+	if stopped < 4 {
+		t.Fatalf("the rounds missed while stopped say %d times that the monitor was not running (%d no reading)", stopped, noReading)
 	}
 }

@@ -5,7 +5,6 @@ package hours
 
 import (
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -54,8 +53,9 @@ func canonOf(v any) []byte {
 }
 
 // FromColumns decodes a row from its column values, as the SQL layer or an
-// evidence bundle returns them. Binary columns may come as raw bytes, as
-// base64 (a bundle's JSON) or as hex.
+// evidence bundle returns them. Binary columns come as raw bytes, or as
+// base64 once a bundle has travelled as JSON; nothing else is read, so no
+// value can be read two ways.
 func FromColumns(cols map[string]any) (*Row, error) {
 	r := &Row{
 		App: str(cols["app"]), Check: str(cols["check_id"]),
@@ -145,10 +145,7 @@ func binary(v any) (Bitmap, error) {
 	case []byte:
 		return Bitmap(append([]byte(nil), t...)), nil
 	case string:
-		if raw, err := base64.StdEncoding.DecodeString(t); err == nil {
-			return Bitmap(raw), nil
-		}
-		raw, err := hex.DecodeString(t)
+		raw, err := base64.StdEncoding.DecodeString(t)
 		return Bitmap(raw), err
 	case nil:
 		return nil, nil
@@ -162,13 +159,12 @@ func jsonColumn(v any, into any) error {
 	case []byte:
 		raw = t
 	case string:
-		// A bundle's JSON carries bytes as base64; a SQL layer may return
-		// them as text.
-		if decoded, err := base64.StdEncoding.DecodeString(t); err == nil && len(decoded) > 0 && (decoded[0] == '{' || decoded[0] == '[') {
-			raw = decoded
-		} else {
-			raw = []byte(t)
+		// A bundle's JSON carries bytes as base64.
+		decoded, err := base64.StdEncoding.DecodeString(t)
+		if err != nil {
+			return err
 		}
+		raw = decoded
 	case nil:
 		return nil
 	default:

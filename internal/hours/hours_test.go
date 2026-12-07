@@ -370,3 +370,23 @@ func TestTargetSchedule(t *testing.T) {
 		}
 	}
 }
+
+// A period merged from converted rows and recorded ones says it was
+// converted in part, not as a whole.
+func TestAMergeOfConvertedAndRecordedRowsSaysItIsConvertedInPart(t *testing.T) {
+	rows := recordDay(t, knownDay(11))
+	var src []*Row
+	for _, r := range rows {
+		if r.Start >= day0 && r.End() <= day0+FourHours {
+			src = append(src, r)
+		}
+	}
+	src[0].Source = SourceV040
+	out, err := Merge(day0, FourHours, src, explainStopped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Source != SourceV040+SourcePartSuffix {
+		t.Fatalf("source %q", out.Source)
+	}
+}

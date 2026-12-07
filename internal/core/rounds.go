@@ -69,6 +69,9 @@ type Rounds struct {
 	current  map[rowKey]*hours.Row
 	stored   map[rowKey]bool
 	refused  map[string]bool
+	// started is when the committer was made, in Unix seconds: the rounds
+	// before it were not run by this process.
+	started int64
 	// swept is set once the rows a stop left open have been looked for.
 	swept bool
 	// boundary is where the history converted from an earlier version
@@ -110,7 +113,7 @@ func NewRounds(st *store.Store, now func() time.Time, log *slog.Logger) *Rounds 
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	return &Rounds{
-		st: st.Unscoped(), log: log, now: now,
+		st: st.Unscoped(), log: log, now: now, started: now().Unix(),
 		Lag: DefaultCommitLag, MaxMerges: DefaultMaxMerges,
 		sources: map[string]*Monitor{}, pending: map[attemptKey][]RoundAttempt{},
 		clock: map[int64]*clockRound{}, current: map[rowKey]*hours.Row{}, layout: map[rowKey][]span{},
@@ -265,6 +268,12 @@ func (r *Rounds) CommitDue() ([]RoundResult, error) {
 	r.mu.Unlock()
 	if from <= 0 || due-from > hours.Hour {
 		from = due
+	}
+	// A round that ended before this process started was not run by it:
+	// it is not committed as a round with no reading, and its hour's row
+	// says, when it closes, that the monitor was not running.
+	if started := hours.Floor(r.started, hours.Round); from < started {
+		from = started
 	}
 	var out []RoundResult
 	for round := from; round <= due; round += hours.Round {
