@@ -28,6 +28,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -107,6 +108,16 @@ func main() {
 	}
 	if command != "lineage" {
 		checks = append([]check{keyCheck}, checks...)
+	}
+	// With an anchor, a chain is also compared with it: the newest
+	// checkpoint the monitor served must not be behind the anchor's, nor
+	// another at the same version.
+	if command == "chain" && *anchorURL != "" {
+		if newest, err := newestOf(path); err != nil {
+			checks = append(checks, fault("anchor", err.Error()))
+		} else {
+			checks = append(checks, anchorCheck(newest, *anchorURL, pub))
+		}
 	}
 
 	failed := 0
@@ -755,4 +766,24 @@ func intervalProofs(report *model.Report, pub ed25519.PublicKey) []check {
 		return nil
 	}
 	return []check{pass("interval proofs", fmt.Sprintf("%d intervals inside the outages are proven by the rows that hold them", n))}
+}
+
+// newestOf reads the newest checkpoint of a chain document.
+func newestOf(path string) (*model.SignedCheckpoint, error) {
+	var doc struct {
+		Checkpoints []*model.SignedCheckpoint `json:"checkpoints"`
+	}
+	if err := readJSON(path, &doc); err != nil {
+		return nil, err
+	}
+	var newest *model.SignedCheckpoint
+	for _, c := range doc.Checkpoints {
+		if c != nil && (newest == nil || c.Checkpoint.Version > newest.Checkpoint.Version) {
+			newest = c
+		}
+	}
+	if newest == nil {
+		return nil, errors.New("the chain holds no checkpoint")
+	}
+	return newest, nil
 }

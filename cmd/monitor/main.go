@@ -930,7 +930,13 @@ func startAnchor(ctx context.Context, log *slog.Logger, mon *core.Monitor, mater
 	platformAPI *clock.Platform, publisher *anchor.Publisher, cfg *config.Config) error {
 	var store anchor.Store
 	if platformAPI != nil {
-		store = &anchor.HTTP{Call: platformAPI.Call}
+		// The configuration restored from the volume is checked again: the
+		// anchor is only ever read over https.
+		h, err := anchor.NewHTTP(mon.PlatformClockConfig().ManagementURL, platformAPI.Call)
+		if err != nil {
+			return err
+		}
+		store = h
 	}
 	seen, err := mon.AnchorSeen()
 	if err != nil {
@@ -941,7 +947,7 @@ func startAnchor(ctx context.Context, log *slog.Logger, mon *core.Monitor, mater
 		return err
 	}
 	readCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	state, err := anchor.Start(readCtx, anchor.StartOptions{
+	state, rec, err := anchor.Start(readCtx, anchor.StartOptions{
 		Store: store, Instance: cfg.Name, Seen: seen != nil, Log: log,
 		Local: anchor.Local{Version: version, CheckpointAt: mon.CheckpointAt, PublicKey: material.PublicKey()},
 	})
@@ -953,6 +959,14 @@ func startAnchor(ctx context.Context, log *slog.Logger, mon *core.Monitor, mater
 	}
 	log.Log(ctx, map[bool]slog.Level{true: slog.LevelInfo, false: slog.LevelError}[state == anchor.StateActive],
 		"rollback protection", "state", string(state))
+	// The anchor already holds one of this ledger's checkpoints: from now on
+	// the start does not run without reading it back.
+	if rec != nil && seen == nil {
+		if err := mon.RecordAnchorSeen(rec.Checkpoint.Checkpoint.Version); err != nil {
+			return err
+		}
+		seen = &core.AnchorSeen{Version: rec.Checkpoint.Checkpoint.Version}
+	}
 
 	halt, err := mon.Halt()
 	if err != nil {

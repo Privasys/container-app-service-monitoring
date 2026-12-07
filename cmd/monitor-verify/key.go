@@ -20,6 +20,7 @@ import (
 
 	"enclave-os-mini/clients/go/ratls"
 
+	"github.com/Privasys/container-app-service-monitoring/internal/anchor"
 	"github.com/Privasys/container-app-service-monitoring/internal/checkpoint"
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
 )
@@ -91,31 +92,57 @@ var anchorClient = &http.Client{Timeout: 20 * time.Second}
 // checks its checkpoint verifies under the key, and returns the fingerprint
 // it names.
 func anchorFingerprint(url string, pub ed25519.PublicKey) (string, error) {
+	rec, err := fetchAnchor(url, pub)
+	if err != nil {
+		return "", err
+	}
+	return strings.ToLower(rec.KeySHA256), nil
+}
+
+// fetchAnchor reads the anchor the control plane holds for the monitor, over
+// https, and checks its checkpoint verifies under the key.
+func fetchAnchor(url string, pub ed25519.PublicKey) (*anchor.Record, error) {
+	if !strings.HasPrefix(strings.ToLower(url), "https://") {
+		return nil, errors.New("--anchor must be an https URL")
+	}
 	resp, err := anchorClient.Get(url)
 	if err != nil {
-		return "", fmt.Errorf("the anchor: %w", err)
+		return nil, fmt.Errorf("the anchor: %w", err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("the anchor answered %d", resp.StatusCode)
+		return nil, fmt.Errorf("the anchor answered %d", resp.StatusCode)
 	}
 	var doc struct {
-		Anchor *struct {
-			Checkpoint model.SignedCheckpoint `json:"checkpoint"`
-			KeySHA256  string                 `json:"key_sha256"`
-		} `json:"anchor"`
+		Anchor *anchor.Record `json:"anchor"`
 	}
 	if err := json.NewDecoder(bytes.NewReader(raw)).Decode(&doc); err != nil {
-		return "", fmt.Errorf("the anchor: %w", err)
+		return nil, fmt.Errorf("the anchor: %w", err)
 	}
 	if doc.Anchor == nil {
-		return "", errors.New("the anchor holds nothing for the monitor yet")
+		return nil, errors.New("the anchor holds nothing for the monitor yet")
 	}
 	if err := checkpoint.VerifyCheckpoint(pub, &doc.Anchor.Checkpoint); err != nil {
-		return "", fmt.Errorf("the anchored checkpoint does not verify under the key: %w", err)
+		return nil, fmt.Errorf("the anchored checkpoint does not verify under the key: %w", err)
 	}
-	return strings.ToLower(doc.Anchor.KeySHA256), nil
+	return doc.Anchor, nil
+}
+
+// anchorCheck compares the newest checkpoint the monitor served with the
+// one the anchor holds: an anchor ahead of the monitor, or holding another
+// checkpoint at the same version, is a monitor serving a rolled back or a
+// different history.
+func anchorCheck(newest *model.SignedCheckpoint, url string, pub ed25519.PublicKey) check {
+	rec, err := fetchAnchor(url, pub)
+	if err != nil {
+		return fault("anchor", err.Error())
+	}
+	if err := anchor.CompareLatest(newest, rec); err != nil {
+		return fault("anchor", err.Error())
+	}
+	return pass("anchor", fmt.Sprintf("the anchor holds version %d, which the monitor's newest checkpoint (version %d) is not behind or beside",
+		rec.Checkpoint.Checkpoint.Version, newest.Checkpoint.Version))
 }
 
 // attestedFingerprint opens an RA-TLS connection to the monitor in challenge

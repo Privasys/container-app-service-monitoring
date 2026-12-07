@@ -82,6 +82,44 @@ test('an edited figure is refused in the page', async ({ page }) => {
   await expect(signature).not.toHaveClass(/pass/);
 });
 
+// Which control plane is asked about the page's own app, by the page's
+// hostname: a fixed list, and nothing below an app's own name.
+test('the page knows the app domains of each platform, and no other', async ({ page }) => {
+  await page.goto('/status');
+  const hosted = await page.evaluate(() => {
+    const v = (window as any).MonitorVerify;
+    return [
+      v.hostedApp('platform-monitoring.apps.test.privasys.org'),
+      v.hostedApp('monitoring.apps.privasys.org'),
+      v.hostedApp('monitoring.apps-test.privasys.org'),
+      v.hostedApp('a.b.apps.privasys.org'),
+      v.hostedApp('evil.example.com'),
+      v.hostedApp('apps.privasys.org.evil.example'),
+    ];
+  });
+  expect(hosted[0]).toEqual({ name: 'platform-monitoring', plane: 'https://api.developer.test.privasys.org' });
+  expect(hosted[1]).toEqual({ name: 'monitoring', plane: 'https://api.developer.privasys.org' });
+  expect(hosted[2]).toEqual({ name: 'monitoring', plane: 'https://api.developer.test.privasys.org' });
+  expect(hosted.slice(3)).toEqual([null, null, null]);
+});
+
+// The reader's side of the anchor: a monitor whose latest checkpoint is
+// behind the anchor's, or another at the same version, fails.
+test('the page fails a monitor behind or beside its anchor', async ({ page }) => {
+  await page.goto('/status');
+  const results = await page.evaluate(() => {
+    const v = (window as any).MonitorVerify;
+    const cp = (version: number, root: string) => ({ checkpoint: { version, root } });
+    return [
+      v.compareWithAnchor(cp(10, 'a'), { checkpoint: cp(10, 'a') }).ok,
+      v.compareWithAnchor(cp(10, 'a'), { checkpoint: cp(8, 'b') }).ok,
+      v.compareWithAnchor(cp(10, 'a'), { checkpoint: cp(12, 'c') }).ok,
+      v.compareWithAnchor(cp(10, 'a'), { checkpoint: cp(10, 'd') }).ok,
+    ];
+  });
+  expect(results).toEqual([true, true, false, false]);
+});
+
 // The signing key's bytes come from the monitor, and a key is only used
 // once the monitor app's attested certificate, or its anchor, confirms it.
 // On a host no control plane attests, the page says it cannot, and offers

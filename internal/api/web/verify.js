@@ -295,10 +295,21 @@ function traceHolds(row, claimed) {
 // An app is served at <name>.<app domain>; nothing the monitor serves picks
 // the control plane, or the app.
 function hostedApp(host) {
-  const m = /^([a-z0-9-]+)\.(apps|apps-test)\.privasys\.org$/.exec(host || '');
-  if (!m) return null;
-  const plane = m[2] === 'apps-test' ? 'https://api.developer.test.privasys.org' : 'https://api.developer.privasys.org';
-  return { name: m[1], plane };
+  // A fixed list: an app is served at <name>.<one of these>, and nothing
+  // else is taken for an app hostname.
+  const domains = [
+    ['.apps.privasys.org', 'https://api.developer.privasys.org'],
+    ['.apps.test.privasys.org', 'https://api.developer.test.privasys.org'],
+    // The test platform's earlier app domain, which still resolves.
+    ['.apps-test.privasys.org', 'https://api.developer.test.privasys.org'],
+  ];
+  const h = (host || '').toLowerCase();
+  for (const [suffix, plane] of domains) {
+    if (!h.endsWith(suffix)) continue;
+    const name = h.slice(0, -suffix.length);
+    if (/^[a-z0-9][a-z0-9-]*$/.test(name)) return { name, plane };
+  }
+  return null;
 }
 
 const SIGNING_KEY_OID = '1.3.6.1.4.1.65230.5.4.1';
@@ -325,7 +336,7 @@ function extOf(att, oid) {
 // come from the monitor: they are used only once all of that holds. An
 // anchor that names another key is a failure. The answer also says whether
 // rollback protection is active: it is only when the anchor holds this key.
-async function confirmKey(publicKeyB64, host) {
+async function confirmKey(publicKeyB64, host, latest) {
   const page = hostedApp(host || location.hostname);
   if (!publicKeyB64) return { ok: false, why: 'no signing key was fetched', rollback: false };
   if (!page) {
@@ -359,6 +370,7 @@ async function confirmKey(publicKeyB64, host) {
     return { ok: false, rollback: false, why: 'the attested certificate names another signing key' };
   }
   let rollback = false;
+  let history = null;
   try {
     const r = await fetch(`${page.plane}/api/v1/monitor/${encodeURIComponent(app.app_id)}/anchor`, { headers: { accept: 'application/json' } });
     if (r.ok) {
@@ -367,10 +379,35 @@ async function confirmKey(publicKeyB64, host) {
         return { ok: false, rollback: false, why: 'the anchor holds another signing key than the attested certificate names' };
       }
       rollback = !!anchor;
+      // The reader's side of the anchor: the monitor's latest checkpoint
+      // must not be behind the anchor's, nor another at the same version.
+      history = compareWithAnchor(latest, anchor);
     }
   } catch (err) { /* no anchor service: rollback protection is not active, and the page says so */ }
+  if (history && !history.ok) {
+    return { ok: false, rollback: true, rollbackFailed: true, why: history.why };
+  }
   return { ok: true, rollback, appId: app.app_id,
     why: `the key is the one in the attested certificate of app ${app.app_id}, build ${app.image_digest.slice(0, 12)}…, as ${new URL(page.plane).host} read it` };
+}
+
+// compareWithAnchor is what monitor-verify's chain check does with
+// --anchor: an anchor ahead of the monitor, or holding another checkpoint at
+// the same version, means the monitor serves an older or a different
+// history. An anchor behind it is publishing lag.
+function compareWithAnchor(latest, anchor) {
+  if (!anchor) return { ok: true };
+  const a = anchor.checkpoint && anchor.checkpoint.checkpoint;
+  const m = latest && latest.checkpoint;
+  if (!a) return { ok: false, why: 'the anchor holds no checkpoint it can read' };
+  if (!m) return { ok: false, why: `the monitor serves no checkpoint, and the anchor holds version ${a.version}` };
+  if (a.version > m.version) {
+    return { ok: false, why: `the monitor's latest checkpoint is version ${m.version}, and the anchor holds version ${a.version}: the monitor is serving an older history` };
+  }
+  if (a.version === m.version && a.root !== m.root) {
+    return { ok: false, why: `at version ${a.version} the anchor holds another root than the monitor: the monitor is serving a different history` };
+  }
+  return { ok: true };
 }
 
 // verifyBundle runs the whole chain and returns one result per check,
@@ -431,4 +468,4 @@ async function verifyBundle(bundle, publicKeyB64, figure) {
   return checks;
 }
 
-window.MonitorVerify = { verifyBundle, verifyInterval, verifyProof, canonical, bytesToHex, confirmKey, traceHolds, hostedApp };
+window.MonitorVerify = { verifyBundle, verifyInterval, verifyProof, canonical, bytesToHex, confirmKey, traceHolds, hostedApp, compareWithAnchor };

@@ -163,31 +163,43 @@ const (
 // network error, a 5xx, a timeout. Before that, the monitor runs without
 // rollback protection, and the state says so; the control plane does not
 // serve the endpoint yet, so this is where every monitor is today.
-func Start(ctx context.Context, o StartOptions) (State, error) {
+//
+// It returns the anchored record it read, so the caller records "seen" when
+// the anchor already holds one of this ledger's checkpoints.
+func Start(ctx context.Context, o StartOptions) (State, *Record, error) {
 	if o.Store == nil {
 		if o.Seen {
-			return StateRefused, fmt.Errorf("%w: no control plane is configured", ErrAnchorLost)
+			return StateRefused, nil, fmt.Errorf("%w: no control plane is configured", ErrAnchorLost)
 		}
-		return StateNoPlane, nil
+		return StateNoPlane, nil, nil
 	}
 	rec, err := o.Store.Latest(ctx, o.Instance)
 	switch {
 	case err != nil && o.Seen:
-		return StateRefused, fmt.Errorf("%w: %v", ErrAnchorLost, err)
+		return StateRefused, nil, fmt.Errorf("%w: %v", ErrAnchorLost, err)
 	case errors.Is(err, ErrUnavailable):
 		o.Log.Error("ROLLBACK PROTECTION IS NOT ACTIVE: the control plane offers no anchor service, so the ledger is not checked against a checkpoint it published")
-		return StateNoService, nil
+		return StateNoService, nil, nil
 	case err != nil:
 		o.Log.Error("ROLLBACK PROTECTION IS NOT ACTIVE: the anchor could not be read, and the control plane has never accepted a checkpoint of this ledger", "error", err)
-		return StateUnreachable, nil
+		return StateUnreachable, nil, nil
 	}
 	if rec == nil && o.Seen {
-		return StateRefused, fmt.Errorf("%w: the anchor holds nothing for this instance", ErrAnchorLost)
+		return StateRefused, nil, fmt.Errorf("%w: the anchor holds nothing for this instance", ErrAnchorLost)
 	}
 	if err := Check(o.Local, rec); err != nil {
-		return StateRefused, err
+		return StateRefused, rec, err
 	}
-	return StateActive, nil
+	return StateActive, rec, nil
+}
+
+// NewHTTP is the anchor at a control plane, which must be https.
+func NewHTTP(base string, call Caller) (*HTTP, error) {
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return nil, fmt.Errorf("anchor: the control plane %q is not an https URL", base)
+	}
+	return &HTTP{Call: call}, nil
 }
 
 // -- publishing ---------------------------------------------------------------
@@ -432,4 +444,28 @@ func HTTPSCaller(base string, client *http.Client) (Caller, error) {
 		}
 		return resp.StatusCode, nil
 	}, nil
+}
+
+// CompareLatest is the reader's side of the anchor: the monitor's latest
+// checkpoint, as the monitor serves it, against the latest the control plane
+// holds. An anchor ahead of the monitor, or holding another checkpoint at
+// the same version, means the monitor is serving an older or a different
+// history: a rollback the monitor itself could not see (a volume restored to
+// before the anchor was first seen, with the anchor unreachable at start).
+// An anchor behind the monitor is publishing lag, not a failure.
+func CompareLatest(latest *model.SignedCheckpoint, anchored *Record) error {
+	if anchored == nil {
+		return nil
+	}
+	if latest == nil {
+		return fmt.Errorf("%w: the monitor serves no checkpoint, the anchor holds version %d", ErrBehind, anchored.Checkpoint.Checkpoint.Version)
+	}
+	a, m := anchored.Checkpoint.Checkpoint, latest.Checkpoint
+	switch {
+	case a.Version > m.Version:
+		return fmt.Errorf("%w: the anchor holds version %d (root %s), the monitor's latest checkpoint is version %d", ErrBehind, a.Version, a.Root, m.Version)
+	case a.Version == m.Version && !checkpoint.SameCheckpoint(&a, &m):
+		return fmt.Errorf("%w: at version %d the anchor holds root %s, the monitor %s", ErrFork, a.Version, a.Root, m.Root)
+	}
+	return nil
 }

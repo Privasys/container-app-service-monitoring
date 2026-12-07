@@ -71,3 +71,22 @@ func TestAnAttestedKeyNeedsTheQuoteAndTheMonitorsIdentity(t *testing.T) {
 		t.Fatalf("without the monitor's build: %v", err)
 	}
 }
+
+// With an anchor, the newest checkpoint the monitor served is compared with
+// the anchor's: an anchor ahead of it is a rollback the reader catches.
+func TestTheChainIsComparedWithTheAnchor(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	sc, _ := checkpoint.Sign(priv, "k", model.Checkpoint{Instance: "m", Version: 9, Root: "cd"})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"anchor": map[string]any{"checkpoint": sc}})
+	}))
+	defer srv.Close()
+	anchorClient = srv.Client()
+	older, _ := checkpoint.Sign(priv, "k", model.Checkpoint{Instance: "m", Version: 5, Root: "ab"})
+	if c := anchorCheck(older, srv.URL, pub); c.ok {
+		t.Fatal("a monitor behind its anchor passed")
+	}
+	if c := anchorCheck(sc, srv.URL, pub); !c.ok {
+		t.Fatalf("a monitor at its anchor failed: %s", c.detail)
+	}
+}

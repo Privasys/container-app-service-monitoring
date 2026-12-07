@@ -49,7 +49,7 @@ async function load() {
     const candidate = wellKnown.signing_key ? wellKnown.signing_key.public_key : null;
     // Which app is checked is the control plane's answer for this page's
     // hostname, never the monitor's own.
-    keyConfirmed = await window.MonitorVerify.confirmKey(candidate, location.hostname);
+    keyConfirmed = await window.MonitorVerify.confirmKey(candidate, location.hostname, wellKnown.latest_checkpoint);
     publicKey = keyConfirmed.ok ? candidate : null;
   } catch (err) {
     // The page still renders without it; the verification section will
@@ -352,9 +352,11 @@ function renderAttestation() {
     ['Signing key confirmed', keyConfirmed ? `${keyConfirmed.ok ? 'yes' : 'no'}: ${keyConfirmed.why}` : 'not checked'],
     // Rollback protection rests on the anchor at the control plane. Until
     // it holds this monitor's checkpoints the page says so, plainly.
-    ['Rollback protection', keyConfirmed && keyConfirmed.rollback
-      ? 'active: the control plane anchors the checkpoints of this monitor under this key'
-      : 'not active (no anchor service)'],
+    ['Rollback protection', keyConfirmed && keyConfirmed.rollbackFailed
+      ? `FAILED: ${keyConfirmed.why}`
+      : keyConfirmed && keyConfirmed.rollback
+        ? 'active: the control plane anchors the checkpoints of this monitor under this key'
+        : 'not active (no anchor service)'],
   ];
   for (const c of page.converted || []) {
     rows.push(['Converted history', `${formatDate(c.from)} to ${formatDate(c.to)}: the monitor's computation from ` +

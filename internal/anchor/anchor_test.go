@@ -121,6 +121,12 @@ func TestTheAnchorIsReadOnlyOverHTTPS(t *testing.T) {
 	if _, err := HTTPSCaller("http://anchor.example", http.DefaultClient); err == nil {
 		t.Fatal("an anchor over plain HTTP was accepted")
 	}
+	if _, err := NewHTTP("http://api.example", nil); err == nil {
+		t.Fatal("a control plane over plain HTTP was accepted")
+	}
+	if _, err := NewHTTP("https://api.example", nil); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestALedgerBehindOrForkedFromItsAnchorIsRefused(t *testing.T) {
@@ -163,10 +169,10 @@ func TestAStartIsRefusedOnceAnAnchorWasSeenAndCannotBeRead(t *testing.T) {
 	}
 
 	f.set("404")
-	if state, err := Start(ctx, opts(false, store)); err != nil || state != StateNoService {
+	if state, _, err := Start(ctx, opts(false, store)); err != nil || state != StateNoService {
 		t.Fatalf("no anchor service, never seen: %s %v", state, err)
 	}
-	if state, err := Start(ctx, opts(false, nil)); err != nil || state != StateNoPlane {
+	if state, _, err := Start(ctx, opts(false, nil)); err != nil || state != StateNoPlane {
 		t.Fatalf("no control plane, never seen: %s %v", state, err)
 	}
 
@@ -176,21 +182,24 @@ func TestAStartIsRefusedOnceAnAnchorWasSeenAndCannotBeRead(t *testing.T) {
 	if err := store.Publish(ctx, "m", mine[5], pub); err != nil {
 		t.Fatal(err)
 	}
-	if state, err := Start(ctx, opts(true, store)); err != nil || state != StateActive {
+	if state, rec, err := Start(ctx, opts(false, store)); err != nil || state != StateActive || rec == nil {
+		t.Fatalf("the anchor holds the ledger's checkpoint, and it is returned so the start records it seen: %s %v", state, err)
+	}
+	if state, _, err := Start(ctx, opts(true, store)); err != nil || state != StateActive {
 		t.Fatalf("the anchor holds the ledger's checkpoint: %s %v", state, err)
 	}
 	for _, mode := range []string{"404", "500", "slow"} {
 		f.set(mode)
-		if _, err := Start(ctx, opts(true, store)); !errors.Is(err, ErrAnchorLost) {
+		if _, _, err := Start(ctx, opts(true, store)); !errors.Is(err, ErrAnchorLost) {
 			t.Fatalf("an anchor seen before and now %s must refuse the start, got %v", mode, err)
 		}
 	}
 	f.set("")
-	if _, err := Start(ctx, opts(true, nil)); !errors.Is(err, ErrAnchorLost) {
+	if _, _, err := Start(ctx, opts(true, nil)); !errors.Is(err, ErrAnchorLost) {
 		t.Fatalf("an anchor seen before and no control plane now must refuse the start, got %v", err)
 	}
 	srv.Close()
-	if _, err := Start(ctx, opts(true, store)); !errors.Is(err, ErrAnchorLost) {
+	if _, _, err := Start(ctx, opts(true, store)); !errors.Is(err, ErrAnchorLost) {
 		t.Fatalf("an anchor seen before and unreachable now must refuse the start, got %v", err)
 	}
 	// A ledger restored from before the anchored checkpoint is refused.
@@ -200,7 +209,7 @@ func TestAStartIsRefusedOnceAnAnchorWasSeenAndCannotBeRead(t *testing.T) {
 	if err := store2.Publish(ctx, "m", mine[9], pub); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Start(ctx, opts(true, store2)); !errors.Is(err, ErrBehind) {
+	if _, _, err := Start(ctx, opts(true, store2)); !errors.Is(err, ErrBehind) {
 		t.Fatalf("a ledger behind its anchor must be refused, got %v", err)
 	}
 }
@@ -250,5 +259,26 @@ func TestThePublisherKeepsItsQueueOn404AndStopsOn409(t *testing.T) {
 	_ = p.Flush(ctx)
 	if f.accepted != 2 || p.Queued() != 0 {
 		t.Fatalf("the publisher went on after a fork: %d accepted, %d queued", f.accepted, p.Queued())
+	}
+}
+
+func TestAReaderFindsAMonitorBehindOrBesideItsAnchor(t *testing.T) {
+	_, key, _ := ed25519.GenerateKey(nil)
+	at := func(v uint64, root string) *Record { return &Record{Checkpoint: *signed(t, key, v, root)} }
+	latest := signed(t, key, 10, strings.Repeat("a", 64))
+	if err := CompareLatest(latest, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := CompareLatest(latest, at(10, strings.Repeat("a", 64))); err != nil {
+		t.Fatalf("the same checkpoint: %v", err)
+	}
+	if err := CompareLatest(latest, at(8, strings.Repeat("c", 64))); err != nil {
+		t.Fatalf("an anchor behind is lag: %v", err)
+	}
+	if err := CompareLatest(latest, at(12, strings.Repeat("b", 64))); !errors.Is(err, ErrBehind) {
+		t.Fatalf("an anchor ahead: %v", err)
+	}
+	if err := CompareLatest(latest, at(10, strings.Repeat("d", 64))); !errors.Is(err, ErrFork) {
+		t.Fatalf("another checkpoint at the same version: %v", err)
 	}
 }
