@@ -34,9 +34,14 @@ type keySources struct {
 	AttestationServer string
 	AttestationToken  string
 	AllowDebug        bool
-	Anchor            string
-	Fingerprint       string
-	Unconfirmed       bool
+	// AppID and ImageDigest are the monitor's own identity, which the
+	// certificate must carry: the runtime sets both, an app cannot.
+	AppID        string
+	ImageDigest  string
+	ControlPlane string
+	Anchor       string
+	Fingerprint  string
+	Unconfirmed  bool
 }
 
 // confirmKey checks that a verification key is the monitor's: its SHA-256
@@ -53,6 +58,9 @@ func confirmKey(pub ed25519.PublicKey, src keySources) (check, error) {
 		}
 		return pass("key", "the key has the fingerprint you gave"), nil
 	case src.Anchor != "":
+		if !strings.HasPrefix(strings.ToLower(src.Anchor), "https://") {
+			return check{}, errors.New("--anchor must be an https URL")
+		}
 		want, err := anchorFingerprint(src.Anchor, pub)
 		if err != nil {
 			return check{}, err
@@ -62,30 +70,28 @@ func confirmKey(pub ed25519.PublicKey, src keySources) (check, error) {
 		}
 		return pass("key", "the key is the one the anchor holds for the monitor"), nil
 	case src.Attest != "":
-		want, err := attestedFingerprint(src)
+		want, err := attestedFingerprint(&src)
 		if err != nil {
 			return check{}, err
 		}
 		if want != have {
 			return fault("key", "the monitor's attested certificate names another key: "+want), nil
 		}
-		detail := "the key is the one the monitor's attested certificate names"
-		if src.AttestationServer == "" {
-			detail += " (the quote was not verified by an attestation server: pass --attestation-server)"
-		}
-		return pass("key", detail), nil
+		return pass("key", fmt.Sprintf("the key is the one the attested certificate of app %s, build %s, names", src.AppID, src.ImageDigest)), nil
 	case src.Unconfirmed:
 		return fault("key", "the key was not confirmed against the attested certificate or the anchor"), nil
 	}
 	return check{}, errors.New("the key must be confirmed: --attest, --anchor or --key-sha256 (or --unconfirmed-key to see the rest anyway)")
 }
 
+// anchorClient fetches the anchor; tests replace it.
+var anchorClient = &http.Client{Timeout: 20 * time.Second}
+
 // anchorFingerprint reads the anchor the control plane holds for the monitor,
 // checks its checkpoint verifies under the key, and returns the fingerprint
 // it names.
 func anchorFingerprint(url string, pub ed25519.PublicKey) (string, error) {
-	client := &http.Client{Timeout: 20 * time.Second}
-	resp, err := client.Get(url)
+	resp, err := anchorClient.Get(url)
 	if err != nil {
 		return "", fmt.Errorf("the anchor: %w", err)
 	}
@@ -115,7 +121,39 @@ func anchorFingerprint(url string, pub ed25519.PublicKey) (string, error) {
 // attestedFingerprint opens an RA-TLS connection to the monitor in challenge
 // mode and reads the signing key's fingerprint from its verified
 // certificate.
-func attestedFingerprint(src keySources) (string, error) {
+//
+// Any app can put any value in its own part of the certificate (the
+// runtime lets a container set extensions in the per-app arc), so a
+// fingerprint under 1.3.6.1.4.1.65230.5.4.1 means nothing on its own. The
+// certificate must also carry the monitor's app id and build, which the
+// runtime stamps and a container cannot, and its quote must be verified by
+// an attestation server.
+func attestedFingerprint(src *keySources) (string, error) {
+	if src.AttestationServer == "" {
+		return "", errors.New("quote not verified: --attest needs --attestation-server")
+	}
+	if src.AppID == "" {
+		return "", errors.New("--attest needs --app-id, the monitor's app id, which its certificate must carry")
+	}
+	idHex := strings.ReplaceAll(strings.ToLower(src.AppID), "-", "")
+	id, err := hex.DecodeString(idHex)
+	if err != nil || len(id) != 16 {
+		return "", fmt.Errorf("--app-id %q is not an app id", src.AppID)
+	}
+	if src.ImageDigest == "" && src.ControlPlane != "" {
+		d, err := resolveDigest(src.ControlPlane, src.AppID)
+		if err != nil {
+			return "", err
+		}
+		src.ImageDigest = d
+	}
+	if src.ImageDigest == "" {
+		return "", errors.New("--attest needs the monitor's build: --image-digest, or --control-plane to read it from")
+	}
+	digest, err := hex.DecodeString(strings.ToLower(src.ImageDigest))
+	if err != nil || len(digest) != 32 {
+		return "", fmt.Errorf("--image-digest %q is not a 32-byte hex digest", src.ImageDigest)
+	}
 	host, port := src.Attest, 443
 	if h, p, err := net.SplitHostPort(src.Attest); err == nil {
 		host = h
@@ -128,9 +166,13 @@ func attestedFingerprint(src keySources) (string, error) {
 		return "", fmt.Errorf("could not open an attested connection to the monitor: %w", err)
 	}
 	defer cli.Close()
-	policy := &ratls.VerificationPolicy{TEE: ratls.TeeTypeTDX, AllowDebugImages: src.AllowDebug}
-	if src.AttestationServer != "" {
-		policy.QuoteVerification = &ratls.QuoteVerificationConfig{Endpoint: src.AttestationServer, Token: src.AttestationToken}
+	policy := &ratls.VerificationPolicy{
+		TEE: ratls.TeeTypeTDX, AllowDebugImages: src.AllowDebug,
+		QuoteVerification: &ratls.QuoteVerificationConfig{Endpoint: src.AttestationServer, Token: src.AttestationToken},
+		ExpectedOids: []ratls.ExpectedOid{
+			{OID: ratls.OidWorkloadAppID, ExpectedValue: id},
+			{OID: ratls.OidWorkloadCodeHash, ExpectedValue: digest},
+		},
 	}
 	info, err := cli.VerifyCertificate(policy)
 	if err != nil {
@@ -142,4 +184,31 @@ func attestedFingerprint(src keySources) (string, error) {
 		}
 	}
 	return "", errors.New("the monitor's attested certificate carries no signing key")
+}
+
+// resolveDigest reads the build the control plane says an app runs.
+func resolveDigest(controlPlane, appID string) (string, error) {
+	if !strings.HasPrefix(strings.ToLower(controlPlane), "https://") {
+		return "", errors.New("--control-plane must be an https URL")
+	}
+	client := &http.Client{Timeout: 20 * time.Second}
+	resp, err := client.Get(strings.TrimRight(controlPlane, "/") + "/api/v1/apps/" + appID + "/resolve")
+	if err != nil {
+		return "", fmt.Errorf("the control plane: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("the control plane's resolve answered %d", resp.StatusCode)
+	}
+	var doc struct {
+		AppID       string `json:"app_id"`
+		ImageDigest string `json:"image_digest"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&doc); err != nil {
+		return "", fmt.Errorf("the control plane's resolve: %w", err)
+	}
+	if !strings.EqualFold(strings.ReplaceAll(doc.AppID, "-", ""), strings.ReplaceAll(appID, "-", "")) {
+		return "", errors.New("the control plane resolved another app")
+	}
+	return doc.ImageDigest, nil
 }

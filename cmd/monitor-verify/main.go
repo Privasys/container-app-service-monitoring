@@ -58,6 +58,9 @@ func main() {
 	asURL := flags.String("attestation-server", "", "with --attest: the attestation server that verifies the quote")
 	asToken := flags.String("attestation-token", "", "with --attest: a token for the attestation server")
 	debug := flags.Bool("allow-debug-images", false, "with --attest: accept a monitor on a development image")
+	appID := flags.String("app-id", "", "with --attest: the monitor's app id, which its certificate must carry (OID 1.3.6.1.4.1.65230.4.1)")
+	digest := flags.String("image-digest", "", "with --attest: the monitor's build digest, hex, which its certificate must carry (OID 1.3.6.1.4.1.65230.4.2); read from --control-plane when not given")
+	controlPlane := flags.String("control-plane", "", "with --attest: the control plane (https) to read the monitor app's build from")
 	anchorURL := flags.String("anchor", "", "confirm the key against the anchor the control plane holds for the monitor: its URL")
 	keySHA := flags.String("key-sha256", "", "confirm the key against a fingerprint you obtained yourself, hex")
 	unconfirmed := flags.Bool("unconfirmed-key", false, "use the key without confirming it, and say so")
@@ -73,6 +76,7 @@ func main() {
 	if command != "lineage" {
 		keyCheck, err = confirmKey(pub, keySources{
 			Attest: *attest, AttestationServer: *asURL, AttestationToken: *asToken, AllowDebug: *debug,
+			AppID: *appID, ImageDigest: *digest, ControlPlane: *controlPlane,
 			Anchor: *anchorURL, Fingerprint: *keySHA, Unconfirmed: *unconfirmed,
 		})
 		if err != nil {
@@ -135,9 +139,12 @@ monitor-verify checks a Privasys service monitor's evidence offline.
   monitor-verify report  <report.json>   --key <key.json>
 
 The key is used only once it is confirmed, by one of:
-  --attest <host[:port]> [--attestation-server URL --attestation-token T]
-      the SHA-256 the monitor's attested certificate carries (OID 1.3.6.1.4.1.65230.5.4.1)
-  --anchor <url>      the fingerprint the control plane's anchor holds for the monitor
+  --attest <host[:port]> --app-id ID (--image-digest HEX | --control-plane URL)
+           --attestation-server URL [--attestation-token T]
+      the SHA-256 the monitor's attested certificate carries (OID 1.3.6.1.4.1.65230.5.4.1),
+      in a certificate whose quote verifies and which carries the monitor's own app id
+      and build, which the runtime sets and an app cannot
+  --anchor <https url> the fingerprint the control plane's anchor holds for the monitor
   --key-sha256 <hex>  a fingerprint you obtained yourself
   --unconfirmed-key   use it anyway; the result says the key is not confirmed
 `))

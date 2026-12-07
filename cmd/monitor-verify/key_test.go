@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/checkpoint"
@@ -35,15 +36,38 @@ func TestTheKeyIsConfirmedBeforeItIsUsed(t *testing.T) {
 		t.Fatal("an unconfirmed key must say so")
 	}
 	sc, _ := checkpoint.Sign(priv, "k", model.Checkpoint{Instance: "m", Version: 3, Root: "ab"})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"anchor": map[string]any{"checkpoint": sc, "key_sha256": fp}})
 	}))
 	defer srv.Close()
+	anchorClient = srv.Client()
+	if _, err := confirmKey(pub, keySources{Anchor: "http" + srv.URL[len("https"):]}); err == nil {
+		t.Fatal("an anchor over plain HTTP was used")
+	}
 	if c, err := confirmKey(pub, keySources{Anchor: srv.URL}); err != nil || !c.ok {
 		t.Fatalf("the anchor: %+v %v", c, err)
 	}
 	other, _, _ := ed25519.GenerateKey(nil)
 	if _, err := confirmKey(other, keySources{Anchor: srv.URL}); err == nil {
 		t.Fatal("an anchor whose checkpoint does not verify under the key confirmed it")
+	}
+}
+
+// An attested certificate confirms nothing unless its quote is verified and
+// it carries the monitor's own app id and build: any app can put a
+// fingerprint in its own certificate.
+func TestAnAttestedKeyNeedsTheQuoteAndTheMonitorsIdentity(t *testing.T) {
+	pub, _, _ := ed25519.GenerateKey(nil)
+	_, err := confirmKey(pub, keySources{Attest: "monitor.example", AppID: "0f2c1d9e-3b4a-4c5d-8e6f-7a8b9c0d1e2f", ImageDigest: strings.Repeat("ab", 32)})
+	if err == nil || !strings.Contains(err.Error(), "quote not verified") {
+		t.Fatalf("without an attestation server: %v", err)
+	}
+	_, err = confirmKey(pub, keySources{Attest: "monitor.example", AttestationServer: "https://as.example", ImageDigest: strings.Repeat("ab", 32)})
+	if err == nil || !strings.Contains(err.Error(), "--app-id") {
+		t.Fatalf("without the monitor's app id: %v", err)
+	}
+	_, err = confirmKey(pub, keySources{Attest: "monitor.example", AttestationServer: "https://as.example", AppID: "0f2c1d9e-3b4a-4c5d-8e6f-7a8b9c0d1e2f"})
+	if err == nil || !strings.Contains(err.Error(), "build") {
+		t.Fatalf("without the monitor's build: %v", err)
 	}
 }
