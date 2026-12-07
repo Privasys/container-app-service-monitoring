@@ -70,8 +70,8 @@ func normalisePlatformClock(req *PlatformClock, callbackURL string) (*PlatformCl
 	out := *req
 	out.ManagementURL = strings.TrimRight(strings.TrimSpace(out.ManagementURL), "/")
 	u, err := url.Parse(out.ManagementURL)
-	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
-		return nil, fmt.Errorf("configure: platform_clock needs the management_url of the platform")
+	if err != nil || u.Host == "" || u.Scheme != "https" {
+		return nil, fmt.Errorf("configure: platform_clock needs the https management_url of the platform")
 	}
 	out.CallbackURL = strings.TrimSpace(out.CallbackURL)
 	if out.CallbackURL == "" {

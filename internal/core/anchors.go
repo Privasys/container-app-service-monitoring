@@ -78,6 +78,11 @@ func (m *Monitor) IssueCheckpoint(reason string) (*model.SignedCheckpoint, error
 }
 
 func (m *Monitor) issueCheckpoint(tx *store.Tx, reason string) (*model.SignedCheckpoint, error) {
+	if halt, err := readHalt(tx); err != nil {
+		return nil, err
+	} else if halt != nil {
+		return nil, ErrSigningHalted
+	}
 	root, version := tx.Root()
 	previous, err := latestCheckpoint(tx)
 	if err != nil {

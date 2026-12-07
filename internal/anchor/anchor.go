@@ -12,21 +12,28 @@
 // The control plane does not offer the endpoint yet. The monitor's side is
 // built against the Store interface below, and the HTTP client speaks the
 // endpoint docs/operations.md specifies; until the control plane serves it,
-// every call answers 404, which the monitor reads as "no anchor service",
-// logs, and carries on as before.
+// every call answers 404, which the monitor reads as "no anchor service": it
+// logs at error level that rollback protection is not active, queues its
+// checkpoints, and runs. Once the control plane has accepted a checkpoint,
+// the ledger records it, and from then on a start that cannot read the
+// anchor back is refused.
 package anchor
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -115,24 +122,116 @@ func Fingerprint(pub ed25519.PublicKey) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// -- starting -----------------------------------------------------------------
+
+// Errors of the start check.
+var (
+	// ErrAnchorLost means the anchor was seen before and cannot be read now.
+	ErrAnchorLost = errors.New("anchor: the control plane anchored this ledger's checkpoints before, and the anchor cannot be read now")
+)
+
+// StartOptions are what the start check needs.
+type StartOptions struct {
+	// Store is the anchor, or nil when no control plane is configured.
+	Store    Store
+	Instance string
+	// Seen is whether the ledger recorded that the control plane accepted
+	// one of its checkpoints.
+	Seen  bool
+	Local Local
+	Log   *slog.Logger
+}
+
+// State says whether rollback protection is active, for the logs and the
+// census lines.
+type State string
+
+// States.
+const (
+	StateActive        State = "active"
+	StateNoService     State = "not active (no anchor service)"
+	StateNoPlane       State = "not active (no control plane)"
+	StateUnreachable   State = "not active (the anchor could not be read)"
+	StateRefused       State = "refused"
+	StateSigningHalted State = "signing halted (the anchor refused a checkpoint as a fork)"
+)
+
+// Start checks the ledger against its anchor before the monitor runs.
+//
+// Once the control plane has accepted a checkpoint (Seen), any failure to
+// read the anchor back refuses the start: no control plane, a 404, a
+// network error, a 5xx, a timeout. Before that, the monitor runs without
+// rollback protection, and the state says so; the control plane does not
+// serve the endpoint yet, so this is where every monitor is today.
+func Start(ctx context.Context, o StartOptions) (State, error) {
+	if o.Store == nil {
+		if o.Seen {
+			return StateRefused, fmt.Errorf("%w: no control plane is configured", ErrAnchorLost)
+		}
+		return StateNoPlane, nil
+	}
+	rec, err := o.Store.Latest(ctx, o.Instance)
+	switch {
+	case err != nil && o.Seen:
+		return StateRefused, fmt.Errorf("%w: %v", ErrAnchorLost, err)
+	case errors.Is(err, ErrUnavailable):
+		o.Log.Error("ROLLBACK PROTECTION IS NOT ACTIVE: the control plane offers no anchor service, so the ledger is not checked against a checkpoint it published")
+		return StateNoService, nil
+	case err != nil:
+		o.Log.Error("ROLLBACK PROTECTION IS NOT ACTIVE: the anchor could not be read, and the control plane has never accepted a checkpoint of this ledger", "error", err)
+		return StateUnreachable, nil
+	}
+	if rec == nil && o.Seen {
+		return StateRefused, fmt.Errorf("%w: the anchor holds nothing for this instance", ErrAnchorLost)
+	}
+	if err := Check(o.Local, rec); err != nil {
+		return StateRefused, err
+	}
+	return StateActive, nil
+}
+
 // -- publishing ---------------------------------------------------------------
 
 // Publisher publishes checkpoints in the background, in order, each until it
-// lands. A checkpoint the anchor refuses as a fork is logged as the alarm it
-// is, and dropped.
+// lands. A checkpoint signed before the anchor is known is queued, and so is
+// every one while the anchor answers 404. A checkpoint the anchor refuses as
+// a fork stops the publishing: OnFork is told (the process halts signing and
+// pages), and nothing more is sent until the process starts again.
 type Publisher struct {
-	Store    Store
-	Instance string
-	Key      ed25519.PublicKey
-	Log      *slog.Logger
-	// OnFork is told when the anchor refuses a checkpoint as a fork.
-	OnFork func(sc *model.SignedCheckpoint, err error)
+	// RetryUnavailable is how long to wait before asking an anchor that
+	// answered 404 again; ten minutes when zero.
+	RetryUnavailable time.Duration
+	// RetryFailed is how long to wait after any other failure; a minute
+	// when zero.
+	RetryFailed time.Duration
 
 	mu          sync.Mutex
+	store       Store
+	instance    string
+	key         ed25519.PublicKey
+	log         *slog.Logger
+	onFork      func(sc *model.SignedCheckpoint, err error)
+	onPublished func(sc *model.SignedCheckpoint)
 	queue       []*model.SignedCheckpoint
 	last        uint64
 	wake        chan struct{}
 	unavailable bool
+	forked      bool
+}
+
+// NewPublisher returns a publisher that queues until it is configured.
+func NewPublisher(log *slog.Logger) *Publisher {
+	return &Publisher{log: log, wake: make(chan struct{}, 1)}
+}
+
+// Configure sets where checkpoints go. onFork is told of a checkpoint the
+// anchor refused; onPublished of each one it accepted.
+func (p *Publisher) Configure(store Store, instance string, key ed25519.PublicKey,
+	onFork func(*model.SignedCheckpoint, error), onPublished func(*model.SignedCheckpoint)) {
+	p.mu.Lock()
+	p.store, p.instance, p.key, p.onFork, p.onPublished = store, instance, key, onFork, onPublished
+	p.mu.Unlock()
+	p.poke()
 }
 
 // Add queues a checkpoint. It never blocks.
@@ -141,81 +240,107 @@ func (p *Publisher) Add(sc *model.SignedCheckpoint) {
 		return
 	}
 	p.mu.Lock()
-	if sc.Checkpoint.Version > p.last {
+	if sc.Checkpoint.Version > p.last && !p.forked {
 		p.queue = append(p.queue, sc)
 		p.last = sc.Checkpoint.Version
 	}
-	if p.wake == nil {
-		p.wake = make(chan struct{}, 1)
-	}
-	wake := p.wake
 	p.mu.Unlock()
+	p.poke()
+}
+
+func (p *Publisher) poke() {
 	select {
-	case wake <- struct{}{}:
+	case p.wake <- struct{}{}:
 	default:
 	}
 }
 
+// Queued is how many checkpoints wait to be published.
+func (p *Publisher) Queued() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.queue)
+}
+
 // Run publishes until ctx ends.
 func (p *Publisher) Run(ctx context.Context) {
-	p.mu.Lock()
-	if p.wake == nil {
-		p.wake = make(chan struct{}, 1)
-	}
-	wake := p.wake
-	p.mu.Unlock()
-	retry := time.Minute
 	for {
-		if err := p.Flush(ctx); err != nil && !errors.Is(err, ErrUnavailable) {
-			p.Log.Error("could not publish a checkpoint to the anchor; it is tried again", "error", err)
+		wait := time.Duration(0)
+		err := p.Flush(ctx)
+		switch {
+		case errors.Is(err, ErrUnavailable):
+			wait = p.RetryUnavailable
+			if wait <= 0 {
+				wait = 10 * time.Minute
+			}
+		case err != nil:
+			p.log.Error("could not publish a checkpoint to the anchor; it is tried again", "error", err)
+			wait = p.RetryFailed
+			if wait <= 0 {
+				wait = time.Minute
+			}
+		}
+		if wait > 0 {
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(retry):
+			case <-time.After(wait):
 			}
 			continue
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-wake:
+		case <-p.wake:
 		}
 	}
 }
 
-// Flush publishes what is queued, oldest first.
+// Flush publishes what is queued, oldest first. A 404 keeps the queue as it
+// is, for when the anchor exists.
 func (p *Publisher) Flush(ctx context.Context) error {
 	for {
 		p.mu.Lock()
-		if len(p.queue) == 0 {
+		store, instance, key := p.store, p.instance, p.key
+		onFork, onPublished := p.onFork, p.onPublished
+		if store == nil || p.forked || len(p.queue) == 0 {
 			p.mu.Unlock()
 			return nil
 		}
 		sc := p.queue[0]
 		p.mu.Unlock()
-		err := p.Store.Publish(ctx, p.Instance, sc, p.Key)
+		err := store.Publish(ctx, instance, sc, key)
 		switch {
 		case errors.Is(err, ErrUnavailable):
 			p.mu.Lock()
 			if !p.unavailable {
-				p.Log.Warn("the control plane offers no anchor service yet; checkpoints are not anchored")
+				p.log.Error("ROLLBACK PROTECTION IS NOT ACTIVE: the control plane offers no anchor service; checkpoints are queued until it does",
+					"queued", len(p.queue))
 			}
 			p.unavailable = true
-			p.queue = nil
 			p.mu.Unlock()
 			return err
 		case errors.Is(err, ErrFork):
-			p.Log.Error("THE ANCHOR REFUSED A CHECKPOINT AS A FORK: it holds a different checkpoint for this version",
+			p.log.Error("THE ANCHOR REFUSED A CHECKPOINT AS A FORK: it holds a different checkpoint for this version, or a later one; signing stops until an operator acts",
 				"version", sc.Checkpoint.Version, "root", sc.Checkpoint.Root, "error", err)
-			if p.OnFork != nil {
-				p.OnFork(sc, err)
+			p.mu.Lock()
+			p.forked = true
+			p.queue = nil
+			p.mu.Unlock()
+			if onFork != nil {
+				onFork(sc, err)
 			}
+			return nil
 		case err != nil:
 			return err
 		}
 		p.mu.Lock()
+		p.unavailable = false
 		p.queue = p.queue[1:]
 		p.mu.Unlock()
+		if onPublished != nil {
+			onPublished(sc)
+		}
 	}
 }
 
@@ -264,4 +389,47 @@ func (h *HTTP) Latest(ctx context.Context, instance string) (*Record, error) {
 		return nil, err
 	}
 	return out.Record, nil
+}
+
+// HTTPSCaller calls the anchor endpoint at an https base URL with a client
+// of the caller's choosing. It refuses any other scheme: the anchor is what
+// a rollback is checked against, and it is not read in the clear.
+func HTTPSCaller(base string, client *http.Client) (Caller, error) {
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return nil, fmt.Errorf("anchor: %q is not an https URL", base)
+	}
+	base = strings.TrimRight(base, "/")
+	return func(ctx context.Context, method, path string, body, out any) (int, error) {
+		var rdr io.Reader
+		if body != nil {
+			raw, err := json.Marshal(body)
+			if err != nil {
+				return 0, err
+			}
+			rdr = bytes.NewReader(raw)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, base+path, rdr)
+		if err != nil {
+			return 0, err
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if resp.StatusCode/100 != 2 {
+			return resp.StatusCode, fmt.Errorf("anchor: %s %s answered %d", method, path, resp.StatusCode)
+		}
+		if out != nil {
+			if err := json.Unmarshal(raw, out); err != nil {
+				return resp.StatusCode, err
+			}
+		}
+		return resp.StatusCode, nil
+	}, nil
 }

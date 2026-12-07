@@ -245,7 +245,11 @@ A reader takes the signing key from this certificate, never from a plain HTTP fe
 
 ## The anchor
 
-Each signed checkpoint is published to the control plane, in the background and in order. On start, the monitor reads back the latest checkpoint the control plane holds for it and refuses to run, and pages its team, when its ledger is behind it (a restore of an older copy of its storage) or holds a different checkpoint at that version (a fork). The control plane refuses a second, different checkpoint for a version it already holds. The endpoint is specified in [operations](operations.md#the-anchor-endpoint); the control plane does not serve it yet, and until it does the monitor logs that checkpoints are not anchored and runs as before.
+Each signed checkpoint is published to the control plane, in the background and in order; those signed before the anchor is known, or while it answers 404, are queued. On start, the monitor reads back the latest checkpoint the control plane holds for it and refuses to run, and pages its team, when its ledger is behind it (a restore of an older copy of its storage) or holds a different checkpoint at that version (a fork). The control plane refuses a second, different checkpoint for a version it already holds; when it refuses one, the monitor stops signing checkpoints, ledger-wide, until an operator clears the halt.
+
+The first time the control plane accepts a checkpoint, the ledger records it ("anchor seen"). From then on, any failure to read the anchor back at start (no control plane, 404, a network error, 5xx, a timeout) refuses the start and pages: an attacker who can make the anchor unreachable cannot thereby switch the check off. The control plane is only ever reached over https.
+
+**Until the control plane serves the endpoint, v0.2.0 runs without rollback protection.** The endpoint is specified in [operations](operations.md#the-anchor-endpoint). Until then every call answers 404: the monitor logs at error level that rollback protection is not active, says so in every census line (`rollback_protection` in the `open descriptors` line), queues its checkpoints, and runs. The status page's attestation panel says "Rollback protection: not active (no anchor service)".
 
 There is no public witness: anyone who connects sees the live root in the attested certificate and can keep it, and a customer who wants a public record keeps one.
 

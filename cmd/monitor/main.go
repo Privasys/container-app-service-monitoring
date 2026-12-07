@@ -137,14 +137,10 @@ func run(log *slog.Logger) error {
 	}
 	rounds := core.NewRounds(st, nil, log)
 	rounds.Lag = cfg.RollupLag
-	// Every checkpoint signed is anchored at the control plane, once it is
-	// known (see below); until then they queue.
-	publisher := &anchor.Publisher{Log: log}
-	published := func(sc *model.SignedCheckpoint) {
-		if publisher.Store != nil {
-			publisher.Add(sc)
-		}
-	}
+	// Every checkpoint signed is anchored at the control plane. Those
+	// signed before the anchor is known (see below) queue.
+	publisher := anchor.NewPublisher(log)
+	published := publisher.Add
 
 	egress := journey.NewAllowlist()
 	openEgress := !cfg.OnPlatform() && cfg.DevAuth
@@ -357,17 +353,12 @@ func run(log *slog.Logger) error {
 		attester.AllowDebugImages = pc.AllowDebugImages
 	}
 	// The anchor: the ledger must not be behind, or beside, the latest
-	// checkpoint it published to the control plane. If it is, the monitor
-	// does not run, and its team is told.
-	if platformAPI != nil {
-		store := &anchor.HTTP{Call: platformAPI.Call}
-		if err := checkAnchor(ctx, log, mon, material, store, cfg.Name); err != nil {
-			pageRefusal(ctx, log, platformAPI, cfg.AppID)
-			return err
-		}
-		publisher.Store, publisher.Instance, publisher.Key = store, cfg.Name, material.PublicKey()
-		publisher.OnFork = func(*model.SignedCheckpoint, error) { pageRefusal(ctx, log, platformAPI, cfg.AppID) }
-		go publisher.Run(ctx)
+	// checkpoint it published to the control plane. If it is, or if the
+	// anchor was seen before and cannot be read now, the monitor does not
+	// run, and its team is told.
+	if err := startAnchor(ctx, log, mon, material, platformAPI, publisher, cfg); err != nil {
+		pageRefusal(ctx, log, platformAPI, cfg.AppID)
+		return err
 	}
 
 	recordBoot(log, mon)
@@ -899,7 +890,8 @@ func countDescriptors(ctx context.Context, log *slog.Logger) {
 				level = slog.LevelWarn
 			}
 			log.Log(ctx, level, "open descriptors", "total", c.Total, "limit", c.Limit,
-				"sockets", c.Sockets, "files", c.Files, "other", c.Other, "top", c.Top(8))
+				"sockets", c.Sockets, "files", c.Files, "other", c.Other, "top", c.Top(8),
+				"rollback_protection", anchorState.Load())
 		}
 		select {
 		case <-ctx.Done():
@@ -909,33 +901,91 @@ func countDescriptors(ctx context.Context, log *slog.Logger) {
 	}
 }
 
-// checkAnchor compares the ledger with the latest checkpoint the control
-// plane holds for this instance. A control plane that offers no anchor
-// service, or cannot be reached, is logged and the monitor runs; a ledger
-// behind its anchor, or forked from it, is refused.
-func checkAnchor(ctx context.Context, log *slog.Logger, mon *core.Monitor, material *keys.Material, store anchor.Store, instance string) error {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	rec, err := store.Latest(ctx, instance)
-	switch {
-	case errors.Is(err, anchor.ErrUnavailable):
-		log.Warn("the control plane offers no anchor service yet; the ledger is not checked against a published checkpoint")
-		return nil
-	case err != nil:
-		log.Error("could not read the anchored checkpoint; the ledger is not checked against it this time", "error", err)
-		return nil
+// anchorState is whether rollback protection is active, for the census
+// lines: it is said every ten minutes, not only at the start.
+var anchorState atomic.Value
+
+func init() { anchorState.Store(string(anchor.StateNoPlane)) }
+
+// startAnchor checks the ledger against its anchor, deals with a signing
+// halt, and starts publishing.
+//
+// Before the control plane has ever accepted a checkpoint, a missing anchor
+// service lets the monitor run without rollback protection, logged at error
+// level and said in every census line. Once it has, any failure to read the
+// anchor back refuses the start. A signing halt (the anchor refused a
+// checkpoint as a fork) stays until an operator names the refused version in
+// MONITOR_ANCHOR_CLEAR_HALT.
+func startAnchor(ctx context.Context, log *slog.Logger, mon *core.Monitor, material *keys.Material,
+	platformAPI *clock.Platform, publisher *anchor.Publisher, cfg *config.Config) error {
+	var store anchor.Store
+	if platformAPI != nil {
+		store = &anchor.HTTP{Call: platformAPI.Call}
+	}
+	seen, err := mon.AnchorSeen()
+	if err != nil {
+		return err
 	}
 	version, err := mon.Version()
 	if err != nil {
 		return err
 	}
-	if err := anchor.Check(anchor.Local{Version: version, CheckpointAt: mon.CheckpointAt, PublicKey: material.PublicKey()}, rec); err != nil {
-		log.Error("REFUSING TO RUN: the ledger does not match the checkpoint it published", "error", err)
+	readCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	state, err := anchor.Start(readCtx, anchor.StartOptions{
+		Store: store, Instance: cfg.Name, Seen: seen != nil, Log: log,
+		Local: anchor.Local{Version: version, CheckpointAt: mon.CheckpointAt, PublicKey: material.PublicKey()},
+	})
+	cancel()
+	anchorState.Store(string(state))
+	if err != nil {
+		log.Error("REFUSING TO RUN: the ledger cannot be checked against the checkpoint it published", "error", err)
 		return err
 	}
-	if rec != nil {
-		log.Info("the ledger extends the checkpoint it published", "anchored_version", rec.Checkpoint.Checkpoint.Version, "version", version)
+	log.Log(ctx, map[bool]slog.Level{true: slog.LevelInfo, false: slog.LevelError}[state == anchor.StateActive],
+		"rollback protection", "state", string(state))
+
+	halt, err := mon.Halt()
+	if err != nil {
+		return err
 	}
+	if halt != nil {
+		if clear := os.Getenv("MONITOR_ANCHOR_CLEAR_HALT"); clear != "" && clear == fmt.Sprint(halt.Version) {
+			if err := mon.ClearHalt(halt.Version); err != nil {
+				return err
+			}
+			log.Warn("an operator cleared the signing halt", "version", halt.Version, "root", halt.Root)
+		} else {
+			anchorState.Store(string(anchor.StateSigningHalted))
+			log.Error("SIGNING IS HALTED: the anchor refused a checkpoint as a fork; no checkpoint is signed until an operator clears it (see docs/operations.md)",
+				"version", halt.Version, "root", halt.Root, "reason", halt.Reason)
+			pageRefusal(ctx, log, platformAPI, cfg.AppID)
+		}
+	}
+	if store == nil {
+		return nil
+	}
+	recorded := seen != nil
+	publisher.Configure(store, cfg.Name, material.PublicKey(),
+		func(sc *model.SignedCheckpoint, ferr error) {
+			anchorState.Store(string(anchor.StateSigningHalted))
+			if err := mon.HaltSigning(sc, ferr.Error()); err != nil {
+				log.Error("could not halt signing after the anchor refused a checkpoint", "error", err)
+			}
+			pageRefusal(ctx, log, platformAPI, cfg.AppID)
+		},
+		func(sc *model.SignedCheckpoint) {
+			if !recorded {
+				if err := mon.RecordAnchorSeen(sc.Checkpoint.Version); err != nil {
+					log.Error("could not record that the anchor holds the checkpoints", "error", err)
+					return
+				}
+				recorded = true
+			}
+			if anchorState.Load() != string(anchor.StateSigningHalted) {
+				anchorState.Store(string(anchor.StateActive))
+			}
+		})
+	go publisher.Run(ctx)
 	return nil
 }
 

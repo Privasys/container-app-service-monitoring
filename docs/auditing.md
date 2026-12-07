@@ -171,7 +171,9 @@ document verifies.
 
 A checkpoint signs the version, the root and the history head of the ledger, which bind its whole state: since v0.2.0 the instance's and every app's rows at once. Its short summary says nothing about any app: the number of the last transaction across the ledger, the last round committed, the vantage, and where the commitment key came from. Older checkpoints, which counted an app's monitors, incidents and reports, still verify.
 
-A checkpoint is issued every six hours, when the monitor stops, and whenever a proof is asked for at a state no checkpoint covers yet. Each is published to the control plane's anchor (see [architecture](architecture.md#the-anchor)), so a monitor restored from an older copy of its storage refuses to run rather than sign a second history.
+A checkpoint is issued every six hours and when the monitor stops. Each is published to the control plane's anchor (see [architecture](architecture.md#the-anchor)), so that a monitor restored from an older copy of its storage refuses to run rather than sign a second history.
+
+**Rollback protection is not active yet.** The control plane does not serve the anchor endpoint, so v0.2.0 runs without it: nothing outside the monitor holds its checkpoints, and a monitor restored from an older copy of its storage would not notice. The monitor says so in its logs, and the status page says "Rollback protection: not active (no anchor service)". Until the control plane serves the endpoint, the protection against a rollback is the checkpoints you hold yourself: a checkpoint you received, for a version the monitor later signs differently, is equivocation, and `monitor-verify chain` finds it.
 
 ## Audit and then prune
 
