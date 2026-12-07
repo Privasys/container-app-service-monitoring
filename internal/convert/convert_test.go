@@ -106,6 +106,8 @@ func fillApp(t *testing.T, st *store.Store) {
 	// The hour before the upgrade's day: only its hour row is left.
 	hourOnly := now.Truncate(time.Hour).Add(-5 * time.Hour).Unix()
 	stmts = append(stmts, bucket("mon-reachable", hourOnly, 3600, 60, 0, "up"))
+	// The hour before it had an outage, and is kept only as its hour row too.
+	stmts = append(stmts, bucket("mon-reachable", hourOnly-3600, 3600, 50, 10, "down"))
 	for i, kind := range []string{model.KindServiceUpsert, model.KindSamples, model.KindIncidentOpen, model.KindRollup} {
 		stmts = append(stmts, store.Insert("transactions", map[string]any{
 			"txid": strings.Repeat(string(rune('a'+i)), 64), "tenant": app, "kind": kind, "service_id": "svc-app",
@@ -267,6 +269,11 @@ func (v *volume) checkConverted(t *testing.T, source, finalRoot string) {
 	hourOnly := now.Truncate(time.Hour).Add(-5 * time.Hour).Unix()
 	if r := at[hourOnly]; r == nil || r.Width != hours.Hour || r.Done.Count() != 12 || r.OK.Count() != 12 {
 		t.Fatalf("an hour kept only as an up hour row is up in every round: %+v", r)
+	}
+	// The outage hour keeps its downtime: ten readings down in sixty is two
+	// rounds of twelve, rounded up, never fewer.
+	if r := at[hourOnly-3600]; r == nil || r.Done.Count() != 12 || r.OK.Count() != 10 {
+		t.Fatalf("an outage hour kept only as an hour row lost its downtime: %+v", r)
 	}
 	lastHour := now.Add(-time.Hour).Truncate(time.Hour).Unix()
 	if done, ok := state(lastHour); !done || !ok {
@@ -593,5 +600,22 @@ func TestTheDirectoryAMoveLeftIsKeptThenRemoved(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(tenantDir, "record")); !os.IsNotExist(err) {
 		t.Fatalf("the directory a move left is still there: %v", err)
+	}
+}
+
+func TestAnHourKeptAsCountsIsNeverLessDownThanItsCounts(t *testing.T) {
+	for _, c := range []struct {
+		good, down       int64
+		done, downRounds int
+	}{
+		{0, 0, 0, 0}, {1, 0, 1, 0}, {0, 1, 1, 1}, {59, 1, 12, 1}, {50, 10, 12, 2}, {6, 6, 12, 6}, {2, 1, 3, 1}, {0, 60, 12, 12},
+	} {
+		done, down := hourOnlyRounds(c.good, c.down)
+		if done != c.done || down != c.downRounds {
+			t.Errorf("%d good, %d down: %d done, %d down; want %d, %d", c.good, c.down, done, down, c.done, c.downRounds)
+		}
+		if c.down > 0 && float64(down)/float64(done) < float64(c.down)/float64(c.good+c.down) {
+			t.Errorf("%d good, %d down: %d of %d rounds down is less than the counts say", c.good, c.down, down, done)
+		}
 	}
 }

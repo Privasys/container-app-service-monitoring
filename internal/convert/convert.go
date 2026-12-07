@@ -1223,9 +1223,8 @@ func (c *converter) checkRows(rec record, ch *check, first, now int64) ([]*hours
 // hourRow is one hour of a check, from what the record kept of it: its
 // minutes where it kept them, and otherwise its hour row. A round is done
 // when a minute in it read the service, and up when none of those minutes
-// was down. An hour the record kept only as an hour row is up in every round
-// when it was up throughout, and not known otherwise: which of its rounds
-// were down cannot be told from it.
+// was down. An hour the record kept only as an hour row is turned into
+// rounds by its counts (see hourOnlyRounds).
 func (c *converter) hourRow(rec record, ch *check, h int64) *hours.Row {
 	row := &hours.Row{
 		App: rec.app, Check: ch.id, Component: ch.component, Service: ch.service,
@@ -1271,12 +1270,20 @@ func (c *converter) hourRow(rec record, ch *check, h int64) *hours.Row {
 			row.Attempts = row.Up + row.Degraded + row.Down + row.Errors
 			row.Maint = int64(b.InMaintenance)
 			row.LatencyP50, row.LatencyP95, row.LatencyMax = int64(b.LatencyP50), int64(b.LatencyP95), int64(b.LatencyMax)
-			if b.Down == 0 && b.Up+b.Degraded > 0 {
-				for i := 0; i < 12; i++ {
-					row.Done.Set(i)
+			skip = map[string]int64{}
+			done, down := hourOnlyRounds(row.Up+row.Degraded, row.Down)
+			for i := 0; i < done; i++ {
+				row.Done.Set(i)
+				if i >= down {
 					row.OK.Set(i)
 				}
-				skip = map[string]int64{}
+			}
+			if done < 12 {
+				if done == 0 && row.Errors > 0 {
+					skip[hours.ReasonError] = int64(12 - done)
+				} else {
+					skip[hours.ReasonConverted] = int64(12 - done)
+				}
 			}
 		}
 	} else {
@@ -1294,4 +1301,23 @@ func quantile(values []int64, q float64) int64 {
 	}
 	sort.Slice(values, func(i, j int) bool { return values[i] < values[j] })
 	return values[int(q*float64(len(values)-1))]
+}
+
+// hourOnlyRounds turns an hour kept only as counts into rounds: as many done
+// rounds as it had readings of the service, up to the hour's twelve, and of
+// those, as many down as the share of down readings justifies, rounded up, so
+// an outage is never made smaller than the counts say. Which rounds they were
+// cannot be told from the counts: the down rounds are placed first, and the
+// row says it was converted.
+func hourOnlyRounds(good, down int64) (done, downRounds int) {
+	readings := good + down
+	if readings <= 0 {
+		return 0, 0
+	}
+	done = int(min(readings, 12))
+	if down > 0 {
+		downRounds = int((int64(done)*down + readings - 1) / readings)
+		downRounds = max(downRounds, 1)
+	}
+	return done, downRounds
 }
