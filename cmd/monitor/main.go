@@ -194,6 +194,9 @@ func run(log *slog.Logger) error {
 	egressID := clock.NewEgressIdentity(cfg.ManagerURL, cfg.ContainerToken)
 	clockSvc := clock.NewService(mon, clock.NewSigner(clockKey), timesource.New(),
 		clock.RATLSFactory(egressID), log)
+	// A round's row records its time by the trusted clock, on the instance
+	// that runs it.
+	rounds.Trusted = clockSvc.TrustedMs
 
 	// One monitor per app, beside the instance's own. Each opens its own
 	// record under its own key; nothing here runs until Start.

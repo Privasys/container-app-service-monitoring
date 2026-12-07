@@ -1006,3 +1006,16 @@ func (s *Service) Fleet() (*Fleet, error) {
 func (s *Service) AttestationCredentials(ctx context.Context) (server, token string, err error) {
 	return s.credentials(ctx)
 }
+
+// TrustedMs is the trusted clock's time in Unix milliseconds, or 0 when it
+// has none (the platform clock is off, or NTS has not answered yet): what a
+// round's row records as the round's time.
+func (s *Service) TrustedMs() int64 {
+	if !s.Enabled() {
+		return 0
+	}
+	if t, ok := s.clock.Now(); ok {
+		return t.UnixMilli()
+	}
+	return 0
+}
