@@ -669,7 +669,31 @@ func TestTheInstancesContinuityIsPublic(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp2.Body.Close()
-	if resp2.StatusCode != http.StatusNotFound {
+	if resp2.StatusCode != http.StatusBadRequest && resp2.StatusCode != http.StatusNotFound {
 		t.Fatalf("a checkpoint the monitor never issued: %d", resp2.StatusCode)
+	}
+}
+
+// Anyone may ask for the public continuity proof, so one answer is bounded,
+// and a range backwards is refused.
+func TestAPublicContinuityProofIsBounded(t *testing.T) {
+	srv, _, _, s := buildAppServer(t)
+	first, err := s.mon.IssueCheckpoint("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := first.Checkpoint.Version
+	for _, q := range []string{
+		"from=" + strconv.FormatUint(v, 10) + "&to=" + strconv.FormatUint(v+maxPublicContinuity+1, 10),
+		"from=" + strconv.FormatUint(v+1, 10) + "&to=" + strconv.FormatUint(v, 10),
+	} {
+		resp, err := http.Get(srv.URL + "/api/v1/public/proofs/continuity?" + q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: %d, want 400", q, resp.StatusCode)
+		}
 	}
 }

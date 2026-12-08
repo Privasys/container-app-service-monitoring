@@ -6,6 +6,7 @@ package api
 import (
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -450,12 +451,34 @@ func maxInt64(a, b int64) int64 {
 // same right as the public checkpoints: the proof is signed checkpoints and
 // the roots between them, and nothing a checkpoint does not already show.
 func (s *Server) publicContinuity(w http.ResponseWriter, r *http.Request) {
-	p := auth.Anonymous(s.pmon(r).Config().Tenant)
+	mon := s.pmon(r)
+	from, to := uint64(int64Param(r, "from")), uint64(int64Param(r, "to"))
+	// Anyone may ask, so one answer is bounded: at most maxPublicContinuity
+	// versions, a few megabytes of roots. A longer history is checked in
+	// steps, each starting at the last checkpoint of the one before.
+	if to == 0 {
+		latest, err := mon.LatestCheckpoint()
+		if err != nil || latest == nil {
+			writeError(w, http.StatusNotFound, "no continuity proof between these checkpoints", "no checkpoint has been issued yet")
+			return
+		}
+		to = latest.Checkpoint.Version
+	}
+	if to < from || to-from > maxPublicContinuity {
+		writeError(w, http.StatusBadRequest, "ask for a narrower range",
+			fmt.Sprintf("one answer covers at most %d versions; ask for to= at most from+%d, and continue from the last checkpoint", maxPublicContinuity, maxPublicContinuity))
+		return
+	}
+	p := auth.Anonymous(mon.Config().Tenant)
 	p.Grant(auth.PermCheckpoints)
-	proof, err := s.pmon(r).Continuity(p, uint64(int64Param(r, "from")), uint64(int64Param(r, "to")))
+	proof, err := mon.Continuity(p, from, to)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "no continuity proof between these checkpoints", err.Error())
 		return
 	}
 	writePublicJSON(w, http.StatusOK, proof)
 }
+
+// maxPublicContinuity bounds the versions one public continuity proof spans:
+// about 3 MB of roots, or some five months of rounds.
+const maxPublicContinuity = 50_000
