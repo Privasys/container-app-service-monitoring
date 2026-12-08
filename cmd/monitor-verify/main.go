@@ -803,10 +803,6 @@ func decodeBase64(s string) ([]byte, error) {
 // intervalProofs checks the proofs a report attaches for the intervals
 // inside its outages.
 func intervalProofs(report *model.Report, pub ed25519.PublicKey) []check {
-	cited := map[model.Bucket]bool{}
-	for _, b := range report.Evidence.Buckets {
-		cited[b] = true
-	}
 	n := 0
 	openProof := ""
 	for i := range report.Evidence.Proofs {
@@ -824,7 +820,7 @@ func intervalProofs(report *model.Report, pub ed25519.PublicKey) []check {
 				openProof = fmt.Sprintf("proof %d: %s: %s", i, c.name, c.detail)
 			}
 		}
-		if interval == nil || !cited[*interval] {
+		if interval == nil || !provesACited(*interval, report.Evidence.Buckets) {
 			return []check{fault("interval proofs", fmt.Sprintf("proof %d proves an interval the evidence does not hold", i))}
 		}
 	}
@@ -835,6 +831,27 @@ func intervalProofs(report *model.Report, pub ed25519.PublicKey) []check {
 		return []check{open("interval proofs", fmt.Sprintf("%d intervals inside the outages are in the rows that hold them, and at least one is read after its checkpoint (%s)", n, openProof))}
 	}
 	return []check{pass("interval proofs", fmt.Sprintf("%d intervals inside the outages are proven by the rows that hold them", n))}
+}
+
+// provesACited says whether a proven interval is one the evidence cites, or
+// holds one. A report's evidence is cut to its period, so an interval at
+// either end can start or stop inside a round, while its proof is of whole
+// rounds: rounds proven down are down for every second inside them. The
+// proof must still be of the same check, component, service and source, in
+// the same state.
+func provesACited(proven model.Bucket, cited []model.Bucket) bool {
+	for _, c := range cited {
+		if c == proven {
+			return true
+		}
+		if c.MonitorID == proven.MonitorID && c.ComponentID == proven.ComponentID &&
+			c.ServiceID == proven.ServiceID && c.Source == proven.Source &&
+			c.Verdict == proven.Verdict && c.Width > 0 && proven.Width > 0 &&
+			c.Start >= proven.Start && c.Start+c.Width <= proven.Start+proven.Width {
+			return true
+		}
+	}
+	return false
 }
 
 // newestOf reads the newest checkpoint of a chain document.

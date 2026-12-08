@@ -125,6 +125,38 @@ func TestTheVerifierProvesAMinuteAReportCites(t *testing.T) {
 	if f := failures(verifyReport(write("report.json", report), mon.PublicKey())); len(f) != 0 {
 		t.Fatalf("the report fails: %v", f)
 	}
+
+	// A period that starts and ends inside rounds cuts the outage it
+	// cites; the proof is of the whole rounds, which hold it.
+	cut, err := mon.GenerateReport(p, core.ReportRequest{
+		ServiceID: svc.ID, From: start + 390, To: start + 720, IncludeProofs: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cut.Evidence.Proofs) < 2 {
+		t.Fatalf("the cut report attaches no outage proof: %d proofs", len(cut.Evidence.Proofs))
+	}
+	if f := failures(verifyReport(write("report-cut.json", cut), mon.PublicKey())); len(f) != 0 {
+		t.Fatalf("a report whose period cuts its outage fails: %v", f)
+	}
+	// The proof of other rounds than the ones cited still fails, also when
+	// it is of the same stretch's state.
+	shifted := *cut
+	shifted.Evidence = &model.ReportEvidence{}
+	*shifted.Evidence = *cut.Evidence
+	shifted.Evidence.Proofs = append([]model.EvidenceBundle(nil), cut.Evidence.Proofs...)
+	lastCut := &shifted.Evidence.Proofs[len(shifted.Evidence.Proofs)-1]
+	if lastCut.Bucket == nil {
+		t.Fatal("the cut report's outage proof names no interval")
+	}
+	away := *lastCut.Bucket
+	away.Start += 600
+	lastCut.Bucket = &away
+	if f := failures(verifyReport(write("report-cut-shifted.json", &shifted), mon.PublicKey())); len(f) == 0 {
+		t.Fatal("a cut report whose outage proof was moved verifies")
+	}
+
 	tampered := *report
 	tampered.Evidence = &model.ReportEvidence{}
 	*tampered.Evidence = *report.Evidence
@@ -177,6 +209,30 @@ func TestTheVerifierProvesAMinuteAReportCites(t *testing.T) {
 		}
 		if f := failures(verifyBundle(write("bundle-edited.json", edited), mon.PublicKey())); len(f) == 0 {
 			t.Fatalf("a bundle with %s edited (%s) verifies", name, edit)
+		}
+	}
+}
+
+func TestAProofHoldsOnlyTheIntervalsInsideIt(t *testing.T) {
+	proven := model.Bucket{MonitorID: "m", ComponentID: "c", ServiceID: "s", Start: 600, Width: 600, Down: 2, Verdict: model.VerdictDown}
+	inside := proven
+	inside.Start, inside.Width, inside.Down = 690, 330, 2
+	if !provesACited(proven, []model.Bucket{inside}) {
+		t.Fatal("whole rounds proven down do not hold the cut interval inside them")
+	}
+	for name, edit := range map[string]func(*model.Bucket){
+		"starts before":   func(b *model.Bucket) { b.Start = 590 },
+		"ends after":      func(b *model.Bucket) { b.Width = 520 },
+		"another check":   func(b *model.Bucket) { b.MonitorID = "n" },
+		"another state":   func(b *model.Bucket) { b.Verdict = model.VerdictUp },
+		"another source":  func(b *model.Bucket) { b.Source = "v0.1.40" },
+		"another service": func(b *model.Bucket) { b.ServiceID = "t" },
+		"no width":        func(b *model.Bucket) { b.Width = 0 },
+	} {
+		c := inside
+		edit(&c)
+		if provesACited(proven, []model.Bucket{c}) {
+			t.Fatalf("a proof holds a cited interval that %s", name)
 		}
 	}
 }
