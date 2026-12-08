@@ -41,3 +41,21 @@ func TestACheckThatTakesNoReadingIsCountedUntilItDoes(t *testing.T) {
 		t.Fatalf("a check reading again still counts as lost: %+v", got)
 	}
 }
+
+// A lost check that is switched off ends its run, so the page about it
+// closes: switching a check off is not watching by choice.
+func TestSwitchingALostCheckOffEndsItsRun(t *testing.T) {
+	h := newHarness(t)
+	h.record(15, model.VerdictError)
+	if got := h.rounds.CoverageLosses(3); len(got) != 1 {
+		t.Fatalf("three rounds of errors: %+v", got)
+	}
+	if _, err := h.mon.SetMonitorEnabled(h.owner, h.monitor.ID, false, "switch it off"); err != nil {
+		t.Fatal(err)
+	}
+	h.now += 10 * 60
+	h.commitRounds((h.now / 300) * 300)
+	if got := h.rounds.CoverageLosses(1); len(got) != 0 {
+		t.Fatalf("a check switched off still counts as lost: %+v", got)
+	}
+}

@@ -540,6 +540,13 @@ func (r *Rounds) Commit(round int64, stopping bool) (*RoundResult, error) {
 	}
 	r.mu.Lock()
 	r.last, r.loaded = round, true
+	// A check the round no longer writes a row for (retired, or its app
+	// gone) has no run left to count.
+	for k := range r.lost {
+		if _, still := outcomes[k]; !still {
+			delete(r.lost, k)
+		}
+	}
 	for k, o := range outcomes {
 		switch {
 		case o.neutral:
@@ -1343,8 +1350,12 @@ type coverageOutcome struct {
 
 func coverageOf(list []hours.Attempt, skip string) coverageOutcome {
 	if len(list) == 0 {
-		if skip == hours.ReasonNoReading {
+		switch skip {
+		case hours.ReasonNoReading:
 			return coverageOutcome{reason: skip}
+		case hours.ReasonDisabled:
+			// A check switched off is not watching by choice: its run ends.
+			return coverageOutcome{}
 		}
 		return coverageOutcome{neutral: true}
 	}
