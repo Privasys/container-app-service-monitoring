@@ -388,7 +388,7 @@ async function confirmKey(publicKeyB64, host, latest) {
     return { ok: false, rollback: true, rollbackFailed: true, why: history.why };
   }
   return { ok: true, rollback, appId: app.app_id,
-    why: `the key is the one in the attested certificate of app ${app.app_id}, build ${app.image_digest.slice(0, 12)}…, as ${new URL(page.plane).host} read it` };
+    why: `the key is the one in the attested certificate of app ${app.display_name || app.name} (${app.name}, ${app.app_id}), build ${app.image_digest.slice(0, 12)}…, as ${new URL(page.plane).host} read it` };
 }
 
 // compareWithAnchor is what monitor-verify's chain check does with
