@@ -59,7 +59,10 @@ test('capture the pages', async ({ page }) => {
   });
   await page.goto('/status');
   await page.locator('.component').first().locator('.bar').last().click();
-  await expect(page.locator('.check.fail').first()).toBeVisible();
+  // Off the platform no attested certificate confirms the key, so the
+  // signature reads as unknown rather than failed; either way not a pass.
+  await expect(page.locator('.check.fail, .check.unknown').first()).toBeVisible();
+  await expect(page.locator('.check', { hasText: 'Monitor signature' }).first()).not.toHaveClass(/pass/);
   await page.locator('.component').first().screenshot({ path: `${out}/verify-tampered.png` });
   await page.unroute('**/api/v1/public/evidence/bucket**');
 
