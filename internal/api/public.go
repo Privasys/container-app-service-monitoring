@@ -490,7 +490,7 @@ func (s *Server) publicPredecessors(w http.ResponseWriter, r *http.Request) {
 	mon := s.pmon(r)
 	p := auth.Anonymous(mon.Config().Tenant)
 	p.Grant(auth.PermCheckpoints)
-	list, err := mon.Predecessors(p, uint64(int64Param(r, "from")))
+	list, err := mon.Predecessors(p, uint64(int64Param(r, "from")), maxPublicContinuity)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "no proof for these records from that checkpoint", err.Error())
 		return

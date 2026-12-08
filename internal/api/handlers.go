@@ -898,7 +898,7 @@ func (s *Server) approveBaseline(req *request) (any, error) {
 // predecessorsProof serves what is kept of the records converted into this
 // app's part of the ledger, with the continuity from ?from= when given.
 func (s *Server) predecessorsProof(req *request) (any, error) {
-	list, err := req.mon.Predecessors(req.p, uint64(int64Param(req.r, "from")))
+	list, err := req.mon.Predecessors(req.p, uint64(int64Param(req.r, "from")), core.MaxPredecessorSpan)
 	if err != nil {
 		return nil, err
 	}

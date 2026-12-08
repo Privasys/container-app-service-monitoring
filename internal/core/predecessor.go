@@ -37,7 +37,7 @@ type Predecessor struct {
 // Predecessors lists what is kept of the records converted into this app's
 // part of the ledger, each with its continuity from the checkpoint at version
 // from (0: from its last checkpoint only).
-func (m *Monitor) Predecessors(p *auth.Principal, from uint64) ([]Predecessor, error) {
+func (m *Monitor) Predecessors(p *auth.Principal, from uint64, maxSpan uint64) ([]Predecessor, error) {
 	if !p.Can(auth.PermCheckpoints) {
 		return nil, fmt.Errorf("%s may not read the lineage", p.Acting)
 	}
@@ -60,7 +60,7 @@ func (m *Monitor) Predecessors(p *auth.Principal, from uint64) ([]Predecessor, e
 				pr.AtConversion = json.RawMessage(b)
 			}
 			if from > 0 {
-				c, err := predecessorContinuity(tx, pr.Record, from)
+				c, err := predecessorContinuity(tx, pr.Record, from, maxSpan)
 				if err != nil {
 					return fmt.Errorf("%s: %w", pr.Record, err)
 				}
@@ -76,7 +76,7 @@ func (m *Monitor) Predecessors(p *auth.Principal, from uint64) ([]Predecessor, e
 // predecessorContinuity rebuilds, from predecessor_history, the continuity
 // the old record kept from its checkpoint at version from to its last one:
 // the form monitor-verify continuity reads.
-func predecessorContinuity(tx *store.Tx, record string, from uint64) (*model.Continuity, error) {
+func predecessorContinuity(tx *store.Tx, record string, from, maxSpan uint64) (*model.Continuity, error) {
 	rows, err := tx.Query("SELECT kind, version, part, data FROM `predecessor_history` WHERE " + tx.Mine() +
 		" AND record = " + store.Lit(record) + " AND version >= " + store.Lit(from) + " ORDER BY kind, version, part")
 	if err != nil {
@@ -112,8 +112,11 @@ func predecessorContinuity(tx *store.Tx, record string, from uint64) (*model.Con
 	if len(out.Checkpoints) == 0 || out.Checkpoints[0].Checkpoint.Version != from {
 		return nil, fmt.Errorf("the old record kept no checkpoint at version %d", from)
 	}
-	if last-from > MaxPredecessorSpan {
-		return nil, fmt.Errorf("ask for a narrower range: one answer covers at most %d versions", MaxPredecessorSpan)
+	if maxSpan == 0 || maxSpan > MaxPredecessorSpan {
+		maxSpan = MaxPredecessorSpan
+	}
+	if last-from > maxSpan {
+		return nil, fmt.Errorf("ask for a narrower range: one answer covers at most %d versions", maxSpan)
 	}
 	sort.Slice(out.Checkpoints, func(i, j int) bool {
 		return out.Checkpoints[i].Checkpoint.Version < out.Checkpoints[j].Checkpoint.Version

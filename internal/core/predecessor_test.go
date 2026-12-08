@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/auth"
@@ -89,7 +90,7 @@ func TestAConvertedRecordsKeptChainVerifiesFromAHeldCheckpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	list, err := h.mon.Predecessors(reader, held.Checkpoint.Version)
+	list, err := h.mon.Predecessors(reader, held.Checkpoint.Version, core.MaxPredecessorSpan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +105,11 @@ func TestAConvertedRecordsKeptChainVerifiesFromAHeldCheckpoint(t *testing.T) {
 		t.Fatalf("the proof runs from %d to %d, want %d to %d", list[0].Continuity.Checkpoints[0].Checkpoint.Version,
 			end.Checkpoint.Version, held.Checkpoint.Version, last.Checkpoint.Version)
 	}
-	if _, err := h.mon.Predecessors(reader, held.Checkpoint.Version+1); err == nil {
+	// The public route asks with a narrower span: past it, a narrower range.
+	if _, err := h.mon.Predecessors(reader, held.Checkpoint.Version, 1); err == nil || !strings.Contains(err.Error(), "narrower range") {
+		t.Fatalf("a span past the bound: %v", err)
+	}
+	if _, err := h.mon.Predecessors(reader, held.Checkpoint.Version+1, core.MaxPredecessorSpan); err == nil {
 		t.Fatal("a version the old record kept no checkpoint at gives a proof")
 	}
 }
