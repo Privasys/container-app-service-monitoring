@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/availability"
 	"github.com/Privasys/container-app-service-monitoring/internal/core"
@@ -63,7 +64,7 @@ func (s *Server) manifest(w http.ResponseWriter, _ *http.Request) {
 // wellKnown publishes what a receiver needs to check anything this
 // monitor signed: the key, the measurement it is bound to, and the
 // authenticated state it is serving.
-func (s *Server) wellKnown(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) wellKnown(w http.ResponseWriter, r *http.Request) {
 	keyID, publicKey := s.mon.VerificationKey()
 	opts := s.mon.Options()
 	body := map[string]any{
@@ -89,6 +90,17 @@ func (s *Server) wellKnown(w http.ResponseWriter, _ *http.Request) {
 	}
 	if s.HomeApp != "" {
 		body["app_id"] = s.HomeApp
+	}
+	// The app hostname this monitor is served at. Under a custom domain
+	// the runtime still hands the app its platform hostname, and a page
+	// there can only send the reader to it: a key is confirmed by the
+	// hostname the page itself is served at, never by this field.
+	if controlPlaneOf(r.Host) != "" {
+		host := strings.ToLower(r.Host)
+		if i := strings.LastIndexByte(host, ':'); i >= 0 {
+			host = host[:i]
+		}
+		body["app_hostname"] = host
 	}
 	if cp, err := s.mon.LatestCheckpoint(); err == nil && cp != nil {
 		body["latest_checkpoint"] = cp

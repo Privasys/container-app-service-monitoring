@@ -554,30 +554,75 @@ func TestAnAccountsSupportSettingsCoverItsApps(t *testing.T) {
 }
 
 // The status page confirms its signing key with the control plane that
-// hosts its hostname, so its policy lets it reach the two control planes;
-// the explorer reaches nothing but its own origin.
-func TestTheStatusPageMayReachOnlyTheControlPlanes(t *testing.T) {
+// hosts its hostname, so its policy lets it reach that one control plane;
+// under any other host, and on every other page, it reaches nothing but its
+// own origin.
+func TestTheStatusPageMayReachOnlyItsOwnControlPlane(t *testing.T) {
 	srv, _, _ := newAppServer(t)
-	policy := func(path string) string {
-		resp, err := http.Get(srv.URL + path)
+	get := func(path, host string) *http.Response {
+		req, err := http.NewRequest("GET", srv.URL+path, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp.Body.Close()
-		return resp.Header.Get("Content-Security-Policy")
+		req.Host = host
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { resp.Body.Close() })
+		return resp
 	}
-	status := policy("/status")
-	if !strings.Contains(status, "connect-src 'self' https://api.developer.privasys.org https://api.developer.test.privasys.org;") {
-		t.Fatalf("the status page's policy does not let it reach the control planes: %q", status)
+	connect := func(path, host string) string {
+		policy := get(path, host).Header.Get("Content-Security-Policy")
+		for _, part := range strings.Split(policy, ";") {
+			if p := strings.TrimSpace(part); strings.HasPrefix(p, "connect-src ") {
+				return p
+			}
+		}
+		t.Fatalf("%s at %s has no connect-src: %q", path, host, policy)
+		return ""
 	}
-	if explorer := policy("/explorer"); !strings.Contains(explorer, "connect-src 'self';") {
-		t.Fatalf("the explorer's policy reaches beyond its own origin: %q", explorer)
+	for host, want := range map[string]string{
+		"platform-monitoring.apps.privasys.org":           "connect-src 'self' https://api.developer.privasys.org",
+		"Platform-Monitoring.apps.privasys.org:443":       "connect-src 'self' https://api.developer.privasys.org",
+		"platform-monitoring.apps.test.privasys.org":      "connect-src 'self' https://api.developer.test.privasys.org",
+		"platform-monitoring.apps-test.privasys.org":      "connect-src 'self' https://api.developer.test.privasys.org",
+		"status.privasys.org":                             "connect-src 'self'",
+		"apps.privasys.org":                               "connect-src 'self'",
+		"a.b.apps.privasys.org":                           "connect-src 'self'",
+		"platform-monitoring.apps.privasys.org.evil.test": "connect-src 'self'",
+	} {
+		if got := connect("/status", host); got != want {
+			t.Errorf("the status page at %s: %q, want %q", host, got, want)
+		}
 	}
+	if got := connect("/explorer", "platform-monitoring.apps.privasys.org"); got != "connect-src 'self'" {
+		t.Errorf("the explorer reaches beyond its own origin: %q", got)
+	}
+
+	// The page's own policy allows both; the header, which narrows it to
+	// the one control plane, is the one that applies with it.
 	page, err := os.ReadFile("web/index.html")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(page), "connect-src 'self' https://api.developer.privasys.org https://api.developer.test.privasys.org;") {
-		t.Fatal("the page's own policy still keeps it from the control planes")
+		t.Fatal("the page's own policy keeps it from the control planes")
+	}
+
+	// The well-known document names the app hostname only when the request
+	// came to one.
+	hostOf := func(host string) any {
+		var body map[string]any
+		if err := json.NewDecoder(get("/.well-known/privasys-monitor.json", host).Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		return body["app_hostname"]
+	}
+	if got := hostOf("platform-monitoring.apps.privasys.org:443"); got != "platform-monitoring.apps.privasys.org" {
+		t.Errorf("the app hostname is %v", got)
+	}
+	if got := hostOf("status.privasys.org"); got != nil {
+		t.Errorf("a custom domain is named as the app hostname: %v", got)
 	}
 }

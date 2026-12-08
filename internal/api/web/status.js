@@ -51,6 +51,14 @@ async function load() {
     // hostname, never the monitor's own.
     keyConfirmed = await window.MonitorVerify.confirmKey(candidate, location.hostname, wellKnown.latest_checkpoint);
     publicKey = keyConfirmed.ok ? candidate : null;
+    // Under a custom domain no control plane can say which app serves the
+    // page, so the key stays unconfirmed here. The same page at the app's
+    // own hostname confirms it by that hostname: the reader is sent there.
+    const at = wellKnown.app_hostname;
+    if (!keyConfirmed.ok && !window.MonitorVerify.hostedApp(location.hostname) &&
+        at && window.MonitorVerify.hostedApp(at)) {
+      keyConfirmed.verifyAt = `https://${at}${location.pathname}${location.search}`;
+    }
   } catch (err) {
     // The page still renders without it; the verification section will
     // say the key could not be confirmed rather than claiming a pass.
@@ -310,6 +318,13 @@ async function verifyDay(component, day, host) {
     if (keyConfirmed && !keyConfirmed.ok) {
       const note = document.createElement('p');
       note.textContent = keyConfirmed.why;
+      if (keyConfirmed.verifyAt) {
+        note.append('. Signatures are checked on the monitor\'s own address: ');
+        const link = document.createElement('a');
+        link.href = keyConfirmed.verifyAt;
+        link.textContent = keyConfirmed.verifyAt;
+        note.appendChild(link);
+      }
       panel.appendChild(note);
     }
     for (const check of checks) {
@@ -351,7 +366,8 @@ function renderAttestation() {
     ['Ledger root', att.root],
     ['Ledger version', String(att.version)],
     ['Signing key', att.key_id],
-    ['Signing key confirmed', keyConfirmed ? `${keyConfirmed.ok ? 'yes' : 'no'}: ${keyConfirmed.why}` : 'not checked'],
+    ['Signing key confirmed', keyConfirmed ? `${keyConfirmed.ok ? 'yes' : 'no'}: ${keyConfirmed.why}` +
+      (keyConfirmed.verifyAt ? `. Signatures are checked on the monitor's own address: ${keyConfirmed.verifyAt}` : '') : 'not checked'],
     // Rollback protection rests on the anchor at the control plane. Until
     // it holds this monitor's checkpoints the page says so, plainly.
     ['Rollback protection', keyConfirmed && keyConfirmed.rollbackFailed

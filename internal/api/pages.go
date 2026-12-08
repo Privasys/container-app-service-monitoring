@@ -37,7 +37,7 @@ func registerPages(mux *http.ServeMux, s *Server) {
 		"frame-src https://privasys.id; connect-src 'self' https://privasys.id https://api.developer.privasys.org " +
 		"https://api.developer.test.privasys.org wss://relay.privasys.org"
 
-	servePage := func(name, policy string) http.HandlerFunc {
+	servePageFor := func(name string, policyFor func(*http.Request) string) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			body, err := fs.ReadFile(assets, name)
 			if err != nil {
@@ -46,13 +46,16 @@ func registerPages(mux *http.ServeMux, s *Server) {
 			}
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-cache")
-			w.Header().Set("Content-Security-Policy", policy)
+			w.Header().Set("Content-Security-Policy", policyFor(r))
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.Header().Set("Referrer-Policy", "no-referrer")
 			_, _ = w.Write(body)
 		}
 	}
 
+	servePage := func(name, policy string) http.HandlerFunc {
+		return servePageFor(name, func(*http.Request) string { return policy })
+	}
 	serve := func(name string) http.HandlerFunc { return servePage(name, ownOrigin) }
 	supportPage := servePage("support.html", signIn)
 	// The support site is the same app under another name: its address
@@ -72,10 +75,9 @@ func registerPages(mux *http.ServeMux, s *Server) {
 
 	// The status page also asks the control plane that hosts its hostname
 	// which app serves it, and reads that app's attested certificate, to
-	// confirm the signing key: it may reach the two control planes, and
+	// confirm the signing key: it may reach that one control plane, and
 	// nothing else.
-	statusPage := servePage("index.html", "default-src 'self'; connect-src 'self' https://api.developer.privasys.org "+
-		"https://api.developer.test.privasys.org; img-src 'self' data:; style-src 'self'; script-src 'self'")
+	statusPage := servePageFor("index.html", func(r *http.Request) string { return statusPolicy(r.Host) })
 	mux.HandleFunc("GET /status", statusPage)
 	mux.HandleFunc("GET /status/{slug}", statusPage)
 	mux.HandleFunc("GET /explorer", serve("explorer.html"))
@@ -268,4 +270,52 @@ func (s *Server) hasPublicPage(r *http.Request, support bool) bool {
 	}
 	t, err := s.Tenants.Get(id)
 	return err == nil && t.Tickets != nil && t.Tickets.Settings().Intake == tickets.IntakePublic
+}
+
+// appDomains are the domains an app is served at, <name>.<domain>, and the
+// control plane that hosts each. verify.js's hostedApp holds the same list.
+var appDomains = []struct{ suffix, plane string }{
+	{".apps.privasys.org", "https://api.developer.privasys.org"},
+	{".apps.test.privasys.org", "https://api.developer.test.privasys.org"},
+	// The test platform's earlier app domain, which still resolves.
+	{".apps-test.privasys.org", "https://api.developer.test.privasys.org"},
+}
+
+// controlPlaneOf is the control plane that hosts an app hostname, or empty
+// for any other host.
+func controlPlaneOf(host string) string {
+	h := strings.ToLower(host)
+	if i := strings.LastIndexByte(h, ':'); i >= 0 {
+		h = h[:i]
+	}
+	for _, d := range appDomains {
+		if name, ok := strings.CutSuffix(h, d.suffix); ok && appLabel(name) {
+			return d.plane
+		}
+	}
+	return ""
+}
+
+// appLabel is the one label an app's name takes in its hostname.
+func appLabel(s string) bool {
+	if s == "" || s[0] == '-' {
+		return false
+	}
+	for _, c := range s {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// statusPolicy lets the status page reach its own origin and the one control
+// plane that hosts the hostname it is served at, to confirm its signing key
+// there. Under any other host it reaches its own origin only.
+func statusPolicy(host string) string {
+	connect := "'self'"
+	if plane := controlPlaneOf(host); plane != "" {
+		connect += " " + plane
+	}
+	return "default-src 'self'; connect-src " + connect + "; img-src 'self' data:; style-src 'self'; script-src 'self'"
 }
