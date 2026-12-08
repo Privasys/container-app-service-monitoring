@@ -482,3 +482,18 @@ func (s *Server) publicContinuity(w http.ResponseWriter, r *http.Request) {
 // maxPublicContinuity bounds the versions one public continuity proof spans:
 // about 3 MB of roots, or some five months of rounds.
 const maxPublicContinuity = 50_000
+
+// publicPredecessors serves what is kept of the instance's records converted
+// from an earlier version, like its public continuity: signed checkpoints and
+// the roots between them.
+func (s *Server) publicPredecessors(w http.ResponseWriter, r *http.Request) {
+	mon := s.pmon(r)
+	p := auth.Anonymous(mon.Config().Tenant)
+	p.Grant(auth.PermCheckpoints)
+	list, err := mon.Predecessors(p, uint64(int64Param(r, "from")))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "no proof for these records from that checkpoint", err.Error())
+		return
+	}
+	writePublicJSON(w, http.StatusOK, map[string]any{"predecessors": list})
+}

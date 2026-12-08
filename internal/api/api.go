@@ -172,6 +172,9 @@ func (s *Server) Handler() http.Handler {
 	// so anyone holding an earlier checkpoint can check the history that
 	// was reclaimed behind it extends to the latest, with no account.
 	mux.HandleFunc("GET /api/v1/public/proofs/continuity", s.publicContinuity)
+	// What is kept of the instance's records converted from an earlier
+	// version: their last checkpoints and the continuity they kept.
+	mux.HandleFunc("GET /api/v1/public/proofs/predecessors", s.publicPredecessors)
 
 	// The authenticated API. Every route is served twice: at its own
 	// path for the instance's tenant, and under /api/v1/apps/{app}/ for
@@ -238,6 +241,7 @@ func (s *Server) Handler() http.Handler {
 	authed("GET", "/api/v1/proofs/samples/{id}", s.sampleProof)
 	authed("GET", "/api/v1/proofs/readings/{id}", s.readingProof)
 	authed("GET", "/api/v1/proofs/continuity", s.continuityProof)
+	authed("GET", "/api/v1/proofs/predecessors", s.predecessorsProof)
 
 	authed("POST", "/api/v1/retention/prune", s.prune)
 

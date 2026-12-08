@@ -894,3 +894,13 @@ func (s *Server) approveBaseline(req *request) (any, error) {
 		"baseline": approved, "txid": tr.TxID,
 	}, nil
 }
+
+// predecessorsProof serves what is kept of the records converted into this
+// app's part of the ledger, with the continuity from ?from= when given.
+func (s *Server) predecessorsProof(req *request) (any, error) {
+	list, err := req.mon.Predecessors(req.p, uint64(int64Param(req.r, "from")))
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"predecessors": list}, nil
+}
