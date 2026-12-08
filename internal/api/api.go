@@ -167,6 +167,11 @@ func (s *Server) Handler() http.Handler {
 	// without an account. The proofs are the product.
 	mux.HandleFunc("GET /api/v1/public/evidence/bucket", s.publicBucketEvidence)
 	mux.HandleFunc("GET /api/v1/public/checkpoints", s.publicCheckpoints)
+	// The continuity between two checkpoints, like the checkpoints
+	// themselves: signed checkpoints and the roots that fold between them,
+	// so anyone holding an earlier checkpoint can check the history that
+	// was reclaimed behind it extends to the latest, with no account.
+	mux.HandleFunc("GET /api/v1/public/proofs/continuity", s.publicContinuity)
 
 	// The authenticated API. Every route is served twice: at its own
 	// path for the instance's tenant, and under /api/v1/apps/{app}/ for

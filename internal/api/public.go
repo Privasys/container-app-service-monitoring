@@ -444,3 +444,18 @@ func maxInt64(a, b int64) int64 {
 	}
 	return a
 }
+
+// publicContinuity serves the instance's continuity proof between two of its
+// checkpoints (?from=, and ?to=, the latest by default). It reads with the
+// same right as the public checkpoints: the proof is signed checkpoints and
+// the roots between them, and nothing a checkpoint does not already show.
+func (s *Server) publicContinuity(w http.ResponseWriter, r *http.Request) {
+	p := auth.Anonymous(s.pmon(r).Config().Tenant)
+	p.Grant(auth.PermCheckpoints)
+	proof, err := s.pmon(r).Continuity(p, uint64(int64Param(r, "from")), uint64(int64Param(r, "to")))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "no continuity proof between these checkpoints", err.Error())
+		return
+	}
+	writePublicJSON(w, http.StatusOK, proof)
+}

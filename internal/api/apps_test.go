@@ -11,11 +11,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/auth"
+	"github.com/Privasys/container-app-service-monitoring/internal/checkpoint"
 	"github.com/Privasys/container-app-service-monitoring/internal/core"
 	"github.com/Privasys/container-app-service-monitoring/internal/journey"
 	"github.com/Privasys/container-app-service-monitoring/internal/keys"
@@ -627,5 +629,47 @@ func TestTheStatusPageMayReachOnlyItsOwnControlPlane(t *testing.T) {
 	}
 	if got := hostOf("status.privasys.org"); got != nil {
 		t.Errorf("a custom domain is named as the app hostname: %v", got)
+	}
+}
+
+// The continuity between the instance's checkpoints is public, like the
+// checkpoints: a reader holding an earlier one checks the history reclaimed
+// behind it with no account.
+func TestTheInstancesContinuityIsPublic(t *testing.T) {
+	srv, _, _, s := buildAppServer(t)
+	first, err := s.mon.IssueCheckpoint("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := auth.System("privasys-platform")
+	p.Grant(auth.PermModel)
+	if _, _, err := s.mon.UpsertService(p, model.Service{Name: "Example", Timezone: "UTC"}, "a change between the two"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.mon.IssueCheckpoint("test"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Get(srv.URL + "/api/v1/public/proofs/continuity?from=" + strconv.FormatUint(first.Checkpoint.Version, 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var proof model.Continuity
+	if err := json.NewDecoder(resp.Body).Decode(&proof); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("the public continuity proof: %d %v", resp.StatusCode, err)
+	}
+	if len(proof.Checkpoints) < 2 || proof.Checkpoints[0].Checkpoint.Version != first.Checkpoint.Version {
+		t.Fatalf("the proof does not start at the checkpoint asked for: %+v", proof)
+	}
+	if _, err := checkpoint.VerifyContinuity(s.mon.PublicKey(), &proof); err != nil {
+		t.Fatalf("the public proof does not verify: %v", err)
+	}
+	resp2, err := http.Get(srv.URL + "/api/v1/public/proofs/continuity?from=999999")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusNotFound {
+		t.Fatalf("a checkpoint the monitor never issued: %d", resp2.StatusCode)
 	}
 }
