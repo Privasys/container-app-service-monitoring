@@ -299,9 +299,12 @@ jobs:
           S=$(jq -r '.evidence.buckets[0].start' /tmp/report.json)
           curl -fsS -H "$AUTH" "http://127.0.0.1:$PORT/api/v1/proofs/buckets/$MON/$W/$S" > /tmp/bundle.json
           # The stretch of rounds the report cites is proven present, by the
-          # check's row of the trace that holds it.
+          # check's row of the trace that holds it. The report cuts the
+          # stretch to its period, so the proof is of the whole rounds that
+          # hold it: it starts at or before the cited start, and covers it.
           jq -e '.present == true' /tmp/bundle.json > /dev/null
-          jq -e --argjson s "$S" '(.bucket == null and .row.bucket_start == $s) or .bucket.start == $s' \
+          jq -e --argjson s "$S" --argjson w "$W" '(.bucket == null and .row.bucket_start == $s) or
+            (.bucket.start <= $s and $s + $w <= .bucket.start + .bucket.width)' \
             /tmp/bundle.json > /dev/null
           docker cp /tmp/bundle.json monitor-smoke:/tmp/bundle.json
           docker exec monitor-smoke monitor-verify bundle /tmp/bundle.json --key /tmp/key.json --key-sha256 "$KEYSHA" --allow-open
