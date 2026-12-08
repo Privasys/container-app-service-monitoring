@@ -30,7 +30,7 @@ type Resolution struct {
 	Hostname    string `json:"hostname"`
 	ImageOID    string `json:"image_oid"`
 	ImageDigest string `json:"image_digest"`
-	Version     string `json:"version"`
+	Version     int    `json:"version"`
 	TeeType     string `json:"tee_type"`
 	IsEnclave   bool   `json:"is_enclave"`
 }

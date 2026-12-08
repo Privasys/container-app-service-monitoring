@@ -6,6 +6,7 @@ package clock
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -70,5 +71,19 @@ func TestTheAttestedCheckPinsTheBuildThePlatformNames(t *testing.T) {
 	_, err = c.Attest(context.Background(), "app", "app.apps.example", "/readiness", time.Second)
 	if !errors.As(err, &ae) || ae.Class != model.ErrClassPolicy {
 		t.Fatalf("no build named should be the monitor's own error: %v", err)
+	}
+}
+
+// The control plane's answer, as it serves it (GET /apps/{id}/resolve on the
+// test control plane, 2026-12-08): the version is a number. A field typed
+// differently fails the whole decode, and every attested check with it.
+func TestTheControlPlanesResolutionDecodes(t *testing.T) {
+	const served = `{"app_id":"bf8c3811-703b-4f5c-8560-7486c31154b7","name":"diom-dar","display_name":"DIoM DAR","app_type":"container","hostname":"diom-dar.apps.test.privasys.org","image_oid":"1.3.6.1.4.1.65230.4.2","image_digest":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","version":7,"tee_type":"tdx","is_enclave":true,"has_mcp":false,"attest_url":"/api/v1/apps/bf8c3811-703b-4f5c-8560-7486c31154b7/attest"}`
+	var r Resolution
+	if err := json.Unmarshal([]byte(served), &r); err != nil {
+		t.Fatalf("the control plane's resolution does not decode: %v", err)
+	}
+	if r.Version != 7 || r.ImageDigest == "" || r.Hostname != "diom-dar.apps.test.privasys.org" || !r.IsEnclave {
+		t.Fatalf("decoded %+v", r)
 	}
 }
