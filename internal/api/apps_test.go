@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -549,5 +550,34 @@ func TestAnAccountsSupportSettingsCoverItsApps(t *testing.T) {
 	}
 	if code, _ := call(t, srv, "GET", "/api/v1/public/apps/"+appA+"/support", ""); code != http.StatusOK {
 		t.Fatalf("the app did not take the account's public desk: %d", code)
+	}
+}
+
+// The status page confirms its signing key with the control plane that
+// hosts its hostname, so its policy lets it reach the two control planes;
+// the explorer reaches nothing but its own origin.
+func TestTheStatusPageMayReachOnlyTheControlPlanes(t *testing.T) {
+	srv, _, _ := newAppServer(t)
+	policy := func(path string) string {
+		resp, err := http.Get(srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.Header.Get("Content-Security-Policy")
+	}
+	status := policy("/status")
+	if !strings.Contains(status, "connect-src 'self' https://api.developer.privasys.org https://api.developer.test.privasys.org;") {
+		t.Fatalf("the status page's policy does not let it reach the control planes: %q", status)
+	}
+	if explorer := policy("/explorer"); !strings.Contains(explorer, "connect-src 'self';") {
+		t.Fatalf("the explorer's policy reaches beyond its own origin: %q", explorer)
+	}
+	page, err := os.ReadFile("web/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(page), "connect-src 'self' https://api.developer.privasys.org https://api.developer.test.privasys.org;") {
+		t.Fatal("the page's own policy still keeps it from the control planes")
 	}
 }

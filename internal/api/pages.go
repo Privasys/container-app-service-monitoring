@@ -70,7 +70,12 @@ func registerPages(mux *http.ServeMux, s *Server) {
 	})
 	mux.HandleFunc("GET /support/{app}/{$}", supportPage)
 
-	statusPage := serve("index.html")
+	// The status page also asks the control plane that hosts its hostname
+	// which app serves it, and reads that app's attested certificate, to
+	// confirm the signing key: it may reach the two control planes, and
+	// nothing else.
+	statusPage := servePage("index.html", "default-src 'self'; connect-src 'self' https://api.developer.privasys.org "+
+		"https://api.developer.test.privasys.org; img-src 'self' data:; style-src 'self'; script-src 'self'")
 	mux.HandleFunc("GET /status", statusPage)
 	mux.HandleFunc("GET /status/{slug}", statusPage)
 	mux.HandleFunc("GET /explorer", serve("explorer.html"))
