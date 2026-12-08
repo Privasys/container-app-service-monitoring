@@ -8,6 +8,7 @@ import (
 	"github.com/Privasys/container-app-service-monitoring/internal/tickets"
 	"io/fs"
 	"net/http"
+	"regexp"
 	"strings"
 )
 
@@ -44,9 +45,13 @@ func registerPages(mux *http.ServeMux, s *Server) {
 				http.NotFound(w, r)
 				return
 			}
+			policy := policyFor(r)
+			// The platform's gateway may drop the header, so the page's own
+			// meta tag carries the same policy, written for this request.
+			body = withMetaPolicy(body, policy)
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-cache")
-			w.Header().Set("Content-Security-Policy", policyFor(r))
+			w.Header().Set("Content-Security-Policy", policy)
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.Header().Set("Referrer-Policy", "no-referrer")
 			_, _ = w.Write(body)
@@ -319,3 +324,18 @@ func statusPolicy(host string) string {
 	}
 	return "default-src 'self'; connect-src " + connect + "; img-src 'self' data:; style-src 'self'; script-src 'self'"
 }
+
+// metaPolicy is the page's own Content-Security-Policy meta tag.
+var metaPolicy = regexp.MustCompile(`<meta http-equiv="Content-Security-Policy" content="[^"]*">`)
+
+// withMetaPolicy writes the policy into the page's meta tag, so the page
+// holds the same policy as the header even where a proxy drops the header.
+// A page with no such tag is left as it is.
+func withMetaPolicy(body []byte, policy string) []byte {
+	tag := []byte(`<meta http-equiv="Content-Security-Policy" content="` + attrEscape.Replace(policy) + `">`)
+	return metaPolicy.ReplaceAllLiteral(body, tag)
+}
+
+// attrEscape keeps a policy inside its double-quoted attribute. A policy is
+// built from fixed strings; this only guards the tag.
+var attrEscape = strings.NewReplacer(`&`, "&amp;", `"`, "&quot;", `<`, "&lt;", `>`, "&gt;")

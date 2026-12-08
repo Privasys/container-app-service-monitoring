@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -600,14 +599,18 @@ func TestTheStatusPageMayReachOnlyItsOwnControlPlane(t *testing.T) {
 		t.Errorf("the explorer reaches beyond its own origin: %q", got)
 	}
 
-	// The page's own policy allows both; the header, which narrows it to
-	// the one control plane, is the one that applies with it.
-	page, err := os.ReadFile("web/index.html")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(page), "connect-src 'self' https://api.developer.privasys.org https://api.developer.test.privasys.org;") {
-		t.Fatal("the page's own policy keeps it from the control planes")
+	// The page's own meta tag carries the same policy as the header, for
+	// each host, so the page is right where a proxy drops the header.
+	for _, host := range []string{"platform-monitoring.apps.privasys.org", "platform-monitoring.apps.test.privasys.org", "status.privasys.org"} {
+		resp := get("/status", host)
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tag := `<meta http-equiv="Content-Security-Policy" content="` + resp.Header.Get("Content-Security-Policy") + `">`
+		if strings.Count(string(body), "Content-Security-Policy") != 1 || !strings.Contains(string(body), tag) {
+			t.Errorf("the page's meta policy at %s is not its header's %q", host, tag)
+		}
 	}
 
 	// The well-known document names the app hostname only when the request
