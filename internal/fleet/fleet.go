@@ -31,6 +31,7 @@ const (
 	groupKey      = prefix + "group:"
 	vaultCheckKey = prefix + "vault-check"
 	listKey       = prefix + "list"
+	coverageKey   = prefix + "coverage"
 
 	// interval is how often the pages are brought in line.
 	interval = time.Minute
@@ -204,6 +205,10 @@ type Watcher struct {
 	Log   *slog.Logger
 	Now   func() time.Time
 
+	// Coverage lists the checks that have taken no reading for several
+	// rounds in a row. One page covers them all, however many there are.
+	Coverage func() []core.CoverageLoss
+
 	started time.Time
 	// held is when each problem first waited for planned work.
 	held map[string]time.Time
@@ -243,6 +248,11 @@ func (w *Watcher) Check(ctx context.Context) {
 		f.ListedAt = w.started
 	}
 	problems, unknown := assess(f, now)
+	if w.Coverage != nil {
+		if p, ok := coverageProblem(w.Coverage()); ok {
+			problems[p.Key] = p
+		}
+	}
 	pager := w.Pager()
 	if pager == nil {
 		if len(problems) > 0 {
@@ -339,4 +349,39 @@ func (w *Watcher) wait(p problem, now time.Time) bool {
 		w.held[p.Key] = now
 	}
 	return now.Sub(since) < core.PlannedMax
+}
+
+// coverageProblem is the one page about checks that are not taking readings:
+// how many, and the first few with their reason. A check that takes no
+// reading is never downtime, but a monitor that cannot see has to say so to
+// the people who run it, whatever the cause: a decode error, a policy, a
+// configuration.
+func coverageProblem(losses []core.CoverageLoss) (problem, bool) {
+	if len(losses) == 0 {
+		return problem{}, false
+	}
+	shown := losses
+	if len(shown) > 3 {
+		shown = shown[:3]
+	}
+	parts := make([]string, 0, len(shown))
+	for _, l := range shown {
+		who := l.Check
+		if l.App != "" {
+			who = l.App + "/" + l.Check
+		}
+		parts = append(parts, fmt.Sprintf("%s: %d rounds, %s", who, l.Rounds, l.Reason))
+	}
+	detail := strings.Join(parts, "; ")
+	if more := len(losses) - len(shown); more > 0 {
+		detail += fmt.Sprintf("; and %d more", more)
+	}
+	subject := "1 check"
+	if len(losses) > 1 {
+		subject = fmt.Sprintf("%d checks", len(losses))
+	}
+	return problem{Notice: oncall.Notice{
+		Key: coverageKey, Title: "Checks are not taking readings", Subject: subject, Detail: detail,
+		Advice: "No downtime is counted for these rounds, and no coverage either: the services are not being watched. The readings' detail is in the explorer.",
+	}}, true
 }

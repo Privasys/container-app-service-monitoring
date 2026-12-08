@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/clock"
+	"github.com/Privasys/container-app-service-monitoring/internal/core"
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
 	"github.com/Privasys/container-app-service-monitoring/internal/oncall"
 )
@@ -244,4 +245,32 @@ func TestWorkOnTheHostHoldsItsPageForTwoHoursAtMost(t *testing.T) {
 	}
 	announce("again")
 	x.check("fleet:enclave:m1")
+}
+
+// Checks that take no reading page the operators once, however many there
+// are, and the page ends when every check reads again.
+func TestChecksThatTakeNoReadingArePagedOnceForAll(t *testing.T) {
+	x := newWorld(t)
+	var losses []core.CoverageLoss
+	x.w.Coverage = func() []core.CoverageLoss { return losses }
+	x.check()
+	for i := range 5 {
+		losses = append(losses, core.CoverageLoss{App: "app-" + string(rune('a'+i)), Check: "mon-reachable", Rounds: 3,
+			Reason: "every reading was an error (policy)"})
+	}
+	x.check("fleet:coverage")
+	x.check("fleet:coverage")
+	if x.pager.sent != 1 {
+		t.Fatalf("paged %d times for five checks", x.pager.sent)
+	}
+	n := x.pager.open["fleet:coverage"]
+	if n.Subject != "5 checks" || !strings.Contains(n.Detail, "app-a/mon-reachable: 3 rounds, every reading was an error (policy)") ||
+		!strings.Contains(n.Detail, "and 2 more") {
+		t.Fatalf("the page: %+v", n)
+	}
+	losses = nil
+	x.check()
+	if len(x.pager.told) != 1 || x.pager.told[0] != "over fleet:coverage" {
+		t.Fatalf("the page did not end: %v", x.pager.told)
+	}
 }

@@ -391,6 +391,9 @@ func run(log *slog.Logger) error {
 			}
 			return t.OnCall
 		}}
+		// A check with no reading in three rounds in a row pages the
+		// monitor app's on-call, once for all of them.
+		watcher.Coverage = func() []core.CoverageLoss { return rounds.CoverageLosses(coverageLossRounds) }
 		go watcher.Run(ctx)
 	}
 	if platformAPI != nil && cfg.AppID != "" {
@@ -1053,3 +1056,7 @@ func platformClock(log *slog.Logger, mon *core.Monitor) *core.PlatformClock {
 	log.Info("attestation policy", "platform", kind, "allow_debug_images", out.AllowDebugImages, "management_url", out.ManagementURL)
 	return &out
 }
+
+// coverageLossRounds is how many rounds in a row a check may take no reading
+// before the operators are paged.
+const coverageLossRounds = 3

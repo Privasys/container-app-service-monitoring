@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,6 +37,10 @@ import (
 // own bookkeeping, its row in `rounds` says what it is, and every row it
 // writes is the attested monitor's word, under the next signed checkpoint.
 type Rounds struct {
+	// lost counts, per check, the rounds in a row it took no reading in,
+	// for CoverageLosses.
+	lost map[rowKey]*coverageStreak
+
 	st  *store.Store
 	log *slog.Logger
 	now func() time.Time
@@ -117,7 +122,7 @@ func NewRounds(st *store.Store, now func() time.Time, log *slog.Logger) *Rounds 
 		Lag: DefaultCommitLag, MaxMerges: DefaultMaxMerges,
 		sources: map[string]*Monitor{}, pending: map[attemptKey][]RoundAttempt{},
 		clock: map[int64]*clockRound{}, current: map[rowKey]*hours.Row{}, layout: map[rowKey][]span{},
-		stored: map[rowKey]bool{}, refused: map[string]bool{},
+		stored: map[rowKey]bool{}, refused: map[string]bool{}, lost: map[rowKey]*coverageStreak{},
 	}
 }
 
@@ -430,6 +435,9 @@ func (r *Rounds) Commit(round int64, stopping bool) (*RoundResult, error) {
 	var version uint64
 	// Rows changed by this commit, applied to the cache only once it lands.
 	changed := map[rowKey]*hours.Row{}
+	// What each check's round says about its coverage, applied once the
+	// commit lands.
+	outcomes := map[rowKey]coverageOutcome{}
 	closed := map[rowKey]bool{}
 
 	err := r.st.Do(func(tx *store.Tx) error {
@@ -476,6 +484,7 @@ func (r *Rounds) Commit(round int64, stopping bool) (*RoundResult, error) {
 			if len(list) == 0 {
 				reason = skipReason(c.mon, round, stopping)
 			}
+			outcomes[k] = coverageOf(list, reason)
 			if err := row.Record(round, list, reason); err != nil {
 				return fmt.Errorf("core: record the round of %s/%s: %w", c.app, c.mon.ID, err)
 			}
@@ -531,6 +540,21 @@ func (r *Rounds) Commit(round int64, stopping bool) (*RoundResult, error) {
 	}
 	r.mu.Lock()
 	r.last, r.loaded = round, true
+	for k, o := range outcomes {
+		switch {
+		case o.neutral:
+		case o.reason == "":
+			delete(r.lost, k)
+		default:
+			s := r.lost[k]
+			if s == nil {
+				s = &coverageStreak{since: round}
+				r.lost[k] = s
+			}
+			s.rounds++
+			s.reason = o.reason
+		}
+	}
 	for k := range r.pending {
 		if k.round <= round {
 			delete(r.pending, k)
@@ -1300,4 +1324,76 @@ func (m *Monitor) Purge() (int64, error) {
 		return dropWorking(tx, tx.App())
 	})
 	return removed, err
+}
+
+// coverageStreak is a check's run of rounds with no reading.
+type coverageStreak struct {
+	since  int64
+	rounds int
+	reason string
+}
+
+// coverageOutcome is what one round says of a check's coverage: a reading
+// (reason empty), a loss with its reason, or neither (neutral: not due, or
+// switched off, or the monitor stopping).
+type coverageOutcome struct {
+	reason  string
+	neutral bool
+}
+
+func coverageOf(list []hours.Attempt, skip string) coverageOutcome {
+	if len(list) == 0 {
+		if skip == hours.ReasonNoReading {
+			return coverageOutcome{reason: skip}
+		}
+		return coverageOutcome{neutral: true}
+	}
+	classes := map[string]bool{}
+	for _, a := range list {
+		switch a.Verdict {
+		case model.VerdictUp, model.VerdictDegraded, model.VerdictDown:
+			return coverageOutcome{}
+		}
+		c := a.Class
+		if c == "" {
+			c = a.Verdict
+		}
+		classes[c] = true
+	}
+	names := make([]string, 0, len(classes))
+	for c := range classes {
+		names = append(names, c)
+	}
+	sort.Strings(names)
+	return coverageOutcome{reason: "every reading was an error (" + strings.Join(names, ", ") + ")"}
+}
+
+// CoverageLoss is a check that has taken no reading for several rounds in a
+// row: not downtime, which it never is, but the monitor not seeing.
+type CoverageLoss struct {
+	App    string
+	Check  string
+	Rounds int
+	Since  int64
+	Reason string
+}
+
+// CoverageLosses lists the checks with no reading in at least min rounds in
+// a row, longest first.
+func (r *Rounds) CoverageLosses(min int) []CoverageLoss {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []CoverageLoss
+	for k, s := range r.lost {
+		if s.rounds >= min {
+			out = append(out, CoverageLoss{App: k.app, Check: k.check, Rounds: s.rounds, Since: s.since, Reason: s.reason})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Rounds != out[j].Rounds {
+			return out[i].Rounds > out[j].Rounds
+		}
+		return out[i].App+"/"+out[i].Check < out[j].App+"/"+out[j].Check
+	})
+	return out
 }
