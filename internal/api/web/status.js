@@ -49,7 +49,7 @@ async function load() {
     const candidate = wellKnown.signing_key ? wellKnown.signing_key.public_key : null;
     // Which app is checked is the control plane's answer for this page's
     // hostname, never the monitor's own.
-    keyConfirmed = await window.MonitorVerify.confirmKey(candidate, location.hostname, wellKnown.latest_checkpoint);
+    keyConfirmed = await window.MonitorVerify.confirmKey(candidate, location.hostname, wellKnown.latest_checkpoint, wellKnown.app_hostname);
     publicKey = keyConfirmed.ok ? candidate : null;
     // Under a custom domain no control plane can say which app serves the
     // page, so the key stays unconfirmed here. The same page at the app's

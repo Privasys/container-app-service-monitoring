@@ -336,8 +336,21 @@ function extOf(att, oid) {
 // come from the monitor: they are used only once all of that holds. An
 // anchor that names another key is a failure. The answer also says whether
 // rollback protection is active: it is only when the anchor holds this key.
-async function confirmKey(publicKeyB64, host, latest) {
-  const page = hostedApp(host || location.hostname);
+async function confirmKey(publicKeyB64, host, latest, planeHost) {
+  const h = (host || location.hostname).toLowerCase();
+  let page = hostedApp(h);
+  // Under an adopter's own hostname, the control plane asked is the one that
+  // hosts the monitor's app hostname (planeHost, taken from the fixed list
+  // only), and it answers which app serves this hostname from the alias the
+  // adopter proved. That app is then attested like any other.
+  let alias = false;
+  if (!page && planeHost) {
+    const p = hostedApp(planeHost);
+    if (p) {
+      page = { name: null, plane: p.plane };
+      alias = true;
+    }
+  }
   if (!publicKeyB64) return { ok: false, why: 'no signing key was fetched', rollback: false };
   if (!page) {
     return { ok: false, rollback: false,
@@ -346,11 +359,13 @@ async function confirmKey(publicKeyB64, host, latest) {
   const fingerprint = bytesToHex(await sha256(base64ToBytes(publicKeyB64)));
   let app;
   try {
-    app = await getJSON(`${page.plane}/api/v1/apps/by-name/${encodeURIComponent(page.name)}/resolve`);
+    app = await getJSON(alias
+      ? `${page.plane}/api/v1/apps/by-hostname/${encodeURIComponent(h)}/resolve`
+      : `${page.plane}/api/v1/apps/by-name/${encodeURIComponent(page.name)}/resolve`);
   } catch (err) {
     return { ok: false, rollback: false, why: `the control plane could not say which app serves this page: ${err.message}` };
   }
-  if ((app.hostname || '').toLowerCase() !== (host || location.hostname).toLowerCase() || !app.app_id || !app.image_digest) {
+  if ((!alias && (app.hostname || '').toLowerCase() !== h) || !app.app_id || !app.image_digest) {
     return { ok: false, rollback: false, why: 'the control plane does not name an attested app at this hostname' };
   }
   const appHex = app.app_id.replace(/-/g, '').toLowerCase();
