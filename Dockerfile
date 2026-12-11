@@ -13,7 +13,7 @@
 # alone. This is the only place the ref is set: CI reads it from here.
 ARG RA_TLS_CLIENTS_REF=e8d5041fa00d5aed5de5b535fdd73190c66a56ba
 
-FROM golang:1.25-alpine AS builder
+FROM golang:1.27-alpine AS builder
 ARG RA_TLS_CLIENTS_REF
 RUN apk add --no-cache git
 RUN git clone https://github.com/Privasys/ra-tls-clients /siblings/ra-tls-clients && \

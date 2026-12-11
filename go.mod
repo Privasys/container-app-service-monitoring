@@ -1,6 +1,6 @@
 module github.com/Privasys/container-app-service-monitoring
 
-go 1.25.0
+go 1.27.0
 
 require (
 	enclave-os-mini/clients/go v0.0.0
