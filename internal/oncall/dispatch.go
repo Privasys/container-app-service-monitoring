@@ -61,6 +61,10 @@ type Dispatcher struct {
 	sending sync.Mutex
 }
 
+// deliveryTimeout bounds each call made while sending holds: a stuck one
+// must not stall the end of a page, and with it the fleet and the alert queue.
+const deliveryTimeout = 20 * time.Second
+
 func (d *Dispatcher) now() time.Time {
 	if d.Now != nil {
 		return d.Now()
@@ -213,7 +217,9 @@ func (d *Dispatcher) pageLocked(id string) *Page {
 // sendLevel puts the page in front of its current level. A level that
 // reaches nobody moves straight on: nobody to tell is not a reason to wait.
 func (d *Dispatcher) sendLevel(ctx context.Context, pageID string) {
-	team, err := d.Team(ctx)
+	tctx, cancel := context.WithTimeout(ctx, deliveryTimeout)
+	team, err := d.Team(tctx)
+	cancel()
 	if err != nil {
 		// Without the list nobody can be told. The next tick tries again,
 		// and the attempt is on the page's record.
@@ -289,7 +295,9 @@ func (d *Dispatcher) platformLeads(ctx context.Context, pageID string) []Member 
 	if d.Platform == nil {
 		return nil
 	}
-	team, err := d.Platform(ctx)
+	tctx, cancel := context.WithTimeout(ctx, deliveryTimeout)
+	team, err := d.Platform(tctx)
+	cancel()
 	if err != nil {
 		d.note(pageID, "team_unavailable", "", err.Error())
 		return nil
@@ -314,7 +322,9 @@ func (d *Dispatcher) deliver(ctx context.Context, p *Page, m Member, pref Prefer
 			form, err = d.buildForm(formID, p)
 			if err == nil {
 				var status string
-				status, err = d.Wallet.Form(ctx, m.Sub, form)
+				fctx, cancel := context.WithTimeout(ctx, deliveryTimeout)
+				status, err = d.Wallet.Form(fctx, m.Sub, form)
+				cancel()
 				if err == nil && status != "sent" {
 					err = fmt.Errorf("the platform answered %q", status)
 				}
@@ -337,7 +347,10 @@ func (d *Dispatcher) deliver(ctx context.Context, p *Page, m Member, pref Prefer
 	}
 	if pref.Email != "" && d.Mail != nil {
 		subject, body := d.pageEmail(p)
-		if err := d.Mail(ctx, pref.Email, subject, body); err != nil {
+		mctx, cancel := context.WithTimeout(ctx, deliveryTimeout)
+		err := d.Mail(mctx, pref.Email, subject, body)
+		cancel()
+		if err != nil {
 			d.note(p.ID, "email_failed", m.Sub, err.Error())
 		} else {
 			d.note(p.ID, "email_sent", m.Sub, "")
@@ -602,7 +615,10 @@ func (d *Dispatcher) resolve(ctx context.Context, componentID, gone string) {
 		if d.Wallet == nil {
 			break
 		}
-		if _, err := d.Wallet.Message(ctx, sub, title, body); err != nil {
+		mctx, cancel := context.WithTimeout(ctx, deliveryTimeout)
+		_, err := d.Wallet.Message(mctx, sub, title, body)
+		cancel()
+		if err != nil {
 			d.note(id, "wallet_failed", sub, err.Error())
 		}
 	}
@@ -610,7 +626,10 @@ func (d *Dispatcher) resolve(ctx context.Context, componentID, gone string) {
 		if p.Email == "" || d.Mail == nil || !told[sub] {
 			continue
 		}
-		if err := d.Mail(ctx, p.Email, title, body+d.consoleLine()); err != nil {
+		mctx, cancel := context.WithTimeout(ctx, deliveryTimeout)
+		err := d.Mail(mctx, p.Email, title, body+d.consoleLine())
+		cancel()
+		if err != nil {
 			d.note(id, "email_failed", sub, err.Error())
 		}
 	}
