@@ -119,6 +119,8 @@ type fakeWallet struct {
 	forms    map[string][]string
 	messages []string
 	fail     map[string]bool
+	// onForm runs after a form is taken, outside the lock.
+	onForm func(sub string)
 }
 
 func (f *fakeWallet) Form(_ context.Context, sub, form string) (string, error) {
@@ -131,6 +133,11 @@ func (f *fakeWallet) Form(_ context.Context, sub, form string) (string, error) {
 		f.forms = map[string][]string{}
 	}
 	f.forms[sub] = append(f.forms[sub], form)
+	if hook := f.onForm; hook != nil {
+		f.mu.Unlock()
+		hook(sub)
+		f.mu.Lock()
+	}
 	return "sent", nil
 }
 
@@ -486,5 +493,51 @@ func TestAPageReadBackWithNoFormsCanStillSend(t *testing.T) {
 	}
 	if forms := st.st.Pages[0].Forms; len(forms) != sent {
 		t.Fatalf("%d forms went, %d recorded", sent, len(forms))
+	}
+}
+
+// A page that recovers while its next level is being sent waits for the
+// send: nobody gets a form after it ended, and everyone who got one is told
+// it is over.
+func TestAPageResolvedDuringASendTellsEveryoneItReached(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, Plan{Rotation: []string{"ada"}, PeriodDays: 7, StartAt: monday9.Unix(), AckMinutes: 5})
+	h.d.Open(ctx, "inc", "cmp", "App", "")
+	h.now = h.now.Add(5 * time.Minute)
+
+	var once sync.Once
+	done := make(chan struct{})
+	h.wallet.onForm = func(string) {
+		once.Do(func() {
+			go func() { h.d.Resolve(ctx, "cmp"); close(done) }()
+			time.Sleep(100 * time.Millisecond) // the recovery arrives mid-send
+		})
+	}
+	h.d.Tick(ctx)
+	<-done
+
+	page := h.d.Store.Pages(1)[0]
+	if page.State != PageResolved {
+		t.Fatalf("page: %+v", page)
+	}
+	ended := false
+	for _, e := range page.History {
+		if e.What == "resolved" {
+			ended = true
+		}
+		if ended && e.What == "wallet_sent" {
+			t.Fatalf("a form went out after the page ended: %+v", page.History)
+		}
+	}
+	h.wallet.mu.Lock()
+	defer h.wallet.mu.Unlock()
+	told := map[string]bool{}
+	for _, m := range h.wallet.messages {
+		told[strings.SplitN(m, ":", 2)[0]] = true
+	}
+	for sub := range h.wallet.forms {
+		if !told[sub] {
+			t.Errorf("%s got a form but was not told it is over: %v", sub, h.wallet.messages)
+		}
 	}
 }

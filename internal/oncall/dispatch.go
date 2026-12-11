@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/core"
@@ -53,6 +54,11 @@ type Dispatcher struct {
 	Now        func() time.Time
 
 	alerts chan core.Alert
+
+	// sending is held while a page is put in front of people and while a page
+	// ends. A page that ends during a send waits for it, so everyone the send
+	// reached is told it is over, and no send starts on a page that ended.
+	sending sync.Mutex
 }
 
 func (d *Dispatcher) now() time.Time {
@@ -220,6 +226,8 @@ func (d *Dispatcher) sendLevel(ctx context.Context, pageID string) {
 		d.Log.Error("could not read the app's team", "app", d.AppID, "error", err)
 		return
 	}
+	d.sending.Lock()
+	defer d.sending.Unlock()
 	for {
 		now := d.now()
 		d.Store.mu.Lock()
@@ -551,6 +559,8 @@ func (d *Dispatcher) Resolve(ctx context.Context, componentID string) {
 func (d *Dispatcher) Unwatch(ctx context.Context, key, why string) { d.resolve(ctx, key, why) }
 
 func (d *Dispatcher) resolve(ctx context.Context, componentID, gone string) {
+	d.sending.Lock()
+	defer d.sending.Unlock()
 	now := d.now().Unix()
 	d.Store.mu.Lock()
 	var page *Page
