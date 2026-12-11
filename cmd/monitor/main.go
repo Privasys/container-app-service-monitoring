@@ -345,12 +345,8 @@ func run(log *slog.Logger) error {
 		return err
 	} else if restored {
 		log.Info("restored the configuration from the sealed volume")
-		if err := manager.ConfigComplete(ctx); err != nil {
-			log.Error("could not lift the configure gate", "error", err)
-		}
 		clockSvc.Apply(platformClock(log, mon))
-		publishExtensions(ctx, log, manager, mon, material, host)
-		publishClockKey(ctx, log, manager, clockSvc)
+		restoreAtStart(ctx, log, manager, mon, material, host, clockSvc)
 	} else if cfg.SelfConfigure {
 		if err := selfConfigure(mon, cfg); err != nil {
 			return err
@@ -464,22 +460,66 @@ func run(log *slog.Logger) error {
 // The ledger root is the root of the one ledger that holds the instance
 // and every app, so a handshake pins all of them at once.
 func publishExtensions(ctx context.Context, log *slog.Logger, manager *platform.Manager,
-	mon *core.Monitor, material *keys.Material, host *tenancy.Host) {
+	mon *core.Monitor, material *keys.Material, host *tenancy.Host) bool {
 	if manager == nil {
-		return
+		return true
 	}
+	ok := true
 	if err := manager.PublishSigningKey(ctx, material.PublicKey()); err != nil {
 		log.Error("could not publish the signing key", "error", err)
+		ok = false
 	}
 	lineage, err := mon.Lineage(auth.System(mon.Config().Tenant))
 	if err != nil || lineage == nil {
-		return
+		return ok
 	}
 	// One ledger holds the instance and every app, so its root pins all of
 	// them at once.
 	if err := manager.PublishRoot(ctx, lineage.Root); err != nil {
 		log.Error("could not publish the ledger root", "error", err)
+		ok = false
 	}
+	return ok
+}
+
+// restoreAtStart lifts the configure gate and publishes the attested
+// extensions and the clock key, for a configuration restored from the
+// volume. A runtime still busy after a restart can time these out
+// (2026-12-11, after a host roll), and nothing else would publish them
+// until the next change: what failed is tried again in the background, all
+// of it, until it lands. Every call is idempotent.
+func restoreAtStart(ctx context.Context, log *slog.Logger, manager *platform.Manager,
+	mon *core.Monitor, material *keys.Material, host *tenancy.Host, clockSvc *clock.Service) {
+	if manager == nil {
+		return
+	}
+	once := func() bool {
+		ok := true
+		if err := manager.ConfigComplete(ctx); err != nil {
+			log.Error("could not lift the configure gate", "error", err)
+			ok = false
+		}
+		ok = publishExtensions(ctx, log, manager, mon, material, host) && ok
+		return publishClockKey(ctx, log, manager, clockSvc) && ok
+	}
+	if once() {
+		return
+	}
+	go func() {
+		pause := 15 * time.Second
+		for tries := 2; ; tries++ {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(pause):
+			}
+			if once() {
+				log.Info("lifted the configure gate and published the extensions after asking again", "tries", tries)
+				return
+			}
+			pause = min(pause*2, 5*time.Minute)
+		}
+	}()
 }
 
 // appSyncInterval is how often the apps' monitors are brought in line
@@ -817,13 +857,15 @@ func consoleURL(mon *core.Monitor, appID string) string {
 // publishClockKey commits the platform clock's key to the leaf
 // certificate, on an instance running the platform clock only. The
 // platform reads it there before handing the key to the runtimes.
-func publishClockKey(ctx context.Context, log *slog.Logger, manager *platform.Manager, svc *clock.Service) {
+func publishClockKey(ctx context.Context, log *slog.Logger, manager *platform.Manager, svc *clock.Service) bool {
 	if manager == nil || !svc.Enabled() {
-		return
+		return true
 	}
 	if err := manager.PublishClockKey(ctx, svc.Signer().PublicKey()); err != nil {
 		log.Error("could not publish the clock key", "error", err)
+		return false
 	}
+	return true
 }
 
 // recordBoot writes the boot down, with the gap since the last one.
@@ -920,6 +962,14 @@ var anchorState atomic.Value
 
 func init() { anchorState.Store(string(anchor.StateNoPlane)) }
 
+// anchorStartRetry is how long a start keeps asking for an anchor it saw
+// before and cannot read, before it refuses. After a host roll the runtime
+// can take a minute or more to answer (2026-12-11), and a start that refuses
+// waits minutes for the runtime to try again. The runtime gives a start 180
+// seconds; the calls before this one can take 45 of them when the runtime is
+// slow, and the last read up to 20 more, so this stays under the deadline.
+const anchorStartRetry = 100 * time.Second
+
 // startAnchor checks the ledger against its anchor, deals with a signing
 // halt, and starts publishing.
 //
@@ -949,12 +999,12 @@ func startAnchor(ctx context.Context, log *slog.Logger, mon *core.Monitor, mater
 	if err != nil {
 		return err
 	}
-	readCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	state, rec, err := anchor.Start(readCtx, anchor.StartOptions{
+	state, rec, err := anchor.Start(ctx, anchor.StartOptions{
 		Store: store, Instance: cfg.Name, Seen: seen != nil, Log: log,
-		Local: anchor.Local{Version: version, CheckpointAt: mon.CheckpointAt, PublicKey: material.PublicKey()},
+		Local:   anchor.Local{Version: version, CheckpointAt: mon.CheckpointAt, PublicKey: material.PublicKey()},
+		Retry:   anchorStartRetry,
+		Attempt: 20 * time.Second,
 	})
-	cancel()
 	anchorState.Store(string(state))
 	if err != nil {
 		log.Error("REFUSING TO RUN: the ledger cannot be checked against the checkpoint it published", "error", err)

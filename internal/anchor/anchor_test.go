@@ -282,3 +282,53 @@ func TestAReaderFindsAMonitorBehindOrBesideItsAnchor(t *testing.T) {
 		t.Fatalf("another checkpoint at the same version: %v", err)
 	}
 }
+
+// A start whose anchor was seen before asks again while the anchor cannot be
+// read, and runs once it can; it still refuses when the time runs out, and an
+// anchor that answers with a checkpoint the ledger is behind refuses at once.
+func TestAStartAsksAgainWhileTheAnchorCannotBeRead(t *testing.T) {
+	pub, key, _ := ed25519.GenerateKey(nil)
+	f, store, _ := newFake(t)
+	mine := map[uint64]*model.SignedCheckpoint{5: signed(t, key, 5, strings.Repeat("a", 64))}
+	local := Local{Version: 5, PublicKey: pub, CheckpointAt: func(v uint64) (*model.SignedCheckpoint, error) { return mine[v], nil }}
+	ctx := context.Background()
+	if err := store.Publish(ctx, "m", mine[5], pub); err != nil {
+		t.Fatal(err)
+	}
+	opts := func(seen bool, retry time.Duration) StartOptions {
+		return StartOptions{Store: store, Instance: "m", Seen: seen, Local: local, Log: quiet,
+			Retry: retry, Attempt: 200 * time.Millisecond, Pause: 20 * time.Millisecond}
+	}
+
+	f.set("500")
+	go func() { time.Sleep(150 * time.Millisecond); f.set("") }()
+	if state, _, err := Start(ctx, opts(true, 5*time.Second)); err != nil || state != StateActive {
+		t.Fatalf("an anchor readable again within the time must let the start run: %s %v", state, err)
+	}
+
+	f.set("500")
+	began := time.Now()
+	if _, _, err := Start(ctx, opts(true, 200*time.Millisecond)); !errors.Is(err, ErrAnchorLost) {
+		t.Fatalf("an anchor still unreadable when the time runs out must refuse the start, got %v", err)
+	}
+	if time.Since(began) > 2*time.Second {
+		t.Fatalf("the start asked for longer than it was allowed: %s", time.Since(began))
+	}
+
+	if state, _, err := Start(ctx, opts(false, 5*time.Second)); err != nil || state != StateUnreachable {
+		t.Fatalf("an anchor never seen is not waited for: %s %v", state, err)
+	}
+
+	f.set("")
+	mine[9] = signed(t, key, 9, strings.Repeat("b", 64))
+	if err := store.Publish(ctx, "m", mine[9], pub); err != nil {
+		t.Fatal(err)
+	}
+	began = time.Now()
+	if _, _, err := Start(ctx, opts(true, 5*time.Second)); !errors.Is(err, ErrBehind) {
+		t.Fatalf("a ledger behind its anchor must be refused, got %v", err)
+	}
+	if time.Since(began) > time.Second {
+		t.Fatalf("an anchor that answered was asked again: %s", time.Since(began))
+	}
+}

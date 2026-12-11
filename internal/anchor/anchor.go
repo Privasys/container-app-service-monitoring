@@ -140,6 +140,16 @@ type StartOptions struct {
 	Seen  bool
 	Local Local
 	Log   *slog.Logger
+	// Retry is how long, at most, a start whose anchor was seen before keeps
+	// asking when the anchor cannot be read, before it refuses. Only a failed
+	// read is asked again: an anchor that answers, with a checkpoint the
+	// ledger is behind or beside, refuses at once. Zero asks once.
+	Retry time.Duration
+	// Attempt bounds each read; 20 seconds when zero.
+	Attempt time.Duration
+	// Pause is the first wait between reads, doubled up to 15 seconds;
+	// 2 seconds when zero.
+	Pause time.Duration
 }
 
 // State says whether rollback protection is active, for the logs and the
@@ -164,6 +174,12 @@ const (
 // rollback protection, and the state says so; the control plane does not
 // serve the endpoint yet, so this is where every monitor is today.
 //
+// A read that fails is asked again for up to o.Retry: a runtime still busy
+// after a restart, or a control plane between two starts, delays the start
+// rather than refusing it. Refusing later is the same outcome, so waiting
+// weakens nothing: the monitor neither signs nor serves before Start
+// returns.
+//
 // It returns the anchored record it read, so the caller records "seen" when
 // the anchor already holds one of this ledger's checkpoints.
 func Start(ctx context.Context, o StartOptions) (State, *Record, error) {
@@ -173,7 +189,7 @@ func Start(ctx context.Context, o StartOptions) (State, *Record, error) {
 		}
 		return StateNoPlane, nil, nil
 	}
-	rec, err := o.Store.Latest(ctx, o.Instance)
+	rec, err := readLatest(ctx, o)
 	switch {
 	case err != nil && o.Seen:
 		return StateRefused, nil, fmt.Errorf("%w: %v", ErrAnchorLost, err)
@@ -191,6 +207,41 @@ func Start(ctx context.Context, o StartOptions) (State, *Record, error) {
 		return StateRefused, rec, err
 	}
 	return StateActive, rec, nil
+}
+
+// readLatest reads the anchored record, asking again while the read fails,
+// the anchor was seen before, and o.Retry allows.
+func readLatest(ctx context.Context, o StartOptions) (*Record, error) {
+	attempt := o.Attempt
+	if attempt <= 0 {
+		attempt = 20 * time.Second
+	}
+	pause := o.Pause
+	if pause <= 0 {
+		pause = 2 * time.Second
+	}
+	deadline := time.Now().Add(o.Retry)
+	for tries := 1; ; tries++ {
+		actx, cancel := context.WithTimeout(ctx, attempt)
+		rec, err := o.Store.Latest(actx, o.Instance)
+		cancel()
+		if err == nil || !o.Seen || ctx.Err() != nil || time.Now().Add(pause).After(deadline) {
+			if err == nil && tries > 1 && o.Log != nil {
+				o.Log.Info("read the anchor after asking again", "tries", tries)
+			}
+			return rec, err
+		}
+		if o.Log != nil {
+			o.Log.Warn("could not read the anchor; asking again before refusing the start",
+				"error", err, "tries", tries, "until", deadline.UTC().Format(time.RFC3339))
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(pause):
+		}
+		pause = min(pause*2, 15*time.Second)
+	}
 }
 
 // NewHTTP is the anchor at a control plane, which must be https.

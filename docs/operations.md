@@ -248,6 +248,10 @@ charged to the watched service.
 
 **The monitor does not start, with `REFUSING TO RUN`.** Its ledger is behind the latest checkpoint it published to the control plane, or holds another checkpoint at that version: it was started on an older copy of its storage. Find out why before anything else; carrying on would sign a second history for versions the anchor already holds one for. The monitor app's leads are paged when this happens.
 
+The same line, with `the anchor cannot be read now`, means the control plane held this ledger's checkpoints before and the monitor could not read them back. Before refusing, the start asks again for up to 100 seconds (`could not read the anchor; asking again before refusing the start`), because a runtime still busy after a host roll can take a minute to answer. A refusal after that means the runtime or the control plane stayed unreachable for the whole start. While the monitor refuses, it may not be able to page either, for the same reason. The runtime starts it again: check the next start's `rollback protection`. An anchor that answers with a checkpoint the ledger is behind or beside is never asked again: that start refuses at once.
+
+After a start that restored its configuration from the volume, the configure gate, the attested extensions and the clock key are published again in the background until they land (`lifted the configure gate and published the extensions after asking again`), so a slow runtime at start does not leave the certificate without them.
+
 **The monitor does not start: not enough free space to convert.** See [Upgrading to v0.2.0](#upgrading-to-v020): grow the volume and start again; the records already converted stay converted.
 
 **A journey fails at an assertion.** The reading names the step and the
