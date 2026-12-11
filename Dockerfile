@@ -13,7 +13,7 @@
 # alone. This is the only place the ref is set: CI reads it from here.
 ARG RA_TLS_CLIENTS_REF=e8d5041fa00d5aed5de5b535fdd73190c66a56ba
 
-FROM golang:1.27-alpine AS builder
+FROM golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS builder
 ARG RA_TLS_CLIENTS_REF
 RUN apk add --no-cache git
 RUN git clone https://github.com/Privasys/ra-tls-clients /siblings/ra-tls-clients && \
@@ -48,7 +48,7 @@ RUN sed -i 's|\.\./\.\./platform/ra-tls-clients/go|/siblings/ra-tls-clients/go|'
 # expressed in the customer's own timezone. The zone database is also
 # compiled into the binary, so a stripped base image cannot silently
 # turn a business-hours schedule into the wrong denominator.
-FROM alpine:3.21
+FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
 RUN apk add --no-cache ca-certificates tzdata
 
 COPY --from=builder /out/monitor /usr/local/bin/monitor
