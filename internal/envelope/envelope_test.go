@@ -70,10 +70,45 @@ func (s detSigner) Sign(m []byte) ([]byte, error) { return s.Key.SignDeterminist
 
 func dualPin(t testing.TB) Pin {
 	ed, ml := edKey(), mlKey(t)
-	return Pin{Label: LabelCheckpointV2, Tree: TreeLedger, Keys: map[string]Key{
-		KidEd25519(ed.Public().(ed25519.PublicKey)): {Alg: AlgEd25519, Ed25519: ed.Public().(ed25519.PublicKey)},
-		KidMLDSA65(ml.PublicKey()):                  {Alg: AlgMLDSA65, MLDSA: ml.PublicKey()},
+	p, err := NewPin(LabelCheckpointV2, TreeLedger,
+		Key{Alg: AlgEd25519, Ed25519: ed.Public().(ed25519.PublicKey)},
+		Key{Alg: AlgMLDSA65, MLDSA: ml.PublicKey()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// TestMisfiledKid: a pin built by hand that files a key under a kid that
+// is not its own is refused, even when every signature verifies.
+func TestMisfiledKid(t *testing.T) {
+	ed, ml := edKey(), mlKey(t)
+	edPub := ed.Public().(ed25519.PublicKey)
+	raw := sha256.Sum256(edPub) // the 5.4.1 value, not the SPKI kid
+	env, _ := Seal(LabelCheckpointV2, TreeLedger, []byte("b"), Ed25519Signer{ed}, MLDSA65Signer{ml})
+	env.Signatures[0].Kid = hex.EncodeToString(raw[:])
+	pin := Pin{Label: LabelCheckpointV2, Tree: TreeLedger, Keys: map[string]Key{
+		hex.EncodeToString(raw[:]): {Alg: AlgEd25519, Ed25519: edPub},
+		KidMLDSA65(ml.PublicKey()): {Alg: AlgMLDSA65, MLDSA: ml.PublicKey()},
 	}}
+	if _, err := Open(pin, env); err == nil {
+		t.Fatal("a pin with a misfiled kid opened")
+	}
+	// Two keys swapped between their kids.
+	other := ed25519.NewKeyFromSeed(seed("other")).Public().(ed25519.PublicKey)
+	swapped := Pin{Label: LabelCheckpointV2, Tree: TreeLedger, Keys: map[string]Key{
+		KidEd25519(edPub): {Alg: AlgEd25519, Ed25519: other},
+		KidEd25519(other): {Alg: AlgEd25519, Ed25519: edPub},
+	}}
+	if _, err := Open(swapped, dualSeal(t, "b")); err == nil {
+		t.Fatal("a pin with swapped kids opened")
+	}
+	if _, err := NewPin(LabelCheckpointV2, TreeLedger, Key{Alg: AlgEd25519, Ed25519: edPub}, Key{Alg: AlgEd25519, Ed25519: edPub}); err == nil {
+		t.Fatal("NewPin took the same key twice")
+	}
+	if _, err := NewPin(LabelCheckpointV2, TreeLedger, Key{Alg: "rs256"}); err == nil {
+		t.Fatal("NewPin took an algorithm off the list")
+	}
 }
 
 func dualSeal(t testing.TB, body string) *Envelope {
@@ -260,7 +295,7 @@ func makeVectors(t testing.TB) []vector {
 }
 
 func pinOf(t *testing.T, v vector) Pin {
-	p := Pin{Label: v.Envelope.Label, Tree: v.Envelope.Tree, Keys: map[string]Key{}}
+	var keys []Key
 	for _, k := range v.Keys {
 		raw, err := base64.StdEncoding.DecodeString(k.Public)
 		if err != nil {
@@ -278,7 +313,15 @@ func pinOf(t *testing.T, v vector) Pin {
 		if err != nil {
 			t.Fatal(err)
 		}
-		p.Keys[k.Kid] = key
+		// The vector's published kid must be the one computed from its key.
+		if kid, err := KidOf(key); err != nil || kid != k.Kid {
+			t.Fatalf("%s: vector kid %s, computed %s (%v)", v.Name, k.Kid, kid, err)
+		}
+		keys = append(keys, key)
+	}
+	p, err := NewPin(v.Envelope.Label, v.Envelope.Tree, keys...)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return p
 }

@@ -91,6 +91,45 @@ type Pin struct {
 	Keys  map[string]Key
 }
 
+// NewPin builds a pin whose kids are computed from the keys themselves,
+// so no kid can name a key it does not belong to.
+func NewPin(label, tree string, keys ...Key) (Pin, error) {
+	p := Pin{Label: label, Tree: tree, Keys: make(map[string]Key, len(keys))}
+	for _, k := range keys {
+		kid, err := KidOf(k)
+		if err != nil {
+			return Pin{}, err
+		}
+		if _, dup := p.Keys[kid]; dup {
+			return Pin{}, fmt.Errorf("envelope: key %s is pinned twice", kid)
+		}
+		p.Keys[kid] = k
+	}
+	return p, nil
+}
+
+// KidOf computes a key's kid by the rule for its algorithm.
+func KidOf(k Key) (string, error) {
+	switch k.Alg {
+	case AlgEd25519:
+		if len(k.Ed25519) != ed25519.PublicKeySize {
+			return "", errors.New("envelope: not an Ed25519 key")
+		}
+		return KidEd25519(k.Ed25519), nil
+	case AlgES256:
+		if k.ES256 == nil || k.ES256.Curve != elliptic.P256() {
+			return "", errors.New("envelope: not a P-256 key")
+		}
+		return KidES256(k.ES256), nil
+	case AlgMLDSA65:
+		if k.MLDSA == nil || k.MLDSA.Parameters() != mldsa.MLDSA65() {
+			return "", errors.New("envelope: not an ML-DSA-65 key")
+		}
+		return KidMLDSA65(k.MLDSA), nil
+	}
+	return "", fmt.Errorf("envelope: algorithm %q is not on the list", k.Alg)
+}
+
 // Message is the byte string every signature covers.
 func Message(label string, body []byte) []byte {
 	out := make([]byte, 0, len(label)+1+len(body))
@@ -123,6 +162,17 @@ func Open(pin Pin, env *Envelope) ([]byte, error) {
 	}
 	if pin.Label == "" || pin.Tree == "" || len(pin.Keys) == 0 {
 		return nil, errors.New("envelope: the pin names no label, tree or key")
+	}
+	// A pin built by hand could file a key under a kid that is not its
+	// own; every kid is recomputed from its key before anything is trusted.
+	for kid, key := range pin.Keys {
+		got, err := KidOf(key)
+		if err != nil {
+			return nil, err
+		}
+		if got != kid {
+			return nil, fmt.Errorf("envelope: the pin files key %s under kid %s", got, kid)
+		}
 	}
 	if env.Label != pin.Label {
 		return nil, fmt.Errorf("envelope: label %q is not the pinned %q", env.Label, pin.Label)
