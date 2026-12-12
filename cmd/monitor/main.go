@@ -468,6 +468,9 @@ func publishExtensions(ctx context.Context, log *slog.Logger, manager *platform.
 	if err := manager.PublishSigningKey(ctx, material.PublicKey()); err != nil {
 		log.Error("could not publish the signing key", "error", err)
 		ok = false
+	} else {
+		// For information: what the hop to the in-enclave manager negotiates.
+		log.Info("key exchange to the manager", "group", manager.Group())
 	}
 	lineage, err := mon.Lineage(auth.System(mon.Config().Tenant))
 	if err != nil || lineage == nil {

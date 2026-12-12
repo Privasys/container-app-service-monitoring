@@ -34,6 +34,7 @@ import (
 
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
 	"github.com/Privasys/container-app-service-monitoring/internal/secrets"
+	"github.com/Privasys/container-app-service-monitoring/internal/tlsgroup"
 )
 
 // Limits on what one journey may read and keep.
@@ -76,7 +77,14 @@ type Engine struct {
 // against the one the platform names for the app, then the request in that
 // session. Nothing of the handshake is kept.
 type Attester interface {
-	Attest(ctx context.Context, app, host, path string, timeout time.Duration) (status int, err error)
+	Attest(ctx context.Context, app, host, path string, timeout time.Duration) (Attested, error)
+}
+
+// Attested is what an attested request saw: the app's status, and the key
+// exchange the RA-TLS handshake negotiated ("" when it could not be seen).
+type Attested struct {
+	Status int
+	Group  string
 }
 
 // AttestError is an Attester's failure, with its class: attestation (the
@@ -333,6 +341,7 @@ func (e *Engine) request(ctx context.Context, s *model.Step, vars map[string]str
 		return fail(classifyTransport(ctx, readErr), "the response could not be read: "+readErr.Error())
 	}
 	sr.Status = resp.StatusCode
+	noteGroup(&sr, tlsgroup.Of(resp.TLS), false)
 	finish()
 
 	obs := &observation{

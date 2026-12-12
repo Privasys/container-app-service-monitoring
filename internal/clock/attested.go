@@ -20,6 +20,7 @@ import (
 
 	"github.com/Privasys/container-app-service-monitoring/internal/journey"
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
+	"github.com/Privasys/container-app-service-monitoring/internal/tlsgroup"
 )
 
 // Resolution is what the control plane says an app runs: its current
@@ -64,7 +65,7 @@ type AttestedChecker struct {
 	// mismatch reads it again at once, in case the app was just redeployed.
 	TTL time.Duration
 	// dial is the RA-TLS step, replaceable in tests.
-	dial func(host string, port int, opts *ratls.Options, policy *ratls.VerificationPolicy, path string) (int, error)
+	dial func(host string, port int, opts *ratls.Options, policy *ratls.VerificationPolicy, path string) (journey.Attested, error)
 
 	mu    sync.Mutex
 	cache map[string]cachedResolution
@@ -78,27 +79,27 @@ type cachedResolution struct {
 var _ journey.Attester = (*AttestedChecker)(nil)
 
 // Attest implements journey.Attester.
-func (c *AttestedChecker) Attest(ctx context.Context, app, host, path string, timeout time.Duration) (int, error) {
+func (c *AttestedChecker) Attest(ctx context.Context, app, host, path string, timeout time.Duration) (journey.Attested, error) {
 	if c.Resolve == nil || c.Credentials == nil {
-		return 0, &journey.AttestError{Class: model.ErrClassPolicy, Detail: "the monitor has no control plane to learn the app's build from"}
+		return journey.Attested{}, &journey.AttestError{Class: model.ErrClassPolicy, Detail: "the monitor has no control plane to learn the app's build from"}
 	}
-	status, err := c.attest(ctx, app, host, path, timeout, false)
+	got, err := c.attest(ctx, app, host, path, timeout, false)
 	var ae *journey.AttestError
 	if errors.As(err, &ae) && ae.Class == model.ErrClassAttestation {
 		// The app may have been redeployed since the build was read.
 		return c.attest(ctx, app, host, path, timeout, true)
 	}
-	return status, err
+	return got, err
 }
 
-func (c *AttestedChecker) attest(ctx context.Context, app, host, path string, timeout time.Duration, fresh bool) (int, error) {
+func (c *AttestedChecker) attest(ctx context.Context, app, host, path string, timeout time.Duration, fresh bool) (journey.Attested, error) {
 	res, err := c.resolution(ctx, app, fresh)
 	if err != nil {
-		return 0, &journey.AttestError{Class: model.ErrClassPolicy,
+		return journey.Attested{}, &journey.AttestError{Class: model.ErrClassPolicy,
 			Detail: "the control plane did not say what build the app runs, so it cannot be checked: " + err.Error()}
 	}
 	if res.ImageDigest == "" {
-		return 0, &journey.AttestError{Class: model.ErrClassPolicy, Detail: "the control plane names no build for the app"}
+		return journey.Attested{}, &journey.AttestError{Class: model.ErrClassPolicy, Detail: "the control plane names no build for the app"}
 	}
 	// The check goes to the app's own address and nowhere else: the
 	// attestation server's credentials are the clock's, and they are not
@@ -108,12 +109,12 @@ func (c *AttestedChecker) attest(ctx context.Context, app, host, path string, ti
 		h0 = hh
 	}
 	if res.Hostname == "" || !strings.EqualFold(h0, res.Hostname) {
-		return 0, &journey.AttestError{Class: model.ErrClassPolicy,
+		return journey.Attested{}, &journey.AttestError{Class: model.ErrClassPolicy,
 			Detail: fmt.Sprintf("an attested check goes to the app's own address (%s), not %s", res.Hostname, h0)}
 	}
 	digest, err := hex.DecodeString(strings.ToLower(res.ImageDigest))
 	if err != nil || len(digest) != 32 {
-		return 0, &journey.AttestError{Class: model.ErrClassPolicy, Detail: "the control plane's digest for the app is not a 32-byte hash"}
+		return journey.Attested{}, &journey.AttestError{Class: model.ErrClassPolicy, Detail: "the control plane's digest for the app is not a 32-byte hash"}
 	}
 	oid := res.ImageOID
 	if oid == "" {
@@ -121,7 +122,7 @@ func (c *AttestedChecker) attest(ctx context.Context, app, host, path string, ti
 	}
 	server, token, err := c.Credentials(ctx)
 	if err != nil {
-		return 0, &journey.AttestError{Class: model.ErrClassPolicy, Detail: "no attestation server to verify the quote: " + err.Error()}
+		return journey.Attested{}, &journey.AttestError{Class: model.ErrClassPolicy, Detail: "no attestation server to verify the quote: " + err.Error()}
 	}
 	h, port := host, 443
 	if hh, pp, err := net.SplitHostPort(host); err == nil {
@@ -181,25 +182,26 @@ func teeOf(t string) ratls.TeeType {
 
 // dialAttested connects, verifies the certificate against the policy, and
 // makes the GET in the verified session.
-func dialAttested(host string, port int, opts *ratls.Options, policy *ratls.VerificationPolicy, path string) (int, error) {
+func dialAttested(host string, port int, opts *ratls.Options, policy *ratls.VerificationPolicy, path string) (journey.Attested, error) {
 	cli, err := ratls.Connect(host, port, opts)
 	if err != nil {
 		class := model.ErrClassConnect
 		if strings.Contains(strings.ToLower(err.Error()), "timeout") {
 			class = model.ErrClassTimeout
 		}
-		return 0, &journey.AttestError{Class: class, Detail: fmt.Sprintf("could not open an attested connection to the app: %v", err)}
+		return journey.Attested{}, &journey.AttestError{Class: class, Detail: fmt.Sprintf("could not open an attested connection to the app: %v", err)}
 	}
 	defer cli.Close()
 	if _, err := cli.VerifyCertificate(policy); err != nil {
-		return 0, &journey.AttestError{Class: model.ErrClassAttestation, Detail: fmt.Sprintf("the app's attestation did not verify: %v", err)}
+		return journey.Attested{}, &journey.AttestError{Class: model.ErrClassAttestation, Detail: fmt.Sprintf("the app's attestation did not verify: %v", err)}
 	}
 	_ = cli.Conn().SetDeadline(time.Now().Add(opts.Timeout))
 	resp, err := cli.HTTPDo("GET", path, host, nil, "")
 	if err != nil {
-		return 0, &journey.AttestError{Class: model.ErrClassConnect, Detail: fmt.Sprintf("the attested session gave no answer: %v", err)}
+		return journey.Attested{}, &journey.AttestError{Class: model.ErrClassConnect, Detail: fmt.Sprintf("the attested session gave no answer: %v", err)}
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-	return resp.StatusCode, nil
+	state := cli.Conn().ConnectionState()
+	return journey.Attested{Status: resp.StatusCode, Group: tlsgroup.Of(&state)}, nil
 }

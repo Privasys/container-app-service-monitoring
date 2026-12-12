@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"enclave-os-mini/clients/go/ratls"
+
+	"github.com/Privasys/container-app-service-monitoring/internal/tlsgroup"
 )
 
 // Polling a runtime.
@@ -49,6 +51,9 @@ type PollResult struct {
 	RTT time.Duration
 	// PlatformID identifies the machine the verified quote came from.
 	PlatformID string
+	// Group is the key exchange the handshake negotiated ("" when the
+	// container's manager made the connection and the monitor cannot see it).
+	Group string
 }
 
 // Poll errors, so the caller can tell "no answer" from "an answer that
@@ -167,6 +172,10 @@ func (p *RATLSPoller) Poll(ctx context.Context, e Enclave, req PollRequest) (*Po
 		return nil, fmt.Errorf("%w: %v", ErrUnverified, err)
 	}
 	result := &PollResult{}
+	if conn := cli.Conn(); conn != nil {
+		state := conn.ConnectionState()
+		result.Group = tlsgroup.Of(&state)
+	}
 	if info.QuoteVerification != nil {
 		result.PlatformID = info.QuoteVerification.PlatformID()
 	}

@@ -17,6 +17,7 @@ import (
 	"github.com/Privasys/container-app-service-monitoring/internal/clock/timesource"
 	"github.com/Privasys/container-app-service-monitoring/internal/core"
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
+	"github.com/Privasys/container-app-service-monitoring/internal/tlsgroup"
 )
 
 // DefaultInterval is how often every enclave is polled. It is also the
@@ -47,11 +48,36 @@ type Factory func(cfg core.PlatformClock, now func() time.Time, creds Credential
 
 // CycleStatus describes the last polling round.
 type CycleStatus struct {
-	StartedMs  int64  `json:"started_ms,omitempty"`
-	FinishedMs int64  `json:"finished_ms,omitempty"`
-	Enclaves   int    `json:"enclaves"`
-	Answered   int    `json:"answered"`
-	Error      string `json:"error,omitempty"`
+	StartedMs  int64 `json:"started_ms,omitempty"`
+	FinishedMs int64 `json:"finished_ms,omitempty"`
+	Enclaves   int   `json:"enclaves"`
+	Answered   int   `json:"answered"`
+	// Classical counts the polls whose RA-TLS handshake negotiated a key
+	// exchange that is not post-quantum.
+	Classical int    `json:"classical"`
+	Error     string `json:"error,omitempty"`
+}
+
+// noteGroup logs the key exchange an enclave's poll negotiated when it is
+// first seen or changes, for information: the evidence for deciding whether
+// post-quantum key exchange is required between enclaves. Nothing is
+// refused on it, and a classical group is not a warning until that is
+// decided.
+func (s *Service) noteGroup(e Enclave, group string) {
+	if group == "" {
+		return
+	}
+	s.groupsMu.Lock()
+	if s.seenGroups == nil {
+		s.seenGroups = map[string]string{}
+	}
+	prev, seen := s.seenGroups[e.ID]
+	s.seenGroups[e.ID] = group
+	s.groupsMu.Unlock()
+	if seen && prev == group {
+		return
+	}
+	s.log.Info("key exchange to an enclave", "enclave", e.Name, "enclave_id", e.ID, "tee", e.TeeType, "group", group, "previous", prev, "post_quantum", !tlsgroup.ClassicalName(group))
 }
 
 // Service runs the platform clock.
@@ -66,6 +92,10 @@ type Service struct {
 	Interval time.Duration
 
 	seq atomic.Int64
+
+	// seenGroups is the last key exchange each enclave's poll negotiated.
+	groupsMu   sync.Mutex
+	seenGroups map[string]string
 
 	mu       sync.Mutex
 	cfg      *core.PlatformClock
@@ -298,7 +328,7 @@ func (s *Service) Cycle(ctx context.Context) {
 		s.mu.Lock()
 		s.cycle = status
 		s.mu.Unlock()
-		s.log.Info("platform clock round", "enclaves", status.Enclaves, "answered", status.Answered,
+		s.log.Info("platform clock round", "enclaves", status.Enclaves, "answered", status.Answered, "classical", status.Classical,
 			"duration_ms", time.Since(started).Milliseconds(), "error", status.Error)
 	}()
 
@@ -329,7 +359,7 @@ func (s *Service) Cycle(ctx context.Context) {
 	s.mu.Unlock()
 	status.Enclaves = len(fleet)
 
-	var answered atomic.Int64
+	var answered, classical atomic.Int64
 	slots := make(chan struct{}, 8)
 	var wg sync.WaitGroup
 	for _, e := range fleet {
@@ -343,6 +373,9 @@ func (s *Service) Cycle(ctx context.Context) {
 				s.log.Error("could not poll an enclave", "enclave", e.Name, "error", err)
 				return
 			}
+			if tlsgroup.ClassicalName(r.TLSGroup) {
+				classical.Add(1)
+			}
 			if r.Outcome == model.ClockOutcomeOK {
 				answered.Add(1)
 			}
@@ -350,6 +383,7 @@ func (s *Service) Cycle(ctx context.Context) {
 	}
 	wg.Wait()
 	status.Answered = int(answered.Load())
+	status.Classical = int(classical.Load())
 }
 
 // checkTrustedTime reports whether the monitor has a trusted time, and
@@ -454,6 +488,8 @@ func (s *Service) Poll(ctx context.Context, e Enclave, cause, incidentID string)
 		r.RTTMs = res.RTT.Milliseconds()
 		r.HTTPStatus = res.HTTPStatus
 		r.PlatformID = res.PlatformID
+		r.TLSGroup = res.Group
+		s.noteGroup(e, res.Group)
 		switch {
 		case res.HTTPStatus != 200:
 			r.Outcome, r.Error = model.ClockOutcomeRefused, res.Body

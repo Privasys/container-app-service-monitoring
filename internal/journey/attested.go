@@ -51,7 +51,7 @@ func (e *Engine) attested(ctx context.Context, s *model.Step, sr model.StepResul
 	if u.RawQuery != "" {
 		path += "?" + u.RawQuery
 	}
-	status, err := e.Attester.Attest(ctx, s.App, u.Host, path, timeout)
+	got, err := e.Attester.Attest(ctx, s.App, u.Host, path, timeout)
 	if err != nil {
 		var ae *AttestError
 		if errors.As(err, &ae) {
@@ -59,7 +59,9 @@ func (e *Engine) attested(ctx context.Context, s *model.Step, sr model.StepResul
 		}
 		return fail(model.ErrClassConnect, err.Error())
 	}
+	status := got.Status
 	sr.Status = status
+	noteGroup(&sr, got.Group, true)
 	finish()
 	expect := s.ExpectStatus
 	if len(expect) == 0 && status >= 500 {

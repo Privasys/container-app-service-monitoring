@@ -23,7 +23,10 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sync/atomic"
 	"time"
+
+	"github.com/Privasys/container-app-service-monitoring/internal/tlsgroup"
 )
 
 // Object identifiers under the app's attestation arc.
@@ -71,6 +74,20 @@ type Manager struct {
 	container string
 	token     string
 	client    *http.Client
+
+	// group is the key exchange the last call's TLS handshake negotiated
+	// ("" over plain HTTP). Recorded for information only.
+	group atomic.Value
+}
+
+// Group is the key exchange the last call to the manager negotiated, or ""
+// when none was seen.
+func (m *Manager) Group() string {
+	if m == nil {
+		return ""
+	}
+	g, _ := m.group.Load().(string)
+	return g
 }
 
 // NewManager returns a client, or nil when the callback credentials are
@@ -114,6 +131,7 @@ func (m *Manager) SetExtension(ctx context.Context, oid string, value []byte) er
 		return fmt.Errorf("platform: attestation extension: %w", err)
 	}
 	defer resp.Body.Close()
+	m.group.Store(tlsgroup.Of(resp.TLS))
 	if resp.StatusCode >= 300 {
 		detail, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("platform: attestation extension %s: %d %s", oid, resp.StatusCode, detail)
@@ -162,6 +180,7 @@ func (m *Manager) ConfigComplete(ctx context.Context) error {
 		return fmt.Errorf("platform: config-complete: %w", err)
 	}
 	defer resp.Body.Close()
+	m.group.Store(tlsgroup.Of(resp.TLS))
 	if resp.StatusCode >= 300 {
 		detail, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("platform: config-complete: %d %s", resp.StatusCode, detail)

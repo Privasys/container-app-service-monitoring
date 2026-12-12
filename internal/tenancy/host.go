@@ -448,9 +448,9 @@ type ownApp struct {
 	inner journey.Attester
 }
 
-func (o ownApp) Attest(ctx context.Context, app, host, path string, timeout time.Duration) (int, error) {
+func (o ownApp) Attest(ctx context.Context, app, host, path string, timeout time.Duration) (journey.Attested, error) {
 	if id, err := Canonical(app); err != nil || id != o.app {
-		return 0, &journey.AttestError{Class: model.ErrClassPolicy, Detail: "an app's attested check checks that app only"}
+		return journey.Attested{}, &journey.AttestError{Class: model.ErrClassPolicy, Detail: "an app's attested check checks that app only"}
 	}
 	return o.inner.Attest(ctx, o.app, host, path, timeout)
 }

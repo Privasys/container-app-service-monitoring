@@ -34,22 +34,22 @@ func TestTheAttestedCheckPinsTheBuildThePlatformNames(t *testing.T) {
 		},
 		Credentials: func(context.Context) (string, string, error) { return "https://as.example", "t", nil },
 	}
-	c.dial = func(host string, port int, opts *ratls.Options, policy *ratls.VerificationPolicy, path string) (int, error) {
+	c.dial = func(host string, port int, opts *ratls.Options, policy *ratls.VerificationPolicy, path string) (journey.Attested, error) {
 		if host != "app.apps.example" || port != 443 || path != "/readiness" || opts.Attestation != ratls.AttestationChallenge {
 			t.Fatalf("dialled %s:%d%s in mode %v", host, port, path, opts.Attestation)
 		}
 		want := policy.ExpectedOids[0].ExpectedValue
 		pinned = append(pinned, want)
 		if !bytes.Equal(want, running) {
-			return 0, &journey.AttestError{Class: model.ErrClassAttestation, Detail: "mismatch"}
+			return journey.Attested{}, &journey.AttestError{Class: model.ErrClassAttestation, Detail: "mismatch"}
 		}
-		return 204, nil
+		return journey.Attested{Status: 204, Group: "X25519MLKEM768"}, nil
 	}
 
 	running = bytes.Repeat([]byte{0xbb}, 32)
-	status, err := c.Attest(context.Background(), "app", "app.apps.example", "/readiness", time.Second)
-	if err != nil || status != 204 || len(pinned) != 2 {
-		t.Fatalf("a redeployed app should pass on the build read again: %d %v (%d tries)", status, err, len(pinned))
+	got, err := c.Attest(context.Background(), "app", "app.apps.example", "/readiness", time.Second)
+	if err != nil || got.Status != 204 || got.Group != "X25519MLKEM768" || len(pinned) != 2 {
+		t.Fatalf("a redeployed app should pass on the build read again: %+v %v (%d tries)", got, err, len(pinned))
 	}
 	// A build nobody named fails, as an attestation failure.
 	running = bytes.Repeat([]byte{0xcc}, 32)

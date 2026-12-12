@@ -76,6 +76,10 @@ type ClockReading struct {
 	NTSServers  []string `json:"nts_servers,omitempty"`
 	ConfigKeyID string   `json:"config_key_id,omitempty"`
 	PlatformID  string   `json:"platform_id,omitempty"`
+	// TLSGroup is the key exchange the poll's RA-TLS handshake negotiated,
+	// e.g. X25519MLKEM768. Recorded so a classical-only runtime is seen
+	// before post-quantum key exchange is made required between enclaves.
+	TLSGroup string `json:"tls_group,omitempty"`
 	// DriftMs is the host's time minus the monitor's at the midpoint of
 	// the round trip: how far the host clock is from the monitor's.
 	DriftMs int64 `json:"drift_ms"`

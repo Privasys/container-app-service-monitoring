@@ -637,6 +637,12 @@ type StepResult struct {
 	// Capture is a redacted head of the response body, kept so a
 	// responder can see what the service actually said.
 	Capture string `json:"capture,omitempty"`
+	// TLSGroup is the key exchange the step's TLS handshake negotiated,
+	// e.g. X25519MLKEM768; empty when the monitor did not make the handshake.
+	TLSGroup string `json:"tls_group,omitempty"`
+	// Finding is something the step noticed that does not fail it: today,
+	// a key exchange that is not post-quantum.
+	Finding string `json:"finding,omitempty"`
 }
 
 // Error classes, so a report can separate "the service failed" from

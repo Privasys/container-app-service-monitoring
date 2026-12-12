@@ -15,6 +15,7 @@ import (
 
 	"github.com/Privasys/container-app-service-monitoring/internal/auth"
 	"github.com/Privasys/container-app-service-monitoring/internal/core"
+	"github.com/Privasys/container-app-service-monitoring/internal/journey"
 	"github.com/Privasys/container-app-service-monitoring/internal/keys"
 	"github.com/Privasys/container-app-service-monitoring/internal/model"
 	"github.com/Privasys/container-app-service-monitoring/internal/store"
@@ -209,9 +210,9 @@ func TestTenantsAreSeparateAndSurviveARestart(t *testing.T) {
 
 type countingAttester struct{ calls int }
 
-func (c *countingAttester) Attest(context.Context, string, string, string, time.Duration) (int, error) {
+func (c *countingAttester) Attest(context.Context, string, string, string, time.Duration) (journey.Attested, error) {
 	c.calls++
-	return 200, nil
+	return journey.Attested{Status: 200}, nil
 }
 
 // An app's attested check checks that app and no other.
