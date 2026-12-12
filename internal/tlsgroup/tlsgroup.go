@@ -50,6 +50,9 @@ func Classical(state *tls.ConnectionState) bool {
 
 // ClassicalName reports whether a recorded group name is a negotiated key
 // exchange that is not post-quantum. "" (nothing seen) is not classical.
+// A name it does not know counts as classical: a new post-quantum group
+// raises the informational finding until it is added to this list, which
+// is the safe direction.
 func ClassicalName(name string) bool {
 	if name == "" {
 		return false
