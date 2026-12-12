@@ -77,16 +77,24 @@ same approved build on the same volume always comes back with the same
 key, so the runtimes keep accepting it across a restart, and a different
 build cannot hold it.
 
-SHA-256 of the public key is committed to the per-container RA-TLS leaf
-at OID `1.3.6.1.4.1.65230.5.4.3`, on an instance running the platform
-clock only. The platform reads it there before it hands the key to the
-runtimes, so the key they pin is one only this measurement holds.
+SHA-256 of the raw 32-byte public key is committed to the per-container
+RA-TLS leaf at OID `1.3.6.1.4.1.65230.5.4.10` (the registry's
+PLATFORM_CLOCK_KEY_HASH), on an instance running the platform clock only.
+The platform reads it there before it hands the key to the runtimes, so
+the key they pin is one only this measurement holds.
+
+Until the control plane reads only 5.4.10, the same value is also
+published at the old slot `1.3.6.1.4.1.65230.5.4.3`. The registry defines
+5.4.3 for every app as the statement-key SPKI hash, so a generic reader
+must not take the monitor's 5.4.3 as a statement key. New readers use
+5.4.10 only, and 5.4.3 will be dropped.
 
 ```
 GET /api/v1/clock/key
 
 {"alg":"ed25519","public_key":"<base64url, 32 bytes>","key_id":"21b477a8c7a7960d",
- "sha256":"21b477a8…","attestation_oid":"1.3.6.1.4.1.65230.5.4.3",
+ "sha256":"21b477a8…","attestation_oid":"1.3.6.1.4.1.65230.5.4.10",
+ "legacy_attestation_oid":"1.3.6.1.4.1.65230.5.4.3",
  "floor_domain":"privasys-clock-floor/v1","receipt_domain":"privasys-clock-receipt/v1"}
 ```
 

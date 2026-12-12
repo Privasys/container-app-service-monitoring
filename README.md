@@ -249,7 +249,7 @@ poll a recovered alert.
 It is off unless a configure call turns it on, and a customer instance
 never runs it. The platform runs it as the `platform-monitoring` app,
 one instance per environment. Its key is separate from the report signing key, and
-SHA-256 of it is published at OID `1.3.6.1.4.1.65230.5.4.3` on the
+SHA-256 of it is published at OID `1.3.6.1.4.1.65230.5.4.10` on the
 instance that runs it. See [docs/platform-clock.md](docs/platform-clock.md).
 
 ## Limits

@@ -5,6 +5,9 @@ package platform
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -71,5 +74,30 @@ func TestConfigCompleteReportsARefusal(t *testing.T) {
 	}
 	if NewManager("", "x", "y").ConfigComplete(context.Background()) != nil {
 		t.Fatal("off the platform there is no gate and nothing to report")
+	}
+}
+
+// The clock key is published at the registry's slot and, until the
+// control plane has moved, at the old one, with the same raw-key hash.
+func TestClockKeyIsPublishedAtBothSlots(t *testing.T) {
+	got := map[string]string{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			OID   string `json:"oid"`
+			Value string `json:"value_b64"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		got[body.OID] = body.Value
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	pub := []byte("0123456789abcdef0123456789abcdef")
+	if err := NewManager(srv.URL, "m", "t").PublishClockKey(context.Background(), pub); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(pub)
+	want := base64.StdEncoding.EncodeToString(sum[:])
+	if len(got) != 2 || got[OIDPlatformClockKey] != want || got[OIDClockKey] != want {
+		t.Fatalf("published %v", got)
 	}
 }

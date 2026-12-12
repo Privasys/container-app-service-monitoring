@@ -47,7 +47,16 @@ const (
 	// It sits in the app-defined arc the runtime reserves for workload
 	// extensions (1.3.6.1.4.1.65230.5.4.<n>), at the next sub-arc after
 	// the two values above.
+	//
+	// Deprecated: the registry now defines 5.4.3 for every app as the
+	// statement-key SPKI hash. The clock key is published at both slots
+	// until the control plane reads only OIDPlatformClockKey, then this
+	// one is dropped. Readers must not act on 5.4.3 for the clock key.
 	OIDClockKey = "1.3.6.1.4.1.65230.5.4.3"
+	// OIDPlatformClockKey is the registry's PLATFORM_CLOCK_KEY_HASH:
+	// SHA-256 of the raw 32-byte Ed25519 public key of the platform
+	// clock. It replaces OIDClockKey.
+	OIDPlatformClockKey = "1.3.6.1.4.1.65230.5.4.10"
 	// OIDCheckpointPQKey carries SHA-256 over the raw 1,952-byte public
 	// half of the ML-DSA-65 key that signs checkpoints and evidence
 	// bundles next to the Ed25519 key (checkpoint format v2). It is the
@@ -173,8 +182,12 @@ func (m *Manager) PublishSigningKey(ctx context.Context, publicKey []byte) error
 }
 
 // PublishClockKey commits SHA-256 of the platform clock's key to the
-// per-container leaf certificate.
+// per-container leaf certificate, at the registry's slot and, until the
+// control plane has moved, at the old one too.
 func (m *Manager) PublishClockKey(ctx context.Context, publicKey []byte) error {
 	sum := sha256.Sum256(publicKey)
+	if err := m.SetExtension(ctx, OIDPlatformClockKey, sum[:]); err != nil {
+		return err
+	}
 	return m.SetExtension(ctx, OIDClockKey, sum[:])
 }

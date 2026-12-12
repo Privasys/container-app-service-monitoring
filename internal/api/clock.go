@@ -57,9 +57,11 @@ func (s *Server) clockKey(w http.ResponseWriter, _ *http.Request) {
 		// The certificate extension carries SHA-256 of the raw key, so a
 		// reader can match this document against the attested leaf.
 		"sha256":          hex.EncodeToString(sum[:]),
-		"attestation_oid": platform.OIDClockKey,
-		"floor_domain":    clock.FloorDomain,
-		"receipt_domain":  clock.ReceiptDomain,
+		"attestation_oid": platform.OIDPlatformClockKey,
+		// Published there too until the control plane has moved.
+		"legacy_attestation_oid": platform.OIDClockKey,
+		"floor_domain":           clock.FloorDomain,
+		"receipt_domain":         clock.ReceiptDomain,
 	})
 }
 

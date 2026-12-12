@@ -11,7 +11,7 @@ import (
 
 // registryCommit is the ra-tls-clients commit testdata/oids.json was
 // copied from. Move both together.
-const registryCommit = "3eb2d8cc107ed844d3937c53efe1651ed4fdb748"
+const registryCommit = "f21a69df01e82acbd63f75955d27a61eba6ab871"
 
 // TestOIDsMatchTheRegistry keeps the string constants here from drifting
 // away from the registry's slots unnoticed.
@@ -38,6 +38,7 @@ func TestOIDsMatchTheRegistry(t *testing.T) {
 		"WORKLOAD_STATEMENT_PQ_KEY_HASH": OIDCheckpointPQKey,
 		"WORKLOAD_APP_SLOT_1":            OIDSigningKey,
 		"WORKLOAD_APP_SLOT_2":            OIDLedgerRoot,
+		"PLATFORM_CLOCK_KEY_HASH":        OIDPlatformClockKey,
 	} {
 		if slot[name] != got {
 			t.Errorf("%s is %q in the registry at %s, %q here", name, slot[name], registryCommit[:7], got)
