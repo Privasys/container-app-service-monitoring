@@ -23,6 +23,7 @@ import (
 	"crypto/ed25519"
 	"crypto/hkdf"
 	"crypto/hmac"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -150,6 +151,27 @@ func (m *Material) ClockKey() (ed25519.PrivateKey, error) {
 		return nil, fmt.Errorf("keys: derive clock key: %w", err)
 	}
 	return ed25519.NewKeyFromSeed(seed), nil
+}
+
+// CheckpointMLDSALabel is the HKDF info label the checkpoint ML-DSA-65
+// seed is derived under. It is registered with the key-derivation labels
+// of the signature profile, beside "monitor/clock-key/v1", so no other
+// key is ever derived from the master under the same label.
+const CheckpointMLDSALabel = "privasys-monitor-checkpoint-mldsa65-v1"
+
+// CheckpointMLDSA derives the ML-DSA-65 key that signs checkpoints and
+// evidence bundles next to the Ed25519 key (checkpoint format v2).
+//
+// It is derived from the sealed master rather than generated beside it.
+// The master and the Ed25519 key live on the same volume and are lost
+// together, so the root of trust does not change, and the same approved
+// build on the same volume always comes back with the same key.
+func (m *Material) CheckpointMLDSA() (*mldsa.PrivateKey, error) {
+	seed, err := hkdf.Key(sha256.New, m.Master[:], nil, CheckpointMLDSALabel, mldsa.PrivateKeySize)
+	if err != nil {
+		return nil, fmt.Errorf("keys: derive checkpoint ML-DSA key: %w", err)
+	}
+	return mldsa.NewPrivateKey(mldsa.MLDSA65(), seed)
 }
 
 // checkCommitmentKey records, and thereafter enforces, which key this

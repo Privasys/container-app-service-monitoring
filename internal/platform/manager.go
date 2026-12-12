@@ -48,6 +48,12 @@ const (
 	// extensions (1.3.6.1.4.1.65230.5.4.<n>), at the next sub-arc after
 	// the two values above.
 	OIDClockKey = "1.3.6.1.4.1.65230.5.4.3"
+	// OIDCheckpointPQKey carries SHA-256 over the raw 1,952-byte public
+	// half of the ML-DSA-65 key that signs checkpoints and evidence
+	// bundles next to the Ed25519 key (checkpoint format v2). It is the
+	// registry's WORKLOAD_STATEMENT_PQ_KEY_HASH, and the envelope kid of
+	// that key. A test holds it equal to the registry copy in testdata.
+	OIDCheckpointPQKey = "1.3.6.1.4.1.65230.5.4.4"
 )
 
 // Manager is the in-enclave callback client.
