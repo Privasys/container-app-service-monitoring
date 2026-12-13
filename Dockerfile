@@ -48,7 +48,7 @@ RUN sed -i 's|\.\./\.\./platform/ra-tls-clients/go|/siblings/ra-tls-clients/go|'
 # expressed in the customer's own timezone. The zone database is also
 # compiled into the binary, so a stripped base image cannot silently
 # turn a business-hours schedule into the wrong denominator.
-FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 RUN apk add --no-cache ca-certificates tzdata
 
 COPY --from=builder /out/monitor /usr/local/bin/monitor
