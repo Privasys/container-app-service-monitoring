@@ -212,6 +212,8 @@ type Watcher struct {
 	started time.Time
 	// held is when each problem first waited for planned work.
 	held map[string]time.Time
+	// keysUnknown is when each enclave's key health was first seen unread.
+	keysUnknown map[string]time.Time
 }
 
 // Run keeps the pages in line until ctx ends.
@@ -248,6 +250,12 @@ func (w *Watcher) Check(ctx context.Context) {
 		f.ListedAt = w.started
 	}
 	problems, unknown := assess(f, now)
+	if w.keysUnknown == nil {
+		w.keysUnknown = map[string]time.Time{}
+	}
+	for _, p := range keyHealthProblems(f, now, w.keysUnknown) {
+		problems[p.Key] = p
+	}
 	if w.Coverage != nil {
 		if p, ok := coverageProblem(w.Coverage()); ok {
 			problems[p.Key] = p
@@ -309,6 +317,16 @@ func gone(f clock.Survey, key string) string {
 			}
 		}
 		return "The platform records no live key on this vault group any more."
+	}
+	for _, p := range []string{staleKeysKey, keyHealthKey} {
+		if rest, ok := strings.CutPrefix(key, p); ok {
+			for _, e := range f.Enclaves {
+				if e.ID == rest {
+					return ""
+				}
+			}
+			return "It is not in the platform's list any more."
+		}
 	}
 	id, enclave := strings.CutPrefix(key, enclaveKey)
 	if !enclave {

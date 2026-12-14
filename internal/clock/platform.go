@@ -52,6 +52,12 @@ type Enclave struct {
 	// PlannedWork is work the platform announced on the host. Nil when there
 	// is none.
 	PlannedWork *PlannedWork `json:"planned_work,omitempty"`
+	// OSReleaseTag is the runtime release the control plane recorded for
+	// the enclave, empty when none is.
+	OSReleaseTag string `json:"os_release_tag,omitempty"`
+	// KeyHealth is the manager's key health as the control plane last read
+	// it. Nil from a control plane older than the field.
+	KeyHealth *KeyHealth `json:"key_health,omitempty"`
 
 	// ClockConfigCurrent is the version of the clock config the control
 	// plane has set now, from the list this entry came in, and
