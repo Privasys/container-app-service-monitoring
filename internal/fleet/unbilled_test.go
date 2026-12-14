@@ -8,6 +8,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Unbilled AI usage pages while any happened in the last 24 hours, and a
@@ -33,4 +34,22 @@ func TestUnbilledAIUsagePages(t *testing.T) {
 	if got := x.pager.told; len(got) == 0 || got[len(got)-1] != "over "+unbilledKey {
 		t.Fatalf("ended with %v", got)
 	}
+}
+
+// A count that cannot be read for 15 minutes is paged about on its own.
+func TestUnbilledUnreadablePages(t *testing.T) {
+	x := newWorld(t)
+	readErr := errors.New("404")
+	x.w.Unbilled = func(context.Context) (int64, int64, error) { return 0, 0, readErr }
+	x.check()
+	x.now = x.now.Add(14 * time.Minute)
+	x.check()
+	x.now = x.now.Add(time.Minute)
+	x.check(unbilledUnreadKey)
+	readErr = nil
+	x.now = x.now.Add(time.Minute)
+	x.check()
+	readErr = errors.New("503")
+	x.now = x.now.Add(time.Minute)
+	x.check()
 }

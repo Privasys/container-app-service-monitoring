@@ -6,6 +6,7 @@ package fleet
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/oncall"
 )
@@ -15,6 +16,21 @@ import (
 // served and never charged, so it pages while any happened in the last 24
 // hours. A count that cannot be read leaves the page as it is.
 const unbilledKey = prefix + "ai-unpriced"
+
+// unbilledUnreadKey is the page about that count when it cannot be read for
+// unbilledUnreadFor: otherwise a broken route would silently end the alarm.
+const (
+	unbilledUnreadKey = prefix + "ai-unpriced-unread"
+	unbilledUnreadFor = 15 * time.Minute
+)
+
+func unbilledUnreadProblem(err error) problem {
+	return problem{Notice: oncall.Notice{
+		Key: unbilledUnreadKey, Title: "Unbilled AI usage cannot be checked", Subject: "control plane",
+		Detail: fmt.Sprintf("the monitor has not read the count for %d minutes: %v", int(unbilledUnreadFor.Minutes()), err),
+		Advice: "Until it reads again, AI usage served without a price would not be paged about.",
+	}}
+}
 
 func (w *Watcher) unbilledProblem(ctx context.Context) (problem, bool, error) {
 	last24h, total, err := w.Unbilled(ctx)

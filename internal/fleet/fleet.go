@@ -218,6 +218,9 @@ type Watcher struct {
 	held map[string]time.Time
 	// keysUnknown is when each enclave's key health was first seen unread.
 	keysUnknown map[string]time.Time
+	// unbilledFailing is when the unbilled count was first seen unreadable,
+	// zero while it reads.
+	unbilledFailing time.Time
 }
 
 // Run keeps the pages in line until ctx ends.
@@ -262,11 +265,22 @@ func (w *Watcher) Check(ctx context.Context) {
 	}
 	unbilledUnread := false
 	if w.Unbilled != nil {
-		if p, ok, err := w.unbilledProblem(ctx); err != nil {
+		p, ok, err := w.unbilledProblem(ctx)
+		switch {
+		case err != nil:
 			unbilledUnread = true
 			w.Log.Warn("could not read the unbilled AI usage", "error", err)
-		} else if ok {
+			if w.unbilledFailing.IsZero() {
+				w.unbilledFailing = now
+			}
+			if now.Sub(w.unbilledFailing) >= unbilledUnreadFor {
+				problems[unbilledUnreadKey] = unbilledUnreadProblem(err)
+			}
+		case ok:
+			w.unbilledFailing = time.Time{}
 			problems[p.Key] = p
+		default:
+			w.unbilledFailing = time.Time{}
 		}
 	}
 	if w.Coverage != nil {
