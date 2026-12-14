@@ -390,6 +390,23 @@ func run(log *slog.Logger) error {
 		// A check with no reading in three rounds in a row pages the
 		// monitor app's on-call, once for all of them.
 		watcher.Coverage = func() []core.CoverageLoss { return rounds.CoverageLosses(coverageLossRounds) }
+		// AI usage the platform served and could not bill pages the same
+		// people.
+		watcher.Unbilled = func(ctx context.Context) (int64, int64, error) {
+			var out struct {
+				Last24h *int64 `json:"last_24h"`
+				Total   *int64 `json:"total"`
+			}
+			callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			if _, err := platformAPI.Call(callCtx, http.MethodGet, "/api/v1/platform/ai-unpriced", nil, &out); err != nil {
+				return 0, 0, err
+			}
+			if out.Last24h == nil || out.Total == nil {
+				return 0, 0, errors.New("the control plane's unbilled count has no last_24h or total")
+			}
+			return *out.Last24h, *out.Total, nil
+		}
 		go watcher.Run(ctx)
 	}
 	if platformAPI != nil && cfg.AppID != "" {

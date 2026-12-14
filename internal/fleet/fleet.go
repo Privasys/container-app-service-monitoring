@@ -209,6 +209,10 @@ type Watcher struct {
 	// rounds in a row. One page covers them all, however many there are.
 	Coverage func() []core.CoverageLoss
 
+	// Unbilled reads how many AI usage lines the platform could not bill, in
+	// the last 24 hours and in all. Nil when it cannot be asked.
+	Unbilled func(ctx context.Context) (last24h, total int64, err error)
+
 	started time.Time
 	// held is when each problem first waited for planned work.
 	held map[string]time.Time
@@ -256,6 +260,15 @@ func (w *Watcher) Check(ctx context.Context) {
 	for _, p := range keyHealthProblems(f, now, w.keysUnknown) {
 		problems[p.Key] = p
 	}
+	unbilledUnread := false
+	if w.Unbilled != nil {
+		if p, ok, err := w.unbilledProblem(ctx); err != nil {
+			unbilledUnread = true
+			w.Log.Warn("could not read the unbilled AI usage", "error", err)
+		} else if ok {
+			problems[p.Key] = p
+		}
+	}
 	if w.Coverage != nil {
 		if p, ok := coverageProblem(w.Coverage()); ok {
 			problems[p.Key] = p
@@ -295,6 +308,9 @@ func (w *Watcher) Check(ctx context.Context) {
 		return
 	}
 	for key := range open {
+		if key == unbilledKey && unbilledUnread {
+			continue
+		}
 		if _, still := problems[key]; still || unknown(key) {
 			continue
 		}
