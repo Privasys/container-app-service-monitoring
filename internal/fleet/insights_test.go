@@ -4,6 +4,7 @@
 package fleet
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -126,5 +127,20 @@ func TestInsightsPageOfAGoneEnclave(t *testing.T) {
 	f.Enclaves = []clock.Enclave{{ID: "x"}}
 	if gone(f, insightsOverflowKey+"x:app") != "" || gone(f, insightsKey+"x") != "" {
 		t.Fatal("a listed enclave is called gone")
+	}
+}
+
+// On TDX a store set aside points to the host's disk, and says so.
+func TestInsightsSetAsideOnTDXSaysTampering(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 30, 0, 0, time.UTC)
+	var s insightsState
+	ih := ihOK(now.Truncate(time.Hour), now, clock.InsightsApp{AppID: "a", StoreMovedAside: 1, Complete: true})
+	p := ihRun(&s, now, ihEnclave("e", ih))[insightsStoreKey+"e:a"]
+	if p.Urgent || !strings.Contains(p.Advice, "tampering") || !strings.Contains(p.Advice, "tell Security") {
+		t.Fatalf("page %+v", p)
+	}
+	ih.Runtime = "mini"
+	if p := ihRun(&s, now, ihEnclave("e", ih))[insightsStoreKey+"e:a"]; strings.Contains(p.Advice, "tampering") {
+		t.Fatalf("mini page %+v", p)
 	}
 }

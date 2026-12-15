@@ -127,10 +127,18 @@ func (s *insightsState) problems(f clock.Survey, now time.Time) []problem {
 			unreadableRun := s.note(storeKey, hour, a.StoreUnreadable)
 			switch {
 			case a.StoreMovedAside > 0:
+				// On TDX the runtime sets a store aside only when something it
+				// did not make sits where the store should be (a link, a file
+				// it does not own), which the container cannot reach: whoever
+				// controls the host's disk put it there.
+				advice := "The app's earlier usage counts on this runtime are no longer read. Find out why the store could not be read."
+				if ih.Runtime == "tdx" {
+					advice = "Possible tampering with the app's volume: tell Security. The app's earlier usage counts on this runtime are no longer read."
+				}
 				out = append(out, problem{Notice: oncall.Notice{
 					Key: storeKey, Title: "An app's usage insights were set aside", Subject: name,
 					Detail: fmt.Sprintf("app %s: the runtime found its insights store unreadable and started a fresh one (%d times in the hour from %s)", a.AppID, a.StoreMovedAside, hour.Format("15:04 UTC")),
-					Advice: "The app's earlier usage counts on this runtime are no longer read. Find out why the store could not be read.",
+					Advice: advice,
 				}})
 			case unreadableRun:
 				out = append(out, problem{Notice: oncall.Notice{
