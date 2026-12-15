@@ -58,6 +58,9 @@ type Enclave struct {
 	// KeyHealth is the manager's key health as the control plane last read
 	// it. Nil from a control plane older than the field.
 	KeyHealth *KeyHealth `json:"key_health,omitempty"`
+	// InsightsHealth is the runtime's last hour of usage-insights health as
+	// the control plane last read it. Nil from a control plane without it.
+	InsightsHealth *InsightsHealth `json:"insights_health,omitempty"`
 
 	// ClockConfigCurrent is the version of the clock config the control
 	// plane has set now, from the list this entry came in, and

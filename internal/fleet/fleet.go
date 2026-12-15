@@ -218,6 +218,8 @@ type Watcher struct {
 	held map[string]time.Time
 	// keysUnknown is when each enclave's key health was first seen unread.
 	keysUnknown map[string]time.Time
+	// insights is what the usage-insights pages remember between checks.
+	insights insightsState
 	// unbilledFailing is when the unbilled count was first seen unreadable,
 	// zero while it reads.
 	unbilledFailing time.Time
@@ -261,6 +263,9 @@ func (w *Watcher) Check(ctx context.Context) {
 		w.keysUnknown = map[string]time.Time{}
 	}
 	for _, p := range keyHealthProblems(f, now, w.keysUnknown) {
+		problems[p.Key] = p
+	}
+	for _, p := range w.insights.problems(f, now) {
 		problems[p.Key] = p
 	}
 	unbilledUnread := false
@@ -348,8 +353,9 @@ func gone(f clock.Survey, key string) string {
 		}
 		return "The platform records no live key on this vault group any more."
 	}
-	for _, p := range []string{staleKeysKey, keyHealthKey} {
+	for _, p := range []string{staleKeysKey, keyHealthKey, insightsKey, insightsStoreKey, insightsOverflowKey} {
 		if rest, ok := strings.CutPrefix(key, p); ok {
+			rest, _, _ = strings.Cut(rest, ":")
 			for _, e := range f.Enclaves {
 				if e.ID == rest {
 					return ""
