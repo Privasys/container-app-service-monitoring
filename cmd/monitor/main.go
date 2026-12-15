@@ -213,6 +213,13 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	mailSender := &mail.Sender{TenantID: cfg.MailTenant, ClientID: cfg.MailClient, Credential: mailCred}
+	// A refusal that cannot read whom to page pages the last known leads.
+	refusalFallback.dir = cfg.DataDir
+	if mailCred != nil && cfg.MailFrom != "" {
+		refusalFallback.mail = func(ctx context.Context, to, subject, body string) error {
+			return mailSender.Send(ctx, cfg.MailFrom, to, subject, body)
+		}
+	}
 	// platformAPI is set once the configuration is restored, before any
 	// app's monitor opens.
 	var platformAPI *clock.Platform
@@ -410,6 +417,20 @@ func run(log *slog.Logger) error {
 		go watcher.Run(ctx)
 	}
 	if platformAPI != nil && cfg.AppID != "" {
+		// Keep the leads for a refusal that cannot read them.
+		go keepRefusalContacts(ctx, log, func(ctx context.Context) ([]string, error) {
+			team, err := teamOf(platformAPI, cfg.AppID)(ctx)
+			if err != nil {
+				return nil, err
+			}
+			var subs []string
+			for _, m := range team {
+				if m.Lead() {
+					subs = append(subs, m.Sub)
+				}
+			}
+			return subs, nil
+		}, host, 6*time.Hour)
 		go watchMailCertificate(ctx, log, filepath.Join(cfg.DataDir, "mail"), mailCred, host, platformAPI, cfg.AppID,
 			func(ctx context.Context, to, subject, body string) error {
 				return mailSender.Send(ctx, cfg.MailFrom, to, subject, body)
@@ -1089,14 +1110,21 @@ func startAnchor(ctx context.Context, log *slog.Logger, mon *core.Monitor, mater
 // pageRefusal tells the monitor app's leads, through their wallets, that the
 // monitor refused its own ledger.
 func pageRefusal(_ context.Context, log *slog.Logger, platformAPI *clock.Platform, monitorAppID string) {
-	if platformAPI == nil || monitorAppID == "" {
-		return
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	if platformAPI == nil || monitorAppID == "" {
+		// Before the configuration is restored there is no control plane to
+		// ask, and no wallet to reach: only the kept emails.
+		pageFallback(ctx, log, nil, errors.New("the monitor refused before its configuration was restored"))
+		return
+	}
 	team, err := teamOf(platformAPI, monitorAppID)(ctx)
 	if err != nil {
-		log.Error("could not read who to page about the refused ledger", "error", err)
+		log.Error("could not read who to page about the refused ledger; paging the last known leads", "error", err)
+		pageFallback(ctx, log, func(ctx context.Context, sub string) error {
+			_, err := platformAPI.Notify(ctx, sub, "app-message", map[string]string{"kind": "reminder", "path": "/"})
+			return err
+		}, err)
 		return
 	}
 	for _, m := range team {
