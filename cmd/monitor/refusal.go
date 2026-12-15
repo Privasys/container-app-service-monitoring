@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/Privasys/container-app-service-monitoring/internal/tenancy"
@@ -142,7 +143,7 @@ func pageFallback(ctx context.Context, log *slog.Logger, notify func(ctx context
 	}
 	if refusalFallback.mail != nil {
 		subject := "The platform monitor refused to run"
-		body := fmt.Sprintf("The platform monitor stopped or halted signing, and could not read its team from the control plane to page it.\n\nWhat failed: %v\n\nRead its logs; the platform restarts it, and a refusal that lasts needs a person.", reason)
+		body := fmt.Sprintf("The platform monitor stopped or halted signing, and could not read its team from the control plane to page it.\n\nWhat failed: %s\n\nRead its logs; the platform restarts it, and a refusal that lasts needs a person.", firstLine(reason, 300))
 		for _, to := range c.Emails {
 			if err := refusalFallback.mail(ctx, to, subject, body); err == nil {
 				reached++
@@ -157,4 +158,17 @@ func pageFallback(ctx context.Context, log *slog.Logger, notify func(ctx context
 		log.Warn("paged the last known leads about the refusal", "reached", reached, "kept_since", time.Unix(c.SavedAt, 0).UTC())
 	}
 	return reached
+}
+
+// firstLine is the first line of an error, at most max characters, so a long
+// or wrapped error carries no more than its summary into an email.
+func firstLine(err error, max int) string {
+	if err == nil {
+		return "no reason given"
+	}
+	s, _, _ := strings.Cut(err.Error(), "\n")
+	if r := []rune(s); len(r) > max {
+		s = string(r[:max]) + "…"
+	}
+	return s
 }

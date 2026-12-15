@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 )
@@ -105,4 +106,14 @@ func TestLeadsAreKeptAtStart(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+func TestTheEmailCarriesOnlyTheErrorsFirstLine(t *testing.T) {
+	long := errors.New(strings.Repeat("a", 400) + "\nsecond line")
+	if got := firstLine(long, 300); len([]rune(got)) != 301 || strings.Contains(got, "second") {
+		t.Fatalf("got %d runes: %q", len([]rune(got)), got[len(got)-10:])
+	}
+	if got := firstLine(errors.New("short\nmore"), 300); got != "short" {
+		t.Fatalf("got %q", got)
+	}
 }
