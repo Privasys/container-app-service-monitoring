@@ -119,6 +119,9 @@ type fakeWallet struct {
 	forms    map[string][]string
 	messages []string
 	fail     map[string]bool
+	// broken delivers the form, then answers with an error, like a
+	// gateway that times out after the push went.
+	broken map[string]bool
 	// onForm runs after a form is taken, outside the lock.
 	onForm func(sub string)
 }
@@ -133,6 +136,9 @@ func (f *fakeWallet) Form(_ context.Context, sub, form string) (string, error) {
 		f.forms = map[string][]string{}
 	}
 	f.forms[sub] = append(f.forms[sub], form)
+	if f.broken[sub] {
+		return "", errors.New("POST /api/v1/notify answered 502")
+	}
 	if hook := f.onForm; hook != nil {
 		f.mu.Unlock()
 		hook(sub)
@@ -538,6 +544,40 @@ func TestAPageResolvedDuringASendTellsEveryoneItReached(t *testing.T) {
 	for sub := range h.wallet.forms {
 		if !told[sub] {
 			t.Errorf("%s got a form but was not told it is over: %v", sub, h.wallet.messages)
+		}
+	}
+}
+
+func TestAFormThatMayHaveArrivedCanStillBeAnswered(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, Plan{Rotation: []string{"ada"}, PeriodDays: 7, StartAt: monday9.Unix(), AckMinutes: 5},
+		Preference{Sub: "ada", Wallet: true, When: WhenOnCall})
+	h.wallet.broken = map[string]bool{"ada": true}
+	h.d.Open(ctx, "inc1", "cmp", "App", "the connection was refused")
+	// Nobody is known to be reached, so it escalates as before.
+	if len(h.wallet.forms["ada"]) == 0 || len(h.wallet.forms["bo"]) == 0 {
+		t.Fatalf("forms: %v", h.wallet.forms)
+	}
+	id, digest := formOf(t, h.wallet.forms["ada"][0])
+	if !h.d.FormOpen(id, digest) {
+		t.Fatal("a form whose send answered an error is not confirmed to the wallet that got it")
+	}
+	if err := h.d.Answer(ctx, id, "ada", digest, ActionTake); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAFormThePlatformRefusedIsNotOpen(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, Plan{Rotation: []string{"ada"}, PeriodDays: 7, StartAt: monday9.Unix(), AckMinutes: 5},
+		Preference{Sub: "ada", Wallet: true, When: WhenOnCall})
+	h.wallet.fail = map[string]bool{"ada": true}
+	h.d.Open(ctx, "inc1", "cmp", "App", "the connection was refused")
+	for _, p := range h.d.Store.st.Pages {
+		for _, f := range p.Forms {
+			if f.Sub == "ada" {
+				t.Fatalf("a refused send left a form: %v", p.Forms)
+			}
 		}
 	}
 }

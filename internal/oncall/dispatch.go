@@ -321,15 +321,10 @@ func (d *Dispatcher) deliver(ctx context.Context, p *Page, m Member, pref Prefer
 			var form string
 			form, err = d.buildForm(formID, p)
 			if err == nil {
-				var status string
-				fctx, cancel := context.WithTimeout(ctx, deliveryTimeout)
-				status, err = d.Wallet.Form(fctx, m.Sub, form)
-				cancel()
-				if err == nil && status != "sent" {
-					err = fmt.Errorf("the platform answered %q", status)
-				}
-			}
-			if err == nil {
+				// The form is recorded before it goes. A send that fails
+				// on the way back (a timeout, a gateway error) may still
+				// have reached the phone, and the wallet shows a form only
+				// once this monitor confirms it has it open.
 				sum := sha256.Sum256([]byte(form))
 				d.record(p.ID, func(pg *Page) {
 					if pg.Forms == nil {
@@ -337,8 +332,28 @@ func (d *Dispatcher) deliver(ctx context.Context, p *Page, m Member, pref Prefer
 					}
 					pg.Forms[formID] = Sent{Sub: m.Sub, Level: level, Digest: hex.EncodeToString(sum[:])}
 				})
-				d.note(p.ID, "wallet_sent", m.Sub, "")
-				ok = true
+				var status string
+				fctx, cancel := context.WithTimeout(ctx, deliveryTimeout)
+				status, err = d.Wallet.Form(fctx, m.Sub, form)
+				cancel()
+				switch {
+				case err == nil && status != "sent":
+					// The platform said plainly that nothing went.
+					err = fmt.Errorf("the platform answered %q", status)
+					d.record(p.ID, func(pg *Page) { delete(pg.Forms, formID) })
+				case err != nil:
+					// Nobody knows whether it went: it stays answerable,
+					// but does not count as reaching this person.
+					d.record(p.ID, func(pg *Page) {
+						if s, kept := pg.Forms[formID]; kept {
+							s.Unconfirmed = true
+							pg.Forms[formID] = s
+						}
+					})
+				default:
+					d.note(p.ID, "wallet_sent", m.Sub, "")
+					ok = true
+				}
 			}
 		}
 		if err != nil {
@@ -535,7 +550,7 @@ func (p *Page) takeable() bool {
 func allDeclined(p *Page) bool {
 	any := false
 	for _, s := range p.Forms {
-		if s.Level != p.Level {
+		if s.Level != p.Level || s.Unconfirmed {
 			continue
 		}
 		any = true

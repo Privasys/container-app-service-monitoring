@@ -307,6 +307,10 @@ type Sent struct {
 	Level    int    `json:"level"`
 	Digest   string `json:"digest"`
 	Declined bool   `json:"declined,omitempty"`
+	// Unconfirmed is a form whose send failed in a way that leaves open
+	// whether it reached the phone. It can be answered, and an answer
+	// counts, but it is not waited on before escalating.
+	Unconfirmed bool `json:"unconfirmed,omitempty"`
 }
 
 // Entry is one step of a page's history.
