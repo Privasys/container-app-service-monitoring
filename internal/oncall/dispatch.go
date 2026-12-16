@@ -336,21 +336,21 @@ func (d *Dispatcher) deliver(ctx context.Context, p *Page, m Member, pref Prefer
 				fctx, cancel := context.WithTimeout(ctx, deliveryTimeout)
 				status, err = d.Wallet.Form(fctx, m.Sub, form)
 				cancel()
-				switch {
-				case err == nil && status != "sent":
-					// The platform said plainly that nothing went.
+				if err == nil && status != "sent" {
 					err = fmt.Errorf("the platform answered %q", status)
-					d.record(p.ID, func(pg *Page) { delete(pg.Forms, formID) })
-				case err != nil:
-					// Nobody knows whether it went: it stays answerable,
-					// but does not count as reaching this person.
+				}
+				if err != nil {
+					// Nobody knows whether it went, and even a plain "no
+					// push target" leaves it listed in the wallet's inbox:
+					// it stays answerable, but does not count as reaching
+					// this person.
 					d.record(p.ID, func(pg *Page) {
 						if s, kept := pg.Forms[formID]; kept {
 							s.Unconfirmed = true
 							pg.Forms[formID] = s
 						}
 					})
-				default:
+				} else {
 					d.note(p.ID, "wallet_sent", m.Sub, "")
 					ok = true
 				}

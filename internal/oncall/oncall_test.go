@@ -497,8 +497,15 @@ func TestAPageReadBackWithNoFormsCanStillSend(t *testing.T) {
 	if n := len(h.wallet.forms["lead"]); n != 1 {
 		t.Fatalf("lead should have one form: %d", n)
 	}
-	if forms := st.st.Pages[0].Forms; len(forms) != sent {
-		t.Fatalf("%d forms went, %d recorded", sent, len(forms))
+	// Forms the platform refused stay listed, unconfirmed.
+	confirmed := 0
+	for _, f := range st.st.Pages[0].Forms {
+		if !f.Unconfirmed {
+			confirmed++
+		}
+	}
+	if confirmed != sent {
+		t.Fatalf("%d forms went, %d recorded as sent", sent, confirmed)
 	}
 }
 
@@ -567,17 +574,24 @@ func TestAFormThatMayHaveArrivedCanStillBeAnswered(t *testing.T) {
 	}
 }
 
-func TestAFormThePlatformRefusedIsNotOpen(t *testing.T) {
+func TestAFormWithNoPushTargetStaysAnswerableButUnconfirmed(t *testing.T) {
 	ctx := context.Background()
 	h := newHarness(t, Plan{Rotation: []string{"ada"}, PeriodDays: 7, StartAt: monday9.Unix(), AckMinutes: 5},
 		Preference{Sub: "ada", Wallet: true, When: WhenOnCall})
 	h.wallet.fail = map[string]bool{"ada": true}
 	h.d.Open(ctx, "inc1", "cmp", "App", "the connection was refused")
+	found := false
 	for _, p := range h.d.Store.st.Pages {
 		for _, f := range p.Forms {
 			if f.Sub == "ada" {
-				t.Fatalf("a refused send left a form: %v", p.Forms)
+				found = true
+				if !f.Unconfirmed {
+					t.Fatalf("a send with no push target counts as reaching ada: %+v", f)
+				}
 			}
 		}
+	}
+	if !found {
+		t.Fatal("the platform lists the form in ada's inbox, but the monitor forgot it")
 	}
 }
