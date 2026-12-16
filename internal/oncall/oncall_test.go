@@ -595,3 +595,27 @@ func TestAFormWithNoPushTargetStaysAnswerableButUnconfirmed(t *testing.T) {
 		t.Fatal("the platform lists the form in ada's inbox, but the monitor forgot it")
 	}
 }
+
+func TestALongAdviceStillFitsTheWalletsTextBlock(t *testing.T) {
+	h := newHarness(t, Plan{})
+	p := &Page{Component: "c", Advice: strings.Repeat("a\x01", 500), OpenedAt: monday9.Unix()}
+	raw, err := h.d.buildForm("id", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Blocks []struct {
+			Text string `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal([]byte(raw), &f); err != nil {
+		t.Fatal(err)
+	}
+	text := f.Blocks[0].Text
+	if n := len([]rune(text)); n > formTextMax {
+		t.Fatalf("text block is %d characters", n)
+	}
+	if strings.ContainsRune(text, 0x01) || !strings.HasSuffix(text, "Declining passes it on.") {
+		t.Fatalf("text block: %q", text)
+	}
+}

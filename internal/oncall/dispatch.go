@@ -706,7 +706,9 @@ func (d *Dispatcher) buildForm(formID string, p *Page) (string, error) {
 		title = p.Title
 	}
 	if p.Advice != "" {
-		text = p.Advice + " " + text
+		// The wallet refuses a text block over 600 characters, or with
+		// control characters: the advice gives way, the question stays.
+		text = clip(p.Advice, formTextMax-1-len([]rune(text))) + " " + text
 	}
 	raw, err := json.Marshal(map[string]any{
 		"v": 1, "id": formID, "title": clip(title, 80),
@@ -753,6 +755,9 @@ func (d *Dispatcher) consoleLine() string {
 	}
 	return "\n\n" + d.ConsoleURL
 }
+
+// formTextMax is the longest text block the wallet shows.
+const formTextMax = 600
 
 // clip shortens text to n characters and removes what the wallet refuses:
 // control characters and the invisible ones that can disguise text.
