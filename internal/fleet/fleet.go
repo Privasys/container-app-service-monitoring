@@ -213,6 +213,10 @@ type Watcher struct {
 	// the last 24 hours and in all. Nil when it cannot be asked.
 	Unbilled func(ctx context.Context) (last24h, total int64, err error)
 
+	// Apps lists the apps this monitor watches, with the platform's record
+	// of their load. Nil when it cannot be asked.
+	Apps func(ctx context.Context) ([]clock.App, error)
+
 	started time.Time
 	// held is when each problem first waited for planned work.
 	held map[string]time.Time
@@ -223,6 +227,8 @@ type Watcher struct {
 	// unbilledFailing is when the unbilled count was first seen unreadable,
 	// zero while it reads.
 	unbilledFailing time.Time
+	// loads is when each watched app was first seen not running.
+	loads map[string]loadState
 }
 
 // Run keeps the pages in line until ctx ends.
@@ -288,6 +294,14 @@ func (w *Watcher) Check(ctx context.Context) {
 			w.unbilledFailing = time.Time{}
 		}
 	}
+	loadsUnread := false
+	if w.Apps != nil {
+		ps, ok := w.loadProblems(ctx, now)
+		loadsUnread = !ok
+		for _, p := range ps {
+			problems[p.Key] = p
+		}
+	}
 	if w.Coverage != nil {
 		if p, ok := coverageProblem(w.Coverage()); ok {
 			problems[p.Key] = p
@@ -327,7 +341,7 @@ func (w *Watcher) Check(ctx context.Context) {
 		return
 	}
 	for key := range open {
-		if key == unbilledKey && unbilledUnread {
+		if key == unbilledKey && unbilledUnread || loadsUnread && strings.HasPrefix(key, loadKey) {
 			continue
 		}
 		if _, still := problems[key]; still || unknown(key) {

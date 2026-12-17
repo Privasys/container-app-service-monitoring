@@ -414,6 +414,23 @@ func run(log *slog.Logger) error {
 			}
 			return *out.Last24h, *out.Total, nil
 		}
+		// A watched app the platform has not got running pages the same
+		// people, from the platform's own record of the load.
+		watcher.Apps = func(ctx context.Context) ([]clock.App, error) {
+			callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			apps, _, err := platformAPI.Apps(callCtx)
+			if err != nil {
+				return nil, err
+			}
+			watched := apps[:0]
+			for _, a := range apps {
+				if _, err := host.Get(a.ID); err == nil {
+					watched = append(watched, a)
+				}
+			}
+			return watched, nil
+		}
 		go watcher.Run(ctx)
 	}
 	if platformAPI != nil && cfg.AppID != "" {
