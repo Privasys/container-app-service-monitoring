@@ -305,6 +305,15 @@ func (m *Monitor) rollUpComponent(tx *store.Tx, componentID string, updated map[
 			return nil, nil, err
 		}
 	}
+	// An address that does not prove it runs the app's build is not an app
+	// being worked on for long: something else may be answering there. The
+	// platform's work excuses that for IdentityHoldMax, not for PlannedMax.
+	if held && st.Verdict == model.VerdictDown && now-st.Since >= int64(IdentityHoldMax.Seconds()) &&
+		identityFailing(samples, componentID) {
+		if held, err = declaredByTeam(tx, component, now); err != nil {
+			return nil, nil, err
+		}
+	}
 
 	if st.Verdict == verdict {
 		if verdict != model.VerdictDown || held ||
@@ -470,6 +479,25 @@ func (m *Monitor) raiseDown(tx *store.Tx, component *model.Component, st *model.
 			"error_class": classOf(samples, component.ID),
 			"since":       st.Since,
 		}, now)
+}
+
+// IdentityHoldMax is the longest the platform's planned work keeps quiet an
+// outage whose readings fail on the app's identity.
+const IdentityHoldMax = 15 * time.Minute
+
+// identityFailing reports whether the component's readings fail on who
+// answered: a failed attestation, or a certificate that does not chain.
+func identityFailing(samples map[string]model.Sample, componentID string) bool {
+	for _, s := range samples {
+		if s.ComponentID != componentID || s.Verdict != model.VerdictDown {
+			continue
+		}
+		if s.ErrorClass == model.ErrClassAttestation ||
+			s.ErrorClass == model.ErrClassConnect && strings.Contains(s.Detail, "RA-TLS") {
+			return true
+		}
+	}
+	return false
 }
 
 // classOf is the failure class of the reading detailOf describes.

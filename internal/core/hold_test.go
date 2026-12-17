@@ -164,3 +164,39 @@ func TestALongWindowTheTeamDeclaredIsHeldToItsEnd(t *testing.T) {
 	record(200, model.VerdictDown)
 	expect(t, events)
 }
+
+// recordFailing records readings that fail with class and detail.
+func (h *harness) recordFailing(minutes int, class, detail string) {
+	h.t.Helper()
+	for i := 0; i < minutes; i++ {
+		_, _, err := h.mon.RecordSamples([]model.Sample{{
+			MonitorID: h.monitor.ID, MonitorVersion: h.monitor.Version,
+			ComponentID: h.api.ID, ServiceID: h.service.ID, Vantage: "test",
+			StartedAt: h.now, DurationMs: 40, Verdict: model.VerdictDown,
+			ErrorClass: class, Detail: detail,
+		}})
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		h.now += 60
+		h.commitRounds((h.now / 300) * 300)
+	}
+}
+
+func TestPlannedWorkHoldsAFailedAttestationForAQuarterOfAnHourOnly(t *testing.T) {
+	h, hold := newHarness(t), true
+	events := listen(h, &hold)
+	h.record(3, model.VerdictUp)
+	h.recordFailing(10, model.ErrClassAttestation, "the app's attestation did not verify")
+	expect(t, events)
+	h.recordFailing(10, model.ErrClassAttestation, "the app's attestation did not verify")
+	expect(t, events, core.EventComponentDown)
+}
+
+func TestPlannedWorkStillHoldsAnAddressThatDoesNotAnswer(t *testing.T) {
+	h, hold := newHarness(t), true
+	events := listen(h, &hold)
+	h.record(3, model.VerdictUp)
+	h.recordFailing(40, model.ErrClassConnect, "dial tcp: connection refused")
+	expect(t, events)
+}
