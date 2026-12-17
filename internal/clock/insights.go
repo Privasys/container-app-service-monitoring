@@ -3,7 +3,11 @@
 
 package clock
 
-import "time"
+import (
+	"encoding/json"
+	"fmt"
+	"time"
+)
 
 // The usage-insights health of a runtime, as the control plane reports it.
 //
@@ -22,6 +26,41 @@ type InsightsHealth struct {
 	Runtime   string        `json:"runtime,omitempty"`
 	HourStart *time.Time    `json:"hour_start,omitempty"`
 	Apps      []InsightsApp `json:"apps,omitempty"`
+}
+
+// UnmarshalJSON reads the control plane's answer. hour_start is unix seconds
+// (an RFC 3339 string is read too). An answer that cannot be read is an
+// unknown state, never an error: one runtime's insights must not stop the
+// monitor reading the whole enclave list, and with it the vaults.
+func (h *InsightsHealth) UnmarshalJSON(b []byte) error {
+	type plain InsightsHealth
+	var raw struct {
+		plain
+		HourStart json.RawMessage `json:"hour_start,omitempty"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		*h = InsightsHealth{State: KeyHealthUnknown, Error: "the monitor could not read it: " + err.Error()}
+		return nil
+	}
+	*h = InsightsHealth(raw.plain)
+	h.HourStart = nil
+	if len(raw.HourStart) == 0 || string(raw.HourStart) == "null" {
+		return nil
+	}
+	var secs int64
+	if err := json.Unmarshal(raw.HourStart, &secs); err == nil {
+		t := time.Unix(secs, 0).UTC()
+		h.HourStart = &t
+		return nil
+	}
+	var t time.Time
+	if err := json.Unmarshal(raw.HourStart, &t); err == nil {
+		h.HourStart = &t
+		return nil
+	}
+	*h = InsightsHealth{State: KeyHealthUnknown, CheckedAt: h.CheckedAt,
+		Error: fmt.Sprintf("the monitor could not read its hour_start %s", raw.HourStart)}
+	return nil
 }
 
 // InsightsApp is one app's hour on one runtime.
