@@ -296,7 +296,11 @@ func (w *Watcher) Check(ctx context.Context) {
 	}
 	loadsUnread := false
 	if w.Apps != nil {
-		ps, ok := w.loadProblems(ctx, now)
+		names := make(map[string]string, len(f.Enclaves))
+		for _, e := range f.Enclaves {
+			names[e.ID] = e.Name
+		}
+		ps, ok := w.loadProblems(ctx, now, names)
 		loadsUnread = !ok
 		for _, p := range ps {
 			problems[p.Key] = p
@@ -341,7 +345,7 @@ func (w *Watcher) Check(ctx context.Context) {
 		return
 	}
 	for key := range open {
-		if key == unbilledKey && unbilledUnread || loadsUnread && strings.HasPrefix(key, loadKey) {
+		if key == unbilledKey && unbilledUnread || loadsUnread && (strings.HasPrefix(key, loadKey) || strings.HasPrefix(key, hostLoadKey)) {
 			continue
 		}
 		if _, still := problems[key]; still || unknown(key) {

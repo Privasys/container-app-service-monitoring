@@ -313,6 +313,9 @@ type App struct {
 	Hostname       string `json:"hostname"`
 	Deployed       bool   `json:"deployed"`
 	ContainerState string `json:"container_state,omitempty"`
+	// EnclaveID is the host the app's active deployment runs on. It is for
+	// paging only, and never shown on any public or team-facing surface.
+	EnclaveID string `json:"enclave_id,omitempty"`
 	// The account the app belongs to, and whether its team lists it in
 	// that account's directory.
 	AccountID   string `json:"account_id,omitempty"`
