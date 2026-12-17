@@ -619,3 +619,56 @@ func TestALongAdviceStillFitsTheWalletsTextBlock(t *testing.T) {
 		t.Fatalf("text block: %q", text)
 	}
 }
+
+func TestAnOutageNobodyTookIsSentAgainEveryHour(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, Plan{AckMinutes: 5})
+	h.d.Open(ctx, "inc1", "cmp", "App", "the app answered 503 in an attested session")
+	count := func() int { return len(h.wallet.forms["lead"]) }
+	pass := func(d time.Duration) {
+		for end := h.now.Add(d); h.now.Before(end); {
+			h.now = h.now.Add(5 * time.Minute)
+			h.d.Tick(ctx)
+		}
+	}
+	pass(30 * time.Minute)
+	first := count()
+	if first == 0 {
+		t.Fatal("the outage reached nobody")
+	}
+	pass(time.Hour)
+	if count() <= first {
+		t.Fatalf("an hour after nobody took it, the outage was not sent again: %d forms", count())
+	}
+	id, digest := formOf(t, h.wallet.forms["lead"][count()-1])
+	if !h.d.FormOpen(id, digest) {
+		t.Fatal("the outage's form closed while the app is still down")
+	}
+	h.d.Resolve(ctx, "cmp")
+	after := count()
+	pass(3 * time.Hour)
+	if count() != after {
+		t.Fatal("a resolved outage was sent again")
+	}
+}
+
+func TestAFailedAttestationSaysItMayNotBeTheApp(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, Plan{Rotation: []string{"ada"}, PeriodDays: 7, StartAt: monday9.Unix(), AckMinutes: 5},
+		Preference{Sub: "ada", Wallet: true, When: WhenOnCall})
+	h.d.OpenOutage(ctx, "inc1", "cmp", "App",
+		"the app's attestation did not verify: expected OID 1.3.6.1.4.1.65230.4.2 (Workload Code Digest) not found in certificate", "attestation")
+	if len(h.wallet.forms["ada"]) == 0 {
+		t.Fatal("nobody was paged")
+	}
+	form := h.wallet.forms["ada"][0]
+	if !strings.Contains(form, "its attestation failed") || !strings.Contains(form, "tell Security") {
+		t.Fatalf("the form does not set a failed attestation apart: %s", form)
+	}
+	if !identityFailure("connect", "TLS connect: RA-TLS: certificate chain does not reach a trusted root") {
+		t.Fatal("a certificate that does not chain is not set apart")
+	}
+	if identityFailure("connect", "dial tcp: connection refused") || identityFailure("status", "") {
+		t.Fatal("an ordinary outage is set apart")
+	}
+}

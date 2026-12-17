@@ -126,7 +126,7 @@ func (d *Dispatcher) Run(ctx context.Context) {
 func (d *Dispatcher) process(ctx context.Context, a core.Alert) {
 	str := func(k string) string { s, _ := a.Payload[k].(string); return s }
 	if a.Event == core.EventComponentDown {
-		d.Open(ctx, str("incident_id"), str("component_id"), str("component"), str("detail"))
+		d.OpenOutage(ctx, str("incident_id"), str("component_id"), str("component"), str("detail"), str("error_class"))
 		return
 	}
 	d.Resolve(ctx, str("component_id"))
@@ -135,7 +135,26 @@ func (d *Dispatcher) process(ctx context.Context, a core.Alert) {
 // Open starts paging for an outage, unless one is already open for the
 // component.
 func (d *Dispatcher) Open(ctx context.Context, incidentID, componentID, component, detail string) {
-	d.open(ctx, Page{IncidentID: incidentID, ComponentID: componentID, Component: component, Detail: detail})
+	d.OpenOutage(ctx, incidentID, componentID, component, detail, "")
+}
+
+// OpenOutage is Open knowing the failure's class. A failed attestation, or
+// a certificate that does not chain, is not only an app that is not
+// loaded: something else may be answering at the app's address, and the
+// page says so.
+func (d *Dispatcher) OpenOutage(ctx context.Context, incidentID, componentID, component, detail, class string) {
+	page := Page{IncidentID: incidentID, ComponentID: componentID, Component: component, Detail: detail}
+	if identityFailure(class, detail) {
+		page.Title = d.name() + ": its attestation failed"
+		page.Advice = "The app's address did not prove it runs the app's build. It may not be loaded, or something else may be answering there: tell Security."
+	}
+	d.open(ctx, page)
+}
+
+// identityFailure reports a reading whose failure is about who answered,
+// not whether anything did.
+func identityFailure(class, detail string) bool {
+	return class == "attestation" || class == "connect" && strings.Contains(detail, "RA-TLS")
 }
 
 // Notice is something to page about that is not an outage of the app.
@@ -448,11 +467,12 @@ const (
 )
 
 // repeatUrgentLocked reopens the urgent pages that ended with nobody taking
-// them, and lists the taken ones due a reminder. The danger stands until the
-// page is resolved, so neither may end in silence.
+// them, and the outages of the app that are still going on, and lists the
+// taken ones due a reminder. Neither may end in silence while it stands: an
+// app down for hours with nobody told is the failure paging exists for.
 func (d *Dispatcher) repeatUrgentLocked(now time.Time) (again []string, remind []Page) {
 	for _, p := range d.Store.st.Pages {
-		if !p.Urgent {
+		if !p.standing() {
 			continue
 		}
 		switch p.State {
@@ -544,7 +564,7 @@ func (d *Dispatcher) Answer(ctx context.Context, formID, sub, digest, action str
 // takeable reports whether a form about the page can still be answered. An
 // urgent one can after everybody was tried: its danger is still there.
 func (p *Page) takeable() bool {
-	return p.State == PageOpen || p.Urgent && p.State == PageExhausted
+	return p.State == PageOpen || p.standing() && p.State == PageExhausted
 }
 
 func allDeclined(p *Page) bool {
@@ -798,4 +818,11 @@ func (d *Dispatcher) FormOpen(formID, digest string) bool {
 		}
 	}
 	return false
+}
+
+// standing reports a page whose cause does not go away by being ignored:
+// an urgent notice, or an outage of the app. One nobody took is sent again,
+// and stays answerable, until it is resolved.
+func (p *Page) standing() bool {
+	return p.Urgent || p.IncidentID != ""
 }

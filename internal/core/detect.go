@@ -467,8 +467,19 @@ func (m *Monitor) raiseDown(tx *store.Tx, component *model.Component, st *model.
 			"previous": previous, "current": model.VerdictDown,
 			"incident_id": st.IncidentID,
 			"detail":      detailOf(samples, component.ID),
+			"error_class": classOf(samples, component.ID),
 			"since":       st.Since,
 		}, now)
+}
+
+// classOf is the failure class of the reading detailOf describes.
+func classOf(samples map[string]model.Sample, componentID string) string {
+	for _, s := range samples {
+		if s.ComponentID == componentID && s.Detail != "" {
+			return s.ErrorClass
+		}
+	}
+	return ""
 }
 
 func detailOf(samples map[string]model.Sample, componentID string) string {

@@ -505,7 +505,7 @@ func (s *Store) pruneLocked() {
 	closed := 0
 	for i := len(s.st.Pages) - 1; i >= 0; i-- {
 		p := s.st.Pages[i]
-		if p.State == PageOpen || p.State == PageTaken || p.Urgent && p.State == PageExhausted {
+		if p.State == PageOpen || p.State == PageTaken || p.standing() && p.State == PageExhausted {
 			continue
 		}
 		closed++
