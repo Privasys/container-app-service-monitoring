@@ -58,7 +58,7 @@ var Servers = []Server{
 	{Host: "nts2.ntp.hr", Operator: "University of Zagreb, FER", Country: "HR"},
 	{Host: "paris.time.system76.com", Operator: "System76", Country: "FR"},
 	{Host: "ntp1.rdem-systems.com", Operator: "RDEM Systems", Country: "FR"},
-	{Host: "nts.teambelgium.net", Operator: "Team Belgium", Country: "BE"},
+	{Host: "1.nts.nothingtohide.nl", Operator: "Nothing to Hide", Country: "NL"},
 }
 
 // MinTrustedTime is the earliest time this build will ever accept. A
