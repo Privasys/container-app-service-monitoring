@@ -53,3 +53,22 @@ func TestARefusalIsNotAskedAgainForEveryEnclave(t *testing.T) {
 		t.Fatalf("second refusal: asked %d, next attempt in %v", p.asked.Load(), wait)
 	}
 }
+
+// However many refusals in a row, the next attempt is never more than a
+// minute away: every poll and every attested check waits on it.
+func TestRefusalsNeverWaitMoreThanAMinute(t *testing.T) {
+	p := &refusingPlatform{fakePlatform: fakePlatform{quarantined: map[string]string{}}}
+	s := &Service{platform: p}
+	for range 12 {
+		s.mu.Lock()
+		s.creds.retryAt = time.Now()
+		s.mu.Unlock()
+		_, _, _ = s.credentials(context.Background())
+		s.mu.Lock()
+		wait := time.Until(s.creds.retryAt)
+		s.mu.Unlock()
+		if wait > time.Minute {
+			t.Fatalf("after %d refusals the next attempt is in %v", p.asked.Load(), wait)
+		}
+	}
+}

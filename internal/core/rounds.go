@@ -1376,7 +1376,13 @@ func coverageOf(list []hours.Attempt, skip string) coverageOutcome {
 		names = append(names, c)
 	}
 	sort.Strings(names)
-	return coverageOutcome{reason: "every reading was an error (" + strings.Join(names, ", ") + ")"}
+	return coverageOutcome{reason: ErrorReason(names...)}
+}
+
+// ErrorReason is the coverage reason for rounds whose every reading was an
+// error of these classes, sorted.
+func ErrorReason(classes ...string) string {
+	return "every reading was an error (" + strings.Join(classes, ", ") + ")"
 }
 
 // CoverageLoss is a check that has taken no reading for several rounds in a

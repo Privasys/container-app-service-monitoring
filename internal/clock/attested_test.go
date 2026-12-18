@@ -87,3 +87,19 @@ func TestTheControlPlanesResolutionDecodes(t *testing.T) {
 		t.Fatalf("decoded %+v", r)
 	}
 }
+
+// Without its own credentials the monitor cannot check a build: its error,
+// never the app's.
+func TestNoCredentialsIsTheMonitorsOwnError(t *testing.T) {
+	c := &AttestedChecker{
+		Resolve: func(context.Context, string) (*Resolution, error) {
+			return &Resolution{ImageDigest: strings.Repeat("aa", 32), ImageOID: ratls.OidWorkloadCodeHash, TeeType: "tdx", Hostname: "app.apps.example"}, nil
+		},
+		Credentials: func(context.Context) (string, string, error) { return "", "", errors.New("answered 401") },
+	}
+	_, err := c.Attest(context.Background(), "app", "app.apps.example", "/readiness", time.Second)
+	var ae *journey.AttestError
+	if !errors.As(err, &ae) || ae.Class != model.ErrClassCredentials {
+		t.Fatalf("no credentials: %v", err)
+	}
+}

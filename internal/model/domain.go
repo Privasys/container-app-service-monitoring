@@ -660,6 +660,11 @@ const (
 	// or the app does not run the build the platform says it should.
 	ErrClassAttestation = "attestation"
 	ErrClassInternal    = "internal"
+	// ErrClassCredentials is the monitor without its own attestation
+	// credentials: the control plane did not give it the attestation server
+	// and token it verifies builds with. The monitor's problem, never the
+	// app's.
+	ErrClassCredentials = "credentials"
 )
 
 // Bucket is a folded interval of samples for one monitor.

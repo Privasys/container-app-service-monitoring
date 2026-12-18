@@ -122,7 +122,7 @@ func (c *AttestedChecker) attest(ctx context.Context, app, host, path string, ti
 	}
 	server, token, err := c.Credentials(ctx)
 	if err != nil {
-		return journey.Attested{}, &journey.AttestError{Class: model.ErrClassPolicy, Detail: "no attestation server to verify the quote: " + err.Error()}
+		return journey.Attested{}, &journey.AttestError{Class: model.ErrClassCredentials, Detail: "the monitor has no attestation server and token of its own to verify the quote: " + err.Error()}
 	}
 	h, port := host, 443
 	if hh, pp, err := net.SplitHostPort(host); err == nil {

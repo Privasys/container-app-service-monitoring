@@ -21,6 +21,7 @@ import (
 
 	"github.com/Privasys/container-app-service-monitoring/internal/clock"
 	"github.com/Privasys/container-app-service-monitoring/internal/core"
+	"github.com/Privasys/container-app-service-monitoring/internal/model"
 	"github.com/Privasys/container-app-service-monitoring/internal/oncall"
 )
 
@@ -423,6 +424,17 @@ func (w *Watcher) wait(p problem, now time.Time) bool {
 	return now.Sub(since) < core.PlannedMax
 }
 
+// ownCredentialsOnly reports whether every loss is the monitor without its own
+// attestation credentials and nothing else.
+func ownCredentialsOnly(losses []core.CoverageLoss) bool {
+	for _, l := range losses {
+		if l.Reason != core.ErrorReason(model.ErrClassCredentials) {
+			return false
+		}
+	}
+	return len(losses) > 0
+}
+
 // coverageProblem is the one page about checks that are not taking readings:
 // how many, and the first few with their reason. A check that takes no
 // reading is never downtime, but a monitor that cannot see has to say so to
@@ -451,6 +463,13 @@ func coverageProblem(losses []core.CoverageLoss) (problem, bool) {
 	subject := "1 check"
 	if len(losses) > 1 {
 		subject = fmt.Sprintf("%d checks", len(losses))
+	}
+	if ownCredentialsOnly(losses) {
+		// The monitor's own problem: nothing is known of the apps.
+		return problem{Notice: oncall.Notice{
+			Key: coverageKey, Title: "The monitor cannot verify builds", Subject: subject, Detail: detail,
+			Advice: "This is the monitor's problem, not the apps': the control plane did not give it the attestation server and token it checks builds with, so no app is known to be down. It asks again every minute or so; if this stays, look at the control plane and the attestation server.",
+		}}, true
 	}
 	return problem{Notice: oncall.Notice{
 		Key: coverageKey, Title: "Checks are not taking readings", Subject: subject, Detail: detail,

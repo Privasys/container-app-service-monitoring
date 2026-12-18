@@ -134,10 +134,14 @@ type credCache struct {
 }
 
 // After a refused credentials call the clock waits about this long
-// before asking again, doubling per refusal up to the cap.
+// before asking again, doubling per refusal up to the cap. The cap is short:
+// one call is a cheap GET, and every poll and every check that verifies a
+// build waits on it, so a longer wait turns a minute without the attestation
+// server into many rounds without readings (2026-12-18: a 37-second reboot
+// became 14 minutes and a coverage page).
 const (
 	credentialRetryBase = 30 * time.Second
-	credentialRetryMax  = 15 * time.Minute
+	credentialRetryMax  = time.Minute
 )
 
 // NewService builds the service. It does nothing until Apply is given a

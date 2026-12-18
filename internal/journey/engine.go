@@ -489,7 +489,7 @@ func (e *Engine) now() time.Time {
 // to the customer's availability is worse than no monitor.
 func verdictFor(class string) string {
 	switch class {
-	case model.ErrClassPolicy, model.ErrClassInternal, model.ErrClassRedaction:
+	case model.ErrClassPolicy, model.ErrClassInternal, model.ErrClassRedaction, model.ErrClassCredentials:
 		return model.VerdictError
 	default:
 		return model.VerdictDown
