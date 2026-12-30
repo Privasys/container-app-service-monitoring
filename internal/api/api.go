@@ -444,11 +444,10 @@ func (s *statusRecorder) WriteHeader(code int) {
 	s.ResponseWriter.WriteHeader(code)
 }
 
-// bearerToken finds the caller's platform token. A direct RA-TLS call
-// carries it as "Authorization: Bearer". A call over the platform's sealed
-// session cannot: there the Authorization header names the session
-// ("PrivasysSession <id>"), and the client sends its token as X-App-Auth,
-// which the runtime passes through to the app inside the sealed channel.
+// bearerToken finds the caller's platform token, as "Authorization: Bearer"
+// on a direct RA-TLS call and on a sealed session that seals the caller's
+// headers (version 2). X-App-Auth is still read for pages loaded before the
+// support page moved its token to Authorization; it goes in a later release.
 func bearerToken(r *http.Request) (string, bool) {
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		return strings.TrimPrefix(h, "Bearer "), true

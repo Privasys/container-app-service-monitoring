@@ -82,11 +82,14 @@ function nameIn(jwt) {
 }
 
 // call reaches the desk inside the encrypted session. The session carries
-// the channel; the person's token says who is asking. A channel that
-// dropped is opened again from the same sign-in.
+// the channel; the person's token says who is asking. It goes as
+// Authorization, which the session seals; if the session ever fell back to
+// a version that does not seal headers, the SDK puts its own Authorization
+// there and the token is not sent. A channel that dropped is opened again
+// from the same sign-in.
 async function call(method, path, body) {
   if (!sealed || sealed.state === 'signed-out') sealed = await frame.app(location.hostname);
-  const res = await sealed.request(method, path, body, { headers: { 'X-App-Auth': token } });
+  const res = await sealed.request(method, path, body, { headers: { Authorization: `Bearer ${token}` } });
   const text = res.body && res.body.byteLength ? new TextDecoder().decode(res.body) : '';
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch (err) { data = null; }

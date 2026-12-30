@@ -311,6 +311,33 @@ func TestTheTokenRidesXAppAuthOverASealedSession(t *testing.T) {
 	}
 }
 
+func TestTheTokenRidesAuthorizationOverASealedSession(t *testing.T) {
+	srv, host, _ := newAppServer(t)
+	if _, err := host.Ensure(appA); err != nil {
+		t.Fatal(err)
+	}
+	get := func(auth string) int {
+		req, _ := http.NewRequest("GET", srv.URL+"/api/v1/apps/"+appA+"/me", nil)
+		req.Header.Set("Authorization", auth)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		return res.StatusCode
+	}
+	// Version 2 seals the caller's headers, and the runtime hands the app
+	// the caller's own Authorization.
+	if code := get("Bearer " + token("ada", "privasys-platform:app:"+keyA+":owner")); code != http.StatusOK {
+		t.Fatalf("a sealed-session call with Authorization answered %d", code)
+	}
+	// Version 1 replaces the caller's Authorization with the session's, so a
+	// downgraded call reaches the app with no token and is refused.
+	if code := get("PrivasysSession 0123456789abcdef"); code != http.StatusUnauthorized {
+		t.Fatalf("a call with only the session's Authorization answered %d", code)
+	}
+}
+
 // The accounts the directory tests use: the monitor's own, and a customer.
 const (
 	homeApp    = "99999999-8888-4777-8666-555555555555"
