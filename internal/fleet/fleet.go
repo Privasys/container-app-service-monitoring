@@ -371,10 +371,13 @@ func (w *Watcher) Check(ctx context.Context) {
 		if key == unbilledKey && unbilledUnread || loadsUnread && (strings.HasPrefix(key, loadKey) || strings.HasPrefix(key, hostLoadKey)) {
 			continue
 		}
-		if _, still := problems[key]; still || unknown(key) {
+		if _, still := problems[key]; still || unknown(key) || keyListUnread(f, key) {
 			continue
 		}
 		why := gone(f, key)
+		if reason, ok := givenUpEnded(f, key); ok {
+			why = reason
+		}
 		if w.Keys != nil && strings.HasPrefix(key, keyExpiryKey) {
 			why = w.Keys.endedWhy(key)
 		}

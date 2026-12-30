@@ -66,6 +66,10 @@ type Enclave struct {
 	// not known). DataKey is nil from a control plane older than the field.
 	DataKey          *bool  `json:"data_key,omitempty"`
 	DataKeyExpiresAt string `json:"data_key_expires_at,omitempty"`
+	// DataKeyGeneration is the generation of the data key in use, as the
+	// control plane records it (digits; empty when unknown). It can lag
+	// behind after a renewal whose answer was lost.
+	DataKeyGeneration string `json:"data_key_generation,omitempty"`
 
 	// ClockConfigCurrent is the version of the clock config the control
 	// plane has set now, from the list this entry came in, and

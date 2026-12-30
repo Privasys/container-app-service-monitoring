@@ -39,12 +39,45 @@ type StaleKeyGeneration struct {
 	At              time.Time `json:"at"`
 }
 
+// GivenUpGeneration is a generation of a machine's /data key that a failed
+// renewal left behind and that is never used. Its vaults (endpoints, and
+// what each answered) are not read: they are not for pages.
+type GivenUpGeneration struct {
+	Handle       string `json:"handle"`
+	SourceHandle string `json:"source_handle"`
+	// At is when it was given up (RFC 3339); kept as text so that one bad
+	// time never hides the list.
+	At string `json:"at"`
+}
+
+// Generation is the number after the handle's last "/v", digits only, or
+// "unknown": no other part of a handle ever reaches a page.
+func (g GivenUpGeneration) Generation() string { return generationOf(g.Handle) }
+
+// SourceGeneration is the generation it was made from, the same way.
+func (g GivenUpGeneration) SourceGeneration() string { return generationOf(g.SourceHandle) }
+
+func generationOf(handle string) string {
+	i := strings.LastIndex(handle, "/v")
+	if i < 0 {
+		return "unknown"
+	}
+	n := handle[i+2:]
+	if n == "" || len(n) > 12 || strings.Trim(n, "0123456789") != "" {
+		return "unknown"
+	}
+	return n
+}
+
 // KeyHealth is what the control plane last read from a manager.
 type KeyHealth struct {
 	State string `json:"state"`
 	// StaleKeyGenerations is nil unless State is ok.
 	StaleKeyGenerations *[]StaleKeyGeneration `json:"stale_key_generations,omitempty"`
-	Error               string                `json:"error,omitempty"`
+	// GivenUpGenerations is nil from a runtime or control plane without the
+	// list, and when the read failed; [] when there is nothing.
+	GivenUpGenerations *[]GivenUpGeneration `json:"given_up_generations,omitempty"`
+	Error              string               `json:"error,omitempty"`
 	// CheckedAt is when the control plane last read the manager. Nil for an
 	// SGX runtime or a vault, which are never read.
 	CheckedAt *time.Time `json:"checked_at,omitempty"`

@@ -102,6 +102,9 @@ func keyHealthProblems(f clock.Survey, now time.Time, unknownSince map[string]ti
 		if kh.State == clock.KeyHealthOK && kh.StaleKeyGenerations == nil {
 			health("the control plane says the read worked but gives no list")
 		}
+		if kh.State == clock.KeyHealthOK && kh.GivenUpGenerations != nil && len(*kh.GivenUpGenerations) > 0 {
+			out = append(out, givenUpProblem(e.ID, name, e.DataKeyGeneration, *kh.GivenUpGenerations))
+		}
 		if kh.State == clock.KeyHealthOK && kh.StaleKeyGenerations != nil && len(*kh.StaleKeyGenerations) > 0 {
 			gens := *kh.StaleKeyGenerations
 			handles := make([]string, 0, len(gens))
@@ -131,6 +134,127 @@ func keyHealthProblems(f clock.Survey, now time.Time, unknownSince map[string]ti
 		}
 	}
 	return deduped
+}
+
+// Given-up generations: a renewal of a machine's /data key that failed
+// leaves the generation it made behind, never to be used. A later renewal
+// steps over them, but over givenUpBlocks at most; one more and the key
+// cannot be renewed without help. An entry stays listed for about 100 days,
+// even after a renewal that worked.
+//
+// One page per machine, keyed by its newest given-up generation, so that it
+// pages again only when the list grows, never each day for the same entries;
+// the page it replaces ends saying so. It is urgent from givenUpUrgent
+// entries made from the same key as the newest: older ones were left before
+// a renewal that worked, and no longer count towards the limit. The list
+// alone cannot tell whether a renewal worked after the newest failure, and
+// the page says so. The page
+// names the machine, the count, and the newest generation and when it was
+// given up, never its handle or vaults.
+const (
+	givenUpKey    = prefix + "given-up:"
+	givenUpUrgent = 5
+	givenUpBlocks = 8
+)
+
+func givenUpProblem(enclaveID, name, current string, gens []clock.GivenUpGeneration) problem {
+	newest := gens[0]
+	for _, g := range gens[1:] {
+		if g.At > newest.At {
+			newest = g
+		}
+	}
+	// With the generation in use, count the failures from it. Without it,
+	// count those from the same key as the newest, which a renewal that
+	// worked since would leave too high.
+	inUse := current != "" && strings.Trim(current, "0123456789") == ""
+	counting := 0
+	for _, g := range gens {
+		if inUse && g.SourceGeneration() == current || !inUse && g.SourceHandle == newest.SourceHandle {
+			counting++
+		}
+	}
+	from := "from the same key as the newest"
+	if inUse {
+		from = "from the key in use, generation " + current
+	}
+	at := newest.At
+	if t, err := time.Parse(time.RFC3339, newest.At); err == nil {
+		at = t.UTC().Format("2 January 2006 15:04 UTC")
+	}
+	n := oncall.Notice{
+		Key: givenUpKey + enclaveID + ":" + newest.Generation(), Subject: name,
+		Title: "A data key renewal gave up a generation",
+		Detail: fmt.Sprintf("%d given up in all, %d %s; the newest is generation %s, given up on %s",
+			len(gens), counting, from, orUnknown(newest.Generation()), orUnknown(at)),
+		Advice: fmt.Sprintf("A renewal of this machine's /data key failed. A later renewal steps over at most %d such generations; past that the key cannot be renewed without help. Find out why the renewal fails.", givenUpBlocks),
+	}
+	if counting >= givenUpUrgent {
+		n.Urgent = true
+		n.Advice = fmt.Sprintf("%d renewals from the key in use failed. After %d the key cannot be renewed without help: find out why now.", counting, givenUpBlocks)
+		if !inUse {
+			n.Advice = fmt.Sprintf("%d renewals from the same key failed. After %d the key cannot be renewed without help: find out why now. A renewal may have worked since the newest failure; the list alone cannot tell, so check the key in use first.", counting, givenUpBlocks)
+		}
+	}
+	return problem{Notice: n}
+}
+
+// givenUpEnded says why a given-up page ends that is not a recovery: the
+// machine's list now names a newer generation, which has its own page.
+func givenUpEnded(f clock.Survey, key string) (why string, ok bool) {
+	rest, isGivenUp := strings.CutPrefix(key, givenUpKey)
+	if !isGivenUp {
+		return "", false
+	}
+	id, _, _ := strings.Cut(rest, ":")
+	for _, e := range f.Enclaves {
+		if e.ID != id {
+			continue
+		}
+		if kh := e.KeyHealth; kh != nil && kh.GivenUpGenerations != nil && len(*kh.GivenUpGenerations) > 0 {
+			return "A newer generation was given up; the page about it stands.", true
+		}
+		return "", true
+	}
+	return "It is not in the platform's list any more.", true
+}
+
+// keyListUnread reports a key-health page whose machine's list cannot be
+// read now: it stays as it is, as an unread list is not an empty one.
+func keyListUnread(f clock.Survey, key string) bool {
+	var rest string
+	switch {
+	case strings.HasPrefix(key, givenUpKey):
+		rest = strings.TrimPrefix(key, givenUpKey)
+	case strings.HasPrefix(key, staleKeysKey):
+		rest = strings.TrimPrefix(key, staleKeysKey)
+	default:
+		return false
+	}
+	id, _, _ := strings.Cut(rest, ":")
+	for _, e := range f.Enclaves {
+		if e.ID != id {
+			continue
+		}
+		kh := e.KeyHealth
+		if kh == nil || kh.State != clock.KeyHealthOK {
+			return true
+		}
+		// "ok" without the list (a runtime without it) is no list either.
+		if strings.HasPrefix(key, givenUpKey) {
+			return kh.GivenUpGenerations == nil
+		}
+		return kh.StaleKeyGenerations == nil
+	}
+	return false
+}
+
+// orUnknown stands for a value the list did not give.
+func orUnknown(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "unknown"
+	}
+	return s
 }
 
 func orNone(s string) string {
