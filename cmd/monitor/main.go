@@ -415,21 +415,18 @@ func run(log *slog.Logger) error {
 			return *out.Last24h, *out.Total, nil
 		}
 		// A watched app the platform has not got running pages the same
-		// people, from the platform's own record of the load.
+		// people, from the platform's own record of the load. Every app is
+		// read, so that a host whose apps are all missing pages even when
+		// none of them is watched.
 		watcher.Apps = func(ctx context.Context) ([]clock.App, error) {
 			callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
 			apps, _, err := platformAPI.Apps(callCtx)
-			if err != nil {
-				return nil, err
-			}
-			watched := apps[:0]
-			for _, a := range apps {
-				if _, err := host.Get(a.ID); err == nil {
-					watched = append(watched, a)
-				}
-			}
-			return watched, nil
+			return apps, err
+		}
+		watcher.Watched = func(id string) bool {
+			_, err := host.Get(id)
+			return err == nil
 		}
 		go watcher.Run(ctx)
 	}

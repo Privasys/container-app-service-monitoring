@@ -214,9 +214,14 @@ type Watcher struct {
 	// the last 24 hours and in all. Nil when it cannot be asked.
 	Unbilled func(ctx context.Context) (last24h, total int64, err error)
 
-	// Apps lists the apps this monitor watches, with the platform's record
-	// of their load. Nil when it cannot be asked.
+	// Apps lists every app on the platform, with the platform's record of
+	// their load. Nil when it cannot be asked.
 	Apps func(ctx context.Context) ([]clock.App, error)
+	// Watched says whether this monitor watches an app. Only watched apps
+	// are paged one by one; a host whose apps are all missing is paged
+	// whether they are watched or not, to the platform's own on-call. Nil
+	// means every app is watched.
+	Watched func(id string) bool
 
 	started time.Time
 	// held is when each problem first waited for planned work.

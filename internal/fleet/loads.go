@@ -22,9 +22,13 @@ import (
 //
 // hostLoadKey is the one page for a host whose watched apps are all in that
 // state: it names the host and lists them, instead of one page each.
+//
+// emptyHostKey is the page for a host whose deployed apps, watched or not,
+// are all missing for loadStuckFor (emptyHostProblem).
 const (
 	loadKey      = prefix + "app-load:"
 	hostLoadKey  = prefix + "host-load:"
+	emptyHostKey = prefix + "host-empty:"
 	loadStuckFor = 15 * time.Minute
 )
 
@@ -58,7 +62,9 @@ type loadState struct {
 }
 
 // loadProblems pages for each watched app stuck in one of stuckStates for
-// loadStuckFor, once per host when all of a host's watched apps are. names
+// loadStuckFor, once per host when all of a host's watched apps are, and
+// once per host when all of its deployed apps, watched or not, are missing
+// for that long. names
 // gives hosts their names. ok is false when the list could not be read: the
 // pages stay as they are.
 func (w *Watcher) loadProblems(ctx context.Context, now time.Time, names map[string]string) (out []problem, ok bool) {
@@ -70,12 +76,20 @@ func (w *Watcher) loadProblems(ctx context.Context, now time.Time, names map[str
 	seen := make(map[string]loadState, len(apps))
 	var due []clock.App
 	onHost := map[string]int{}
+	// Every deployed app on a host, watched or not, and those of them
+	// missing for loadStuckFor.
+	allOnHost := map[string]int{}
+	missingOnHost := map[string][]clock.App{}
 	for _, a := range apps {
 		if !a.Deployed {
 			continue
 		}
+		watched := w.Watched == nil || w.Watched(a.ID)
 		if a.EnclaveID != "" {
-			onHost[a.EnclaveID]++
+			allOnHost[a.EnclaveID]++
+			if watched {
+				onHost[a.EnclaveID]++
+			}
 		}
 		if _, stuck := stuckStates[a.ContainerState]; !stuck {
 			continue
@@ -86,20 +100,35 @@ func (w *Watcher) loadProblems(ctx context.Context, now time.Time, names map[str
 		}
 		st.state = a.ContainerState
 		seen[a.ID] = st
-		if now.Sub(st.since) >= loadStuckFor {
+		if now.Sub(st.since) < loadStuckFor {
+			continue
+		}
+		if a.ContainerState == "missing" && a.EnclaveID != "" {
+			missingOnHost[a.EnclaveID] = append(missingOnHost[a.EnclaveID], a)
+		}
+		if watched {
 			due = append(due, a)
 		}
 	}
 	w.loads = seen
 
+	// A host every one of whose deployed apps is missing, watched or not,
+	// is one page to the platform's on-call, and the only page about it.
+	whole := map[string]bool{}
+	for host, list := range missingOnHost {
+		if len(list) == allOnHost[host] {
+			whole[host] = true
+			out = append(out, emptyHostProblem(host, names[host], list))
+		}
+	}
+
 	// A host every one of whose watched apps is due is one page.
 	dueOnHost := map[string][]clock.App{}
 	for _, a := range due {
-		if a.EnclaveID != "" {
+		if a.EnclaveID != "" && !whole[a.EnclaveID] {
 			dueOnHost[a.EnclaveID] = append(dueOnHost[a.EnclaveID], a)
 		}
 	}
-	whole := map[string]bool{}
 	for host, list := range dueOnHost {
 		if len(list) > 1 && len(list) == onHost[host] {
 			whole[host] = true
@@ -120,21 +149,44 @@ func (w *Watcher) loadProblems(ctx context.Context, now time.Time, names map[str
 	return out, true
 }
 
+// emptyHostProblem is the page for a host whose deployed apps are all
+// missing: it came back listing none of them, and the platform does not
+// load them again by itself. It goes to the platform's on-call alone, so
+// it may name apps this monitor does not watch.
+func emptyHostProblem(host, name string, apps []clock.App) problem {
+	if name == "" {
+		name = host
+	}
+	return problem{Notice: oncall.Notice{
+		Key: emptyHostKey + host, Title: "A host lists none of its apps", Subject: name,
+		Detail: fmt.Sprintf("for over %d minutes the platform says all %d apps deployed on it are missing: %s",
+			int(loadStuckFor.Minutes()), len(apps), strings.Join(shownNames(apps), ", ")),
+		Advice: "The host answers but runs none of its apps, and the platform will not load them again by itself. Look at the host and its runtime, then have the apps loaded again.",
+	}}
+}
+
+// shownNames is the sorted names of apps, at most six and a count of the rest.
+func shownNames(apps []clock.App) []string {
+	listed := make([]string, 0, len(apps))
+	for _, a := range apps {
+		listed = append(listed, appName(a))
+	}
+	sort.Strings(listed)
+	if len(listed) > 6 {
+		return append(listed[:6:6], fmt.Sprintf("and %d more", len(listed)-6))
+	}
+	return listed
+}
+
 func hostProblem(host, name string, apps []clock.App) problem {
 	if name == "" {
 		name = host
 	}
-	listed := make([]string, 0, len(apps))
 	states := map[string]bool{}
 	for _, a := range apps {
-		listed = append(listed, appName(a))
 		states[a.ContainerState] = true
 	}
-	sort.Strings(listed)
-	shown := listed
-	if len(shown) > 6 {
-		shown = append(shown[:6:6], fmt.Sprintf("and %d more", len(listed)-6))
-	}
+	shown := shownNames(apps)
 	kinds := make([]string, 0, len(states))
 	for s := range states {
 		kinds = append(kinds, s)
