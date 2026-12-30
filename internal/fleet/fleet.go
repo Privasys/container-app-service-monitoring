@@ -222,6 +222,10 @@ type Watcher struct {
 	// whether they are watched or not, to the platform's own on-call. Nil
 	// means every app is watched.
 	Watched func(id string) bool
+	// Keys keeps the last dates read for the vault keys of apps and
+	// machines, so that a key close to its end pages even while the control
+	// plane does not answer. Nil when it cannot be kept.
+	Keys *KeyDates
 
 	started time.Time
 	// held is when each problem first waited for planned work.
@@ -266,6 +270,7 @@ func (w *Watcher) Check(ctx context.Context) {
 	if w.started.IsZero() {
 		w.started = now
 	}
+	listRead := !f.ListedAt.IsZero()
 	if f.ListedAt.IsZero() {
 		// Nothing was read since the monitor started.
 		f.ListedAt = w.started
@@ -279,6 +284,11 @@ func (w *Watcher) Check(ctx context.Context) {
 	}
 	for _, p := range w.insights.problems(f, now) {
 		problems[p.Key] = p
+	}
+	if w.Keys != nil && listRead && f.Enclaves != nil {
+		if _, err := w.Keys.readEnclaves(f.Enclaves, now); err != nil {
+			w.Log.Error("could not keep the machines' key dates", "error", err)
+		}
 	}
 	unbilledUnread := false
 	if w.Unbilled != nil {
@@ -309,6 +319,13 @@ func (w *Watcher) Check(ctx context.Context) {
 		ps, ok := w.loadProblems(ctx, now, names)
 		loadsUnread = !ok
 		for _, p := range ps {
+			problems[p.Key] = p
+		}
+	}
+	// After the apps were read: the dates last kept page whether or not the
+	// control plane answered now.
+	if w.Keys != nil {
+		for _, p := range w.Keys.problems(now) {
 			problems[p.Key] = p
 		}
 	}
@@ -357,11 +374,18 @@ func (w *Watcher) Check(ctx context.Context) {
 		if _, still := problems[key]; still || unknown(key) {
 			continue
 		}
-		if why := gone(f, key); why != "" {
+		why := gone(f, key)
+		if w.Keys != nil && strings.HasPrefix(key, keyExpiryKey) {
+			why = w.Keys.endedWhy(key)
+		}
+		if why != "" {
 			pager.Unwatch(ctx, key, why)
 		} else {
 			pager.Resolve(ctx, key)
 		}
+	}
+	if w.Keys != nil {
+		w.Keys.clearEnded()
 	}
 }
 

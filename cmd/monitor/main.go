@@ -428,6 +428,13 @@ func run(log *slog.Logger) error {
 			_, err := host.Get(id)
 			return err == nil
 		}
+		// The vault keys' ends, kept on the sealed volume so that a key close
+		// to its end pages while the control plane does not answer.
+		keyDates, err := fleet.LoadKeyDates(cfg.DataDir)
+		if err != nil {
+			log.Error("the kept key dates could not be read; the next lists fill them again", "error", err)
+		}
+		watcher.Keys = keyDates
 		go watcher.Run(ctx)
 	}
 	if platformAPI != nil && cfg.AppID != "" {

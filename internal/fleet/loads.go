@@ -64,14 +64,22 @@ type loadState struct {
 // loadProblems pages for each watched app stuck in one of stuckStates for
 // loadStuckFor, once per host when all of a host's watched apps are, and
 // once per host when all of its deployed apps, watched or not, are missing
-// for that long. names
-// gives hosts their names. ok is false when the list could not be read: the
-// pages stay as they are.
+// for that long. names gives hosts their names. ok is false when the list
+// could not be read: the pages stay as they are.
 func (w *Watcher) loadProblems(ctx context.Context, now time.Time, names map[string]string) (out []problem, ok bool) {
 	apps, err := w.Apps(ctx)
 	if err != nil {
 		w.Log.Warn("could not read the apps' load state", "error", err)
 		return nil, false
+	}
+	if w.Keys != nil {
+		_, keptOnEmpty, err := w.Keys.readApps(apps, now)
+		if err != nil {
+			w.Log.Error("could not keep the apps' key dates", "error", err)
+		}
+		if keptOnEmpty {
+			w.Log.Warn("the platform listed no apps at all; the kept app key dates stay as they were")
+		}
 	}
 	seen := make(map[string]loadState, len(apps))
 	var due []clock.App

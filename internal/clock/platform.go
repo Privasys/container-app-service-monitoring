@@ -61,6 +61,11 @@ type Enclave struct {
 	// InsightsHealth is the runtime's last hour of usage-insights health as
 	// the control plane last read it. Nil from a control plane without it.
 	InsightsHealth *InsightsHealth `json:"insights_health,omitempty"`
+	// DataKey says whether the machine's data key is in the vaults, and
+	// DataKeyExpiresAt when that key ends (RFC 3339, empty when its age is
+	// not known). DataKey is nil from a control plane older than the field.
+	DataKey          *bool  `json:"data_key,omitempty"`
+	DataKeyExpiresAt string `json:"data_key_expires_at,omitempty"`
 
 	// ClockConfigCurrent is the version of the clock config the control
 	// plane has set now, from the list this entry came in, and
@@ -325,6 +330,16 @@ type App struct {
 	// PlannedWork is the work the platform is doing on the app now, or on
 	// the host it runs on. Nil when there is none.
 	PlannedWork *PlannedWork `json:"planned_work,omitempty"`
+	// VaultKey says whether the app has a key in the vaults, and
+	// VaultKeyExpiresAt when it ends (RFC 3339, empty when its age is not
+	// known). VaultKey is nil from a control plane older than the field.
+	VaultKey          *bool  `json:"vault_key,omitempty"`
+	VaultKeyExpiresAt string `json:"vault_key_expires_at,omitempty"`
+	// PullCredential says whether the app's image is pulled with a
+	// credential of its own, and PullCredentialExpiresAt when that ends,
+	// the same way. Nothing renews it: the app's owner registers a new one.
+	PullCredential          *bool  `json:"pull_credential,omitempty"`
+	PullCredentialExpiresAt string `json:"pull_credential_expires_at,omitempty"`
 }
 
 // PlannedWork is work the platform announced before it began.
